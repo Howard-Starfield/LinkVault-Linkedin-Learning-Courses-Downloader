@@ -12,7 +12,7 @@ no Python runtime.
 | Layer | Stack |
 | --- | --- |
 | Frontend | React 19, TypeScript 5.6 (`strict` + `noImplicitAny`), Vite, Tailwind 4 |
-| Backend | Rust 2021, MSRV `1.77.2`, Tauri 2, tokio, rusqlite (bundled), reqwest (rustls, often blocking) |
+| Backend | Rust 2021, MSRV `1.89.0`, Tauri 2, tokio, rusqlite (bundled), reqwest (rustls, often blocking) |
 | Data | SQLite via `app::database_writer` (single writer thread), local `LinkVaultData` next to the exe |
 | Providers | `providers/{linkedin,coursera,newspaper}` — do not cross-import |
 

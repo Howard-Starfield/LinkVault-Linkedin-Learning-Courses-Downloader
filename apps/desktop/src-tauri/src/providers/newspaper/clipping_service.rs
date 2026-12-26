@@ -1795,11 +1795,11 @@ fn validate_record(record: &mut repository::NewClippingRecord) -> Result<(), Cli
         || record
             .crop_x
             .checked_add(record.crop_width)
-            .map_or(true, |x| x > record.source_pixel_width)
+            .is_none_or(|x| x > record.source_pixel_width)
         || record
             .crop_y
             .checked_add(record.crop_height)
-            .map_or(true, |y| y > record.source_pixel_height)
+            .is_none_or(|y| y > record.source_pixel_height)
         || !validate_asset_byte_count(record.asset_byte_count)
         || !validate_sha256_hex(&record.asset_checksum_sha256)
         || record

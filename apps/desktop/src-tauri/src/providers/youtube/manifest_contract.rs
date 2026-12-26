@@ -299,7 +299,7 @@ fn pick_transcript(
             allow_automatic_captions || track.source == YouTubeTranscriptSource::Uploader
         })
         .filter(|track| {
-            required_language.map_or(true, |language| {
+            required_language.is_none_or(|language| {
                 normalize_language(&track.language_tag) == language
             })
         })
@@ -631,7 +631,7 @@ mod tests {
     use serde_json::Map;
 
     fn digest_value(character: char) -> String {
-        std::iter::repeat(character).take(64).collect()
+        std::iter::repeat_n(character, 64).collect()
     }
 
     fn source_snapshot() -> SourceSnapshot {
@@ -1029,7 +1029,7 @@ mod tests {
         }
 
         let mut too_long = manifest_input();
-        too_long.artifacts[0].relative_path = std::iter::repeat('a').take(241).collect();
+        too_long.artifacts[0].relative_path = "a".repeat(241);
         assert!(matches!(
             project_manifest(too_long),
             Err(ManifestContractError::InvalidArtifactPath { .. })

@@ -1731,7 +1731,12 @@ fn extract_archive_safely(archive_path: &Path, destination: &Path) -> ToolchainR
                 "Could not read a media-toolchain archive entry",
             )
         })?;
-        let raw_name = entry.name().to_string();
+        let raw_name = entry.name().map_err(|_| {
+            MediaToolchainError::new(
+                MediaToolchainErrorCode::ExtractionFailed,
+                "Could not decode a media-toolchain archive path",
+            )
+        })?.into_owned();
         let name = if entry.is_dir() {
             raw_name.trim_end_matches('/')
         } else {
