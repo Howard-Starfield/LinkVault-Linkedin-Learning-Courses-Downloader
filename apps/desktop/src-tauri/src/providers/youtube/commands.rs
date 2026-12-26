@@ -146,10 +146,11 @@ impl PlanCache {
         self.plans.get(scan_plan_id).cloned()
     }
 
-    fn apply_transcript_inspections(
+    fn apply_transcript_inspection(
         &mut self,
         scan_plan_id: &str,
-        inspections: Vec<crate::providers::youtube::models::PlannedYouTubeTranscriptInspection>,
+        index: usize,
+        inspection: crate::providers::youtube::models::PlannedYouTubeTranscriptInspection,
     ) -> Result<(), YouTubeInternalError> {
         let plan = self
             .plans
@@ -158,22 +159,20 @@ impl PlanCache {
         if plan.expires_at <= Instant::now() {
             return Err(YouTubeInternalError::PlanExpired);
         }
-        for inspection in inspections {
-            let item = plan
-                .items
-                .iter_mut()
-                .find(|item| item.public.occurrence_id == inspection.context.occurrence_id)
-                .ok_or(YouTubeInternalError::UnknownOccurrence)?;
-            if inspection.context.source_snapshot_digest != plan.source_snapshot_digest
-                || inspection.context.video_id != item.public.video_id
-                || inspection.context.metadata_digest != item.public.metadata_digest
-            {
-                return Err(YouTubeInternalError::InvalidRequest(
-                    "transcript inspection no longer matches the immutable scan plan".to_string(),
-                ));
-            }
-            item.transcript_inspection = Some(inspection);
+        let item = plan
+            .items
+            .get_mut(index)
+            .filter(|item| item.public.occurrence_id == inspection.context.occurrence_id)
+            .ok_or(YouTubeInternalError::UnknownOccurrence)?;
+        if inspection.context.source_snapshot_digest != plan.source_snapshot_digest
+            || inspection.context.video_id != item.public.video_id
+            || inspection.context.metadata_digest != item.public.metadata_digest
+        {
+            return Err(YouTubeInternalError::InvalidRequest(
+                "transcript inspection no longer matches the immutable scan plan".to_string(),
+            ));
         }
+        item.transcript_inspection = Some(inspection);
         Ok(())
     }
 }
@@ -378,22 +377,27 @@ fn inspect_youtube_transcripts_with(
     validate_operation_id(&request.client_operation_id)?;
     let plan = get_plan(state, live, &request.scan_plan_id)?;
     let mut seen = std::collections::HashSet::new();
-    let mut targets: Vec<(&PlannedYouTubeItem, Option<TranscriptInspectionResult>)> = Vec::new();
+    let indices: HashMap<_, _> = plan
+        .items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| (&item.public.occurrence_id, index))
+        .collect();
+    let mut targets = Vec::with_capacity(request.occurrence_ids.len());
     for occurrence_id in &request.occurrence_ids {
-        if !seen.insert(occurrence_id.clone()) {
+        if !seen.insert(occurrence_id) {
             return Err(YouTubeError::from(
                 YouTubeInternalError::DuplicateOccurrence,
             ));
         }
-        let item = plan
-            .items
-            .iter()
-            .find(|item| &item.public.occurrence_id == occurrence_id)
+        let &index = indices
+            .get(occurrence_id)
             .ok_or_else(|| YouTubeError::from(YouTubeInternalError::UnknownOccurrence))?;
+        let item = &plan.items[index];
         if item.public.availability != YouTubeAvailability::Available {
             return Err(YouTubeError::from(YouTubeInternalError::ScanPlanStale));
         }
-        targets.push((item, stored_inspection(item, &plan.source_snapshot_digest)));
+        targets.push((index, stored_inspection(item, &plan.source_snapshot_digest)));
     }
     let guard = if targets.iter().any(|(_, stored)| stored.is_none()) {
         Some(
@@ -403,9 +407,9 @@ fn inspect_youtube_transcripts_with(
     } else {
         None
     };
-    let mut occurrences = Vec::new();
-    let mut new_inspections = Vec::new();
-    for (item, stored) in targets {
+    let mut occurrences: Vec<YouTubeTranscriptOccurrence> = Vec::with_capacity(targets.len());
+    for (index, stored) in targets {
+        let item = &plan.items[index];
         let inspected = match (stored, guard.as_ref()) {
             (Some(stored), _) => stored,
             (None, Some(guard)) => {
@@ -416,11 +420,19 @@ fn inspect_youtube_transcripts_with(
                     ));
                 }
                 let inspected = launch(item, &guard.operation).map_err(YouTubeError::from)?;
-                new_inspections.push(into_plan_inspection(
+                // Commit each success before the next fallible launch. Never hold
+                // the cache lock while the helper runs or while copying tracks.
+                let inspection = into_plan_inspection(
                     inspected.clone(),
                     &plan.source_snapshot_digest,
                     &item.public.metadata_digest,
-                ));
+                );
+                state
+                    .plans
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .apply_transcript_inspection(&request.scan_plan_id, index, inspection)
+                    .map_err(YouTubeError::from)?;
                 inspected
             }
             (None, None) => return Err(runtime_state_unavailable()),
@@ -430,14 +442,6 @@ fn inspect_youtube_transcripts_with(
             video_id: inspected.video_id,
             tracks: inspected.tracks,
         });
-    }
-    if !new_inspections.is_empty() {
-        state
-            .plans
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .apply_transcript_inspections(&request.scan_plan_id, new_inspections)
-            .map_err(YouTubeError::from)?;
     }
     Ok(InspectYouTubeTranscriptsResponse { occurrences })
 }
@@ -948,23 +952,35 @@ fn bound_youtube_history_error(message: Option<&str>) -> Option<String> {
 fn project_youtube_history_entry(
     run: &crate::workflow::domain::types::RunRecord,
 ) -> YouTubeHistoryEntry {
-    let (title, source_url, video_count) =
-        match serde_json::from_str::<YoutubeDurableRequest>(&run.request_json) {
-            Ok(request) => {
-                let first = request.work_items.first();
-                let title = first
-                    .map(|item| item.title.trim())
-                    .filter(|title| !title.is_empty())
-                    .unwrap_or("YouTube download")
-                    .to_string();
-                let source_url = first
-                    .map(|item| item.source_url.clone())
-                    .unwrap_or_default();
-                let video_count = request.work_items.len() as u32;
-                (title, source_url, video_count)
-            }
-            Err(_) => ("YouTube download".to_string(), String::new(), 0),
-        };
+    // Ignore the executor context, preferences and artifact metadata.
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Summary {
+        work_items: Vec<Clip>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Clip {
+        title: String,
+        source_url: String,
+    }
+    let (title, source_url, video_count) = match serde_json::from_str::<Summary>(&run.request_json)
+    {
+        Ok(request) => {
+            let first = request.work_items.first();
+            let title = first
+                .map(|item| item.title.trim())
+                .filter(|title| !title.is_empty())
+                .unwrap_or("YouTube download")
+                .to_string();
+            let source_url = first
+                .map(|item| item.source_url.clone())
+                .unwrap_or_default();
+            let video_count = request.work_items.len() as u32;
+            (title, source_url, video_count)
+        }
+        Err(_) => ("YouTube download".to_string(), String::new(), 0),
+    };
     YouTubeHistoryEntry {
         run_id: run.id.clone(),
         state: run.state.as_str().to_string(),
@@ -979,19 +995,34 @@ fn project_youtube_history_entry(
 }
 
 #[tauri::command]
-pub fn list_youtube_history(
-    runtime: State<'_, WorkflowRuntime>,
+pub async fn list_youtube_history(
+    state: State<'_, YouTubeState>,
     request: ListYouTubeHistoryRequest,
 ) -> Result<Vec<YouTubeHistoryEntry>, YouTubeError> {
-    let limit = youtube_history_limit(&request);
-    let runs = runtime
-        .list_youtube_runs(limit)
+    let path = state.db_path().to_owned();
+    run_youtube_blocking(move || history_page(&path, &request)).await
+}
+
+fn history_page(
+    path: &Path,
+    request: &ListYouTubeHistoryRequest,
+) -> Result<Vec<YouTubeHistoryEntry>, YouTubeError> {
+    use crate::workflow::domain::types::WorkflowType;
+    use crate::workflow::infrastructure::sqlite_repository::SqliteWorkflowRepository;
+
+    let reader = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|error| YouTubeError::new("HISTORY_UNAVAILABLE", error.to_string()))?;
-    Ok(runs
-        .into_iter()
-        .filter(|run| run.state.is_terminal())
-        .map(|run| project_youtube_history_entry(&run))
-        .collect())
+    SqliteWorkflowRepository::terminal_page(
+        &reader,
+        &WorkflowType::youtube_download(),
+        request
+            .before
+            .as_ref()
+            .map(|c| (c.created_at, c.run_id.as_str())),
+        youtube_history_limit(request),
+        project_youtube_history_entry,
+    )
+    .map_err(|error| YouTubeError::new("HISTORY_UNAVAILABLE", error.to_string()))
 }
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
@@ -1310,12 +1341,8 @@ mod tests {
         assert_eq!(loaded, SavedYouTubePreferences::default());
     }
 
-    #[test]
-    fn youtube_history_projects_terminal_runs_and_falls_back_on_bad_json() {
-        use crate::workflow::domain::state::RunState;
-        use crate::workflow::domain::types::{RunRecord, WorkflowType};
-
-        let durable = YoutubeDurableRequest {
+    fn history_fixture() -> YoutubeDurableRequest {
+        YoutubeDurableRequest {
             schema_version: 1,
             start: StartYouTubeDownloadRequest {
                 client_submission_id: "sub-1".to_string(),
@@ -1345,7 +1372,107 @@ mod tests {
             },
             plan_fingerprint: "plan-fp".to_string(),
             client_submission_id: "sub-1".to_string(),
+        }
+    }
+
+    fn history_fixture_db(count: usize, items: usize) -> (tempfile::TempDir, PathBuf) {
+        use crate::app::database::initialize_database;
+        use crate::workflow::domain::types::WorkflowType;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite3");
+        let (mut db, _) = initialize_database(&path).unwrap();
+        let mut fixture = history_fixture();
+        fixture.work_items = vec![fixture.work_items[0].clone(); items];
+        let json = serde_json::to_string(&fixture).unwrap();
+        let tx = db.transaction().unwrap();
+        for i in 0..count {
+            tx.execute(
+                "INSERT INTO workflow_runs
+                  (id, workflow_type, provider, state, request_json, output_root, created_at, updated_at)
+                  VALUES (?1, ?2, 'youtube', 'succeeded', ?3, 'out', ?4, ?4)",
+                rusqlite::params![format!("run-{i:04}"), WorkflowType::youtube_download().as_str(), json, i / 2],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        drop(db);
+        (dir, path)
+    }
+
+    #[test]
+    #[ignore = "local history timing fixture"]
+    fn youtube_perf_history() {
+        let (_dir, path) = history_fixture_db(1000, 50);
+        let request = ListYouTubeHistoryRequest {
+            limit: Some(100),
+            before: None,
         };
+        let mut samples = Vec::new();
+        for _ in 0..12 {
+            let start = Instant::now();
+            let page = history_page(&path, &request).unwrap();
+            samples.push(start.elapsed().as_micros());
+            assert_eq!(page.len(), 100);
+            assert!(page.iter().all(|row| row.video_count == 50));
+        }
+        samples.remove(0);
+        samples.sort_unstable();
+        println!(
+            "history 100 of 1000 x 50 items median {} us, samples {samples:?}",
+            samples[5]
+        );
+    }
+
+    #[test]
+    fn history_filters_before_limiting_and_seeks_across_timestamp_ties() {
+        use crate::providers::youtube::models::YouTubeHistoryCursor;
+
+        let (_dir, path) = history_fixture_db(8, 2);
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "UPDATE workflow_runs SET state = 'running' WHERE id = 'run-0007';
+             UPDATE workflow_runs SET workflow_type = 'other' WHERE id = 'run-0006';
+             UPDATE workflow_runs SET state = 'failed', request_json = '{' WHERE id = 'run-0004';
+             UPDATE workflow_runs SET state = 'cancelled' WHERE id = 'run-0003';
+             UPDATE workflow_runs SET state = 'succeeded_with_warnings' WHERE id = 'run-0002';",
+        )
+        .unwrap();
+        let mut request = ListYouTubeHistoryRequest {
+            limit: Some(3),
+            before: None,
+        };
+        let first = history_page(&path, &request).unwrap();
+        assert_eq!(first.len(), 3);
+        assert_eq!(first[0].run_id, "run-0005");
+        assert_eq!(first[1].title, "YouTube download");
+        assert_eq!(first[2].run_id, "run-0003");
+        // Newly finished work above the cursor must not repeat any rows.
+        db.execute(
+            "UPDATE workflow_runs SET state = 'succeeded' WHERE id = 'run-0007'",
+            [],
+        )
+        .unwrap();
+        request.before = Some(YouTubeHistoryCursor {
+            created_at: first[2].created_at,
+            run_id: first[2].run_id.clone(),
+        });
+        let next = history_page(&path, &request).unwrap();
+        assert_eq!(
+            next.iter()
+                .map(|entry| entry.run_id.as_str())
+                .collect::<Vec<_>>(),
+            ["run-0002", "run-0001", "run-0000"]
+        );
+        assert!(next.iter().all(|entry| entry.video_count == 2));
+    }
+
+    #[test]
+    fn youtube_history_projects_terminal_runs_and_falls_back_on_bad_json() {
+        use crate::workflow::domain::state::RunState;
+        use crate::workflow::domain::types::{RunRecord, WorkflowType};
+
+        let durable = history_fixture();
         let request_json = serde_json::to_string(&durable).unwrap();
 
         let succeeded = RunRecord {
@@ -1416,12 +1543,13 @@ mod tests {
         assert_eq!(error.chars().count(), YOUTUBE_HISTORY_ERROR_MAX_CHARS);
 
         assert_eq!(
-            youtube_history_limit(&ListYouTubeHistoryRequest { limit: None }),
+            youtube_history_limit(&ListYouTubeHistoryRequest { limit: None, before: None }),
             i64::from(YOUTUBE_HISTORY_DEFAULT_LIMIT)
         );
         assert_eq!(
             youtube_history_limit(&ListYouTubeHistoryRequest {
-                limit: Some(9_999)
+                limit: Some(9_999),
+                before: None,
             }),
             i64::from(YOUTUBE_HISTORY_MAX_LIMIT)
         );
@@ -1618,6 +1746,94 @@ mod tests {
         }
 
         #[test]
+        fn youtube_perf_caption_retry() {
+            let entries: Vec<_> = (0..100)
+                .map(|i| serde_json::json!({"id": format!("vid{i:08}"), "title": "Clip", "availability": "public"}))
+                .collect();
+            let payload =
+                serde_json::json!({"id": "PL_12345", "title": "List", "entries": entries});
+            let (store, plan) = store_with(
+                "https://www.youtube.com/playlist?list=PL_12345",
+                &payload.to_string(),
+            );
+            let live = YouTubeLiveHandle::default();
+            let launches = Cell::new(0);
+            let launcher = |item: &PlannedYouTubeItem, _: &DiscoveryOperation| {
+                launches.set(launches.get() + 1);
+                if launches.get() == 90 {
+                    return Err(YouTubeInternalError::Helper("transient failure".into()));
+                }
+                Ok(TranscriptInspectionResult {
+                    occurrence_id: item.public.occurrence_id.clone(),
+                    video_id: item.public.video_id.clone(),
+                    tracks: fake_tracks(&item.public.occurrence_id),
+                })
+            };
+            let inspect = |operation| {
+                inspect_youtube_transcripts_with(
+                    &live,
+                    &store,
+                    request(&plan, operation),
+                    &launcher,
+                )
+            };
+            assert_eq!(
+                inspect("retry-attempt-01").unwrap_err().code,
+                "HELPER_FAILED"
+            );
+            let retry = inspect("retry-attempt-02").unwrap();
+            assert_eq!(retry.occurrences.len(), 100);
+            assert_eq!(
+                inspect("retry-attempt-03").unwrap().occurrences,
+                retry.occurrences
+            );
+            assert_eq!(launches.get(), 101);
+            println!(
+                "caption launches with failure at 90 of 100, retry, replay = {}",
+                launches.get()
+            );
+        }
+
+        #[test]
+        fn cancellation_keeps_only_completed_lookups_in_request_order() {
+            let (store, plan) = store_with(
+                "https://www.youtube.com/playlist?list=PL_12345",
+                FLAT_PLAYLIST,
+            );
+            let live = YouTubeLiveHandle::default();
+            let launches = Cell::new(0);
+            let launcher = |item: &PlannedYouTubeItem, operation: &DiscoveryOperation| {
+                launches.set(launches.get() + 1);
+                if launches.get() == 1 {
+                    operation.request_cancel();
+                }
+                Ok(TranscriptInspectionResult {
+                    occurrence_id: item.public.occurrence_id.clone(),
+                    video_id: item.public.video_id.clone(),
+                    tracks: fake_tracks(&item.public.occurrence_id),
+                })
+            };
+            let mut req = request(&plan, "inspect-cancel");
+            req.occurrence_ids.reverse();
+            let err = inspect_youtube_transcripts_with(&live, &store, req, &launcher).unwrap_err();
+            assert_eq!(err.code, "DISCOVERY_CANCELLED");
+            assert_eq!(launches.get(), 1);
+            let result = inspect_youtube_transcripts_with(
+                &live,
+                &store,
+                request(&plan, "inspect-retry"),
+                &launcher,
+            )
+            .unwrap();
+            assert_eq!(launches.get(), 2);
+            assert_eq!(result.occurrences.len(), 2);
+            for (answer, item) in result.occurrences.iter().zip(&plan.items) {
+                assert_eq!(answer.occurrence_id, item.public.occurrence_id);
+                assert_eq!(answer.tracks, fake_tracks(&answer.occurrence_id));
+            }
+        }
+
+        #[test]
         fn occurrences_without_stored_data_fall_back_to_a_launch_once() {
             let (store, plan) = store_with(
                 "https://www.youtube.com/playlist?list=PL_12345",
@@ -1694,9 +1910,10 @@ mod tests {
                 .plans
                 .lock()
                 .unwrap()
-                .apply_transcript_inspections(
+                .apply_transcript_inspection(
                     &plan.response.scan_plan_id,
-                    vec![into_plan_inspection(
+                    0,
+                    into_plan_inspection(
                         TranscriptInspectionResult {
                             occurrence_id: first.public.occurrence_id.clone(),
                             video_id: first.public.video_id.clone(),
@@ -1704,7 +1921,7 @@ mod tests {
                         },
                         &plan.source_snapshot_digest,
                         &first.public.metadata_digest,
-                    )],
+                    ),
                 )
                 .unwrap();
             let launched = std::cell::RefCell::new(Vec::new());
