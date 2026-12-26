@@ -130,7 +130,7 @@ matches(view, /snapshot\.revision <= latestRevisionRef\.current/, "Run reconcili
 matches(view, /currentRunId !== null && !sameRun && !allowRunSwitch/, "Run reconciliation accepts an event-driven snapshot from a different run");
 matches(view, /currentRunId !== null && currentRunId !== event\.runId/, "Run events are not scoped to the accepted run");
 matches(view, /applyRunSnapshot\(snapshot, true\)/, "Authoritative reconciliation cannot explicitly switch runs");
-matches(view, /latestRunIdRef\.current = response\.receipt\.runId[\s\S]*?getYouTubeDownloadState\(\{ runId: response\.receipt\.runId \}\)/, "Start does not claim successor-run events before state reconciliation");
+matches(view, /setAcceptedRun\(response\.receipt\.runId\);\s*latestRunIdRef\.current = response\.receipt\.runId/, "Start must claim the accepted run before reconciliation");
 
 // Typed source/reel selection is occurrence-based, including playlist duplicates.
 for (const type of [
@@ -305,7 +305,7 @@ assert.doesNotMatch(view, /downloadQueueRef/, "Batch sequencing must live in the
 matches(view, /createBatchSequencer<DownloadGroup>\(/, "The view does not use the batch sequencer");
 matches(view, /batches\.onRunTerminal\(runSnapshot\.runId\)/, "A finished run does not start the next batch");
 matches(view, /\[runSnapshot, isStarting, batches\]/, "A run that ended during its own start would strand the queue");
-matches(view, /handleCancel\(\)[^]*?batches\.clear\(\)/, "Cancel does not drop the batches that were not started");
+matches(view, /handleCancel\(\)[^]*?clearWaiting\(\)/, "Cancel does not clear the pending queue");
 matches(view, /captionsNoticeShownRef/, "The no-captions notice can repeat for every batch");
 matches(view, /loading=\{startingOccurrenceIds\.has\(video\.item\.occurrenceId\)\}/, "Row Download buttons do not show a per-row loading state");
 assert.equal((view.match(/loading=\{startingOccurrenceIds\.has\(video\.item\.occurrenceId\)\}/g) ?? []).length, 2, "Both the single-result and the inline Download buttons need the loading state");
