@@ -10,7 +10,7 @@ try {
   server = await preview({ preview: { host: "127.0.0.1", port: 0 } });
   const base = server.resolvedUrls.local[0];
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-  page.setDefaultTimeout(10000);
+  page.setDefaultTimeout(20000);
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   await page.route("**/*", route => route.request().url().startsWith(base)
@@ -20,12 +20,25 @@ try {
     const realTimeout = window.setTimeout.bind(window);
     const steps = [];
     window.setTimeout = (fn, delay, ...args) => {
+      if (window.busyAttempts && [200, 400, 800, 1200, 1600, 2000].includes(delay)) {
+        return realTimeout(fn, 1, ...args);
+      }
       if (delay !== 360) return realTimeout(fn, delay, ...args);
       steps.push(fn);
       return -steps.length;
     };
     window.advancePreview = () => steps.shift()?.();
     window.starts = [];
+    window.submissions = [];
+    window.busyAttempts = 0;
+    window.changeState = state => {
+      const run = JSON.parse(sessionStorage.getItem("linkvault.youtube.preview.run"));
+      run.revision++;
+      run.state = state;
+      run.error = state === "paused" ? { code: "STAGING_BUSY", message: "Interrupted" } : null;
+      sessionStorage.setItem("linkvault.youtube.preview.run", JSON.stringify(run));
+      window.dispatchEvent(new CustomEvent("linkvault://youtube-run-changed", { detail: run }));
+    };
     const getItem = Storage.prototype.getItem;
     Storage.prototype.getItem = function (key) {
       if (key === "linkvault.youtube.preview.run" && window.failStatus && window.starts.length) {
@@ -42,7 +55,18 @@ try {
       }
       if (key === "linkvault.youtube.preview.run") {
         const run = JSON.parse(value);
-        if (run.revision === 1) window.starts.push(run.items.map(item => item.videoId));
+        if (run.revision === 1) {
+          window.submissions.push(run.clientSubmissionId);
+          if (window.rejectFolder) {
+            window.rejectFolder = false;
+            throw { code: "OUTPUT_ROOT_INVALID", message: "Destination unavailable" };
+          }
+          if (window.busyAttempts > 0) {
+            window.busyAttempts--;
+            throw { code: "RUNTIME_BUSY", message: "Simulated busy slot" };
+          }
+          window.starts.push(run.items.map(item => item.videoId));
+        }
       }
       return setItem.call(this, key, value);
     };
@@ -113,15 +137,101 @@ try {
   await page.getByText(/1 new link is waiting/).waitFor();
   await page.locator(".youtube-results-toolbar").getByRole("button", { name: "Cancel" }).waitFor();
   await expectRuns(["A"]);
-  // Losing a scan must not permanently suppress a later retry.
+  // Keep a failed scan at the front even while the queue owner is hidden.
+  await paste(link("C"));
+  await page.evaluate(() => { window.failScan = true; });
+  await page.getByLabel("Download LinkedIn courses").click();
+  await advance();
+  await open();
+  const retry = page.getByRole("button", { name: "Retry", exact: true });
+  await retry.waitFor();
+  await expectRuns(["A"]);
+  await page.getByText(/2 new links are waiting/).waitFor();
+  await retry.click();
+  await expectRuns(["A", "B"]);
+  await advance();
+  await expectRuns(["A", "B", "C"]);
+  await advance();
+
+  await startA();
+  await paste(link("B"));
   await paste(link("C"));
   await page.evaluate(() => { window.failScan = true; });
   await advance();
+  await page.getByRole("button", { name: "Skip link", exact: true }).click();
   await expectRuns(["A", "C"]);
-  await paste(link("B"));
-  await page.getByText(/1 new link is waiting/).waitFor();
   await advance();
-  await expectRuns(["A", "C", "B"]);
+
+  // Exhaust the bounded runtime-busy retries between batches. The click
+  // after the failure must use the exact same submission ID.
+  await reset();
+  await paste(["A", "B", "C"].map(link).join("\n"));
+  await page.getByRole("button", { name: "Download all", exact: true }).click();
+  await expectRuns(["A"]);
+  await page.evaluate(() => { window.busyAttempts = 9; });
+  await advance();
+  await retry.waitFor();
+  await expectRuns(["A"]);
+  await retry.click();
+  await expectRuns(["A", "B"]);
+  const idsOnRetry = await page.evaluate(() => window.submissions.slice(1));
+  assert.equal(idsOnRetry.length, 10);
+  assert.equal(new Set(idsOnRetry).size, 1);
+  await advance();
+  await expectRuns(["A", "B", "C"]);
+  await advance();
+
+  // Interrupted work keeps both later batches and appended links until
+  // the original run resumes. Cancelling that run must discard both.
+  for (const cancel of [false, true]) {
+    await reset();
+    await paste(["A", "B"].map(link).join("\n"));
+    await page.getByRole("button", { name: "Download all", exact: true }).click();
+    await expectRuns(["A"]);
+    await paste(link("C"));
+    await page.evaluate(() => window.changeState("paused"));
+    await page.getByText(/Continue the interrupted download/).waitFor();
+    await page.getByLabel("Download LinkedIn courses").click();
+    await expectRuns(["A"]);
+    await page.evaluate(state => window.changeState(state), cancel ? "cancelled" : "running");
+    await advance();
+    await open();
+    if (cancel) {
+      await expectRuns(["A"]);
+      await page.getByText(/new link is waiting/).waitFor({ state: "hidden" });
+    } else {
+      await expectRuns(["A", "B"]);
+      await advance();
+      await expectRuns(["A", "B", "C"]);
+      await advance();
+    }
+  }
+
+  // Clearing only sequenced batches must re-enable manual selection.
+  for (const tail of [false, true]) {
+    await reset();
+    await paste((tail ? ["A", "B"] : ["A"]).map(link).join("\n"));
+    await page.getByRole("button", { name: tail ? /^Download all$/ : /Download occurrence 1/ }).click();
+    await expectRuns(["A"]);
+    await page.evaluate(() => window.changeState("paused"));
+    if (tail) await page.getByRole("button", { name: "Clear queue" }).click();
+    await paste(link("C"));
+    const row = page.getByRole("button", { name: /Download occurrence 1: C/ });
+    await row.waitFor();
+    await expectRuns(["A"]);
+    await row.click();
+    await expectRuns(["A", "C"]);
+  }
+
+  await reset();
+  await paste(link("A"));
+  await page.evaluate(() => { window.rejectFolder = true; });
+  await page.getByRole("button", { name: /Download occurrence 1/ }).click();
+  await retry.waitFor();
+  assert.equal(await page.getByLabel("YouTube output directory").isEnabled(), true);
+  await retry.click();
+  await expectRuns(["A"]);
+  assert.equal(await page.evaluate(() => new Set(window.submissions).size), 2);
   await advance();
 
   // Select just one result. The unselected source must still be accepted.
@@ -193,7 +303,7 @@ try {
   }
   await expectRuns(ids);
   assert.deepEqual(errors, []);
-  console.log("YouTube navigation, append, FIFO, cancellation and nine-source batching passed.");
+  console.log("YouTube navigation, FIFO, scan and start retry, suspension, cancellation and nine-source batching passed.");
 } finally {
   await browser.close();
   await server?.close();

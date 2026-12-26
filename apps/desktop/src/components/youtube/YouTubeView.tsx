@@ -19,6 +19,7 @@ import {
 import {
   cancelYouTubeDownload,
   getYouTubeDownloadState,
+  getYouTubeRunOutcome,
   getYouTubeHelperStatus,
   installMediaToolchain,
   inspectYouTubeTranscripts,
@@ -144,6 +145,7 @@ interface ResultVideo {
 }
 
 interface DownloadGroup {
+  submission?: StartYouTubeDownloadRequest;
   scanPlanId: string;
   occurrenceIds: string[];
 }
@@ -484,11 +486,22 @@ export function YouTubeView({
   const startGroupRef = useRef(startGroup);
   startGroupRef.current = startGroup;
   // Runs a large selection as batches, one after another; see lib/youtube/startFlow.ts.
+  const cancelledHere = useRef<string | null>(null);
+  const [pendingBatchVideos, setPendingBatchVideos] = useState(0);
+  const [queueFailure, setQueueFailure] = useState<{
+    stage: "scan" | "start";
+    message: string;
+    changeFolder?: boolean;
+  } | null>(null);
   const batchesRef = useRef<BatchSequencer<DownloadGroup> | null>(null);
   if (batchesRef.current === null) {
     batchesRef.current = createBatchSequencer<DownloadGroup>({
       start: (group, context) => startGroupRef.current(group, context),
-      notify: (notice) => toast.error(notice.title, { description: notice.description })
+      onPendingChange: setPendingBatchVideos,
+      notify: (notice) => {
+        setQueueFailure({ stage: "start", message: notice.description, changeFolder: notice.changeFolder });
+        toast.warning(notice.title, { description: notice.description });
+      }
     });
   }
   const batches = batchesRef.current;
@@ -616,35 +629,73 @@ export function YouTubeView({
     setAcceptedRun(null);
   }, []);
 
-  // A successful start owns the slot even if its first status read failed.
-  // Back off until a snapshot or event arrives. Never resubmit on a read failure.
+  const clearWaiting = useCallback(() => {
+    batches.clear();
+    deferredLinksRef.current.clear();
+    if (autoScanTimerRef.current !== null) {
+      window.clearTimeout(autoScanTimerRef.current);
+      autoScanTimerRef.current = null;
+    }
+    setPendingInput(false);
+    setDeferredLinkCount(0);
+    setAutoStartPending(false);
+    setQueueFailure(null);
+  }, [batches]);
+
+  // Local Cancel already dropped everything queued at click time. Keep
+  // links appended while the native process was shutting down.
+  const settleCancellation = useCallback((id: string) => {
+    if (cancelledHere.current !== id) clearWaiting();
+    cancelledHere.current = null;
+  }, [clearWaiting]);
+
+  // Reconcile an accepted start immediately, then only after a quiet interval.
+  // An automatic resume may already have displaced our last live snapshot.
   useEffect(() => {
-    if (!acceptedRun) return;
+    const id = acceptedRun ?? runSnapshot?.runId;
+    if (!id || (!acceptedRun && isYouTubeRunTerminal(runSnapshot?.state))) return;
     let disposed = false;
-    let delay = 500;
+    let delay = acceptedRun ? 0 : 15000;
     let timer = window.setTimeout(reconcile, delay);
+    const current = () => !disposed && latestRunIdRef.current === id;
     async function reconcile() {
-      const snapshot = await getYouTubeDownloadState({ runId: acceptedRun }).catch(() => null);
-      if (disposed || latestRunIdRef.current !== acceptedRun) return;
-      if (snapshot && snapshot.runId === acceptedRun) {
+      if (!id || !current()) return;
+      const snapshot = await getYouTubeDownloadState({ runId: id }).catch(() => null);
+      if (!current()) return;
+      if (snapshot?.runId === id && snapshot.revision > latestRevisionRef.current) {
         applyRunSnapshot(snapshot);
         return;
       }
-      delay = Math.min(delay * 2, 15000);
+      if (snapshot?.runId !== id || isYouTubeRunSuspended(snapshot)) {
+        const outcome = await getYouTubeRunOutcome(id).catch(() => null);
+        if (!current()) return;
+        if (outcome) {
+          // Ignore late nonterminal events for this run. A fresh start resets
+          // the revision before asking for its own snapshot.
+          latestRevisionRef.current = Number.MAX_SAFE_INTEGER;
+          setAcceptedRun(null);
+          setRunSnapshot(null);
+          if (outcome === "cancelled") settleCancellation(id);
+          else {
+            if (outcome === "failed") toast.error("Download failed. See YouTube history for details.");
+            void batches.onRunTerminal(id);
+          }
+          return;
+        }
+      }
+      delay = Math.min(Math.max(500, delay * 2), 15000);
       timer = window.setTimeout(reconcile, delay);
     }
     return () => {
       disposed = true;
       window.clearTimeout(timer);
     };
-  }, [acceptedRun, applyRunSnapshot]);
+  }, [acceptedRun, runSnapshot, applyRunSnapshot, batches, settleCancellation]);
 
   useEffect(() => {
     if (!runSnapshot) return;
     const failures = [runSnapshot.error, ...runSnapshot.items.map((item) => item.error)];
     if (!failures.some((failure) => helperRecoveryKind(failure) === "reinstall")) return;
-    // Later queued groups would only start against the same broken helpers.
-    if (isYouTubeRunTerminal(runSnapshot.state)) batches.clear();
     if (helperRecoveryRunRef.current === runSnapshot.runId) return;
     helperRecoveryRunRef.current = runSnapshot.runId; // once per run, not per revision
     // A check already in flight reads the same helper files and will see the same state.
@@ -676,7 +727,7 @@ export function YouTubeView({
         if (disposed) cleanup();
         else unlisten = cleanup;
         const snapshot = await getYouTubeDownloadState({ runId: null });
-        if (!disposed) {
+        if (!disposed && latestRunIdRef.current === null) {
           // The first-load helper check already covers a run that finished before this mount.
           if (snapshot && isYouTubeRunTerminal(snapshot.state)) helperRecoveryRunRef.current = snapshot.runId;
           applyRunSnapshot(snapshot, true);
@@ -773,12 +824,10 @@ export function YouTubeView({
     ? formatYouTubeFailure(runSnapshot.error)
     : null;
   const downloadBusy = activeRun || isStarting || acceptedRun !== null;
-  // A suspended or cancelled run discards its successors in the effect below.
-  // Don't keep the form in auto-queue mode until some unrelated re-render.
-  const pendingBatches = batches.pendingVideos() > 0 && runSnapshot?.state !== "cancelled"
-    && !(runSnapshot && isYouTubeRunSuspended(runSnapshot));
+  const suspended = isYouTubeRunSuspended(runSnapshot);
+  const pendingBatches = pendingBatchVideos > 0;
   const hasQueue = downloadBusy || autoStartPending || deferredLinkCount > 0
-    || pendingInput || drainingLink || pendingBatches;
+    || pendingInput || drainingLink || pendingBatches || queueFailure !== null;
   downloadBusyRef.current = hasQueue;
   useLayoutEffect(() => onRetainQueue(hasQueue), [hasQueue, onRetainQueue]);
   const canPauseRun = activeRun && runSnapshot?.state === "running";
@@ -787,7 +836,7 @@ export function YouTubeView({
     ? 0
     : Math.max(0, Math.min(1, runSnapshot.progress.fraction)) * 100;
   const multipleResults = videos.length > 1;
-  const showQueueDownloads = queueSection === "queue" && !activeRun && !acceptedRun && !drainingLink && !autoStartPending && !isScanning && !pendingBatches;
+  const showQueueDownloads = queueSection === "queue" && !isScanning && (!hasQueue || isStarting);
   const fallbackLanguages = useMemo(
     () => languageOptions
       .map((option) => option.tag)
@@ -1025,7 +1074,9 @@ export function YouTubeView({
       if (autoStart && generation === scanGenerationRef.current) setAutoStartPending(true);
     } catch (error) {
       if (generation !== scanGenerationRef.current) return;
-      toast.error("YouTube scan failed", { description: formatYouTubeInvokeError(error) });
+      const message = formatYouTubeInvokeError(error);
+      if (autoStart) setQueueFailure({ stage: "scan", message });
+      toast.error("YouTube scan failed", { description: message });
       recoverFromHelperFailure(error);
     } finally {
       if (generation === scanGenerationRef.current) setIsScanning(false);
@@ -1034,38 +1085,33 @@ export function YouTubeView({
 
   useEffect(() => {
     if (!runSnapshot) return;
-    if (isYouTubeRunSuspended(runSnapshot) || runSnapshot.state === "cancelled") {
-      if (batches.pendingVideos() > 0) {
-        toast.warning("Remaining batches stopped. Select them again after resolving this run.");
-      }
-      batches.clear();
-    }
-    if (!isYouTubeRunTerminal(runSnapshot.state) && !isYouTubeRunSuspended(runSnapshot)) return;
+    if (!isYouTubeRunTerminal(runSnapshot.state)) return;
+    if (runSnapshot.state === "cancelled") settleCancellation(runSnapshot.runId);
     for (const item of runSnapshot.items) {
       if (!["completed", "completed_with_warnings", "skipped_existing"].includes(item.state)) {
         submittedVideos.current.delete(item.videoId);
       }
     }
-  }, [runSnapshot, batches]);
+  }, [runSnapshot, settleCancellation]);
 
   // Discover one waiting source at a time. Large pastes cannot evict
   // each other's plans or spend the entire scan TTL waiting in line.
   useEffect(() => {
-    if (downloadBusy || isScanning || autoStartPending || drainingLink
+    if (downloadBusy || suspended || queueFailure || isScanning || autoStartPending || drainingLink
         || batches.pendingVideos() > 0 || !helperReady || isCancelling) return;
     const next = deferredLinksRef.current.values().next().value;
     if (!next) return;
-    deferredLinksRef.current.delete(next.canonicalUrl);
-    setDeferredLinkCount(deferredLinksRef.current.size);
     setDrainingLink(true);
     void scanCompleteLinks([next], undefined, true).finally(() => {
       setDrainingLink(false);
     });
-  }, [downloadBusy, deferredLinkCount, isScanning, autoStartPending, drainingLink, helperReady, isCancelling, batches]);
+  }, [downloadBusy, suspended, queueFailure, deferredLinkCount, isScanning, autoStartPending, drainingLink, helperReady, isCancelling, batches]);
 
   useEffect(() => {
-    if (!autoStartPending || isScanning || downloadBusy) return;
+    if (!autoStartPending || isScanning || downloadBusy || queueFailure) return;
     setAutoStartPending(false);
+    // Transfer ownership to the sequencer only after a successful scan.
+    removeWaitingLink();
     const targets = videos.filter((video) => video.item.availability === "available"
       && !submittedVideos.current.has(video.item.videoId));
     if (targets.length === 0) {
@@ -1073,7 +1119,24 @@ export function YouTubeView({
       return;
     }
     void startDownloads(targets, true);
-  }, [autoStartPending, isScanning, downloadBusy, videos]);
+  }, [autoStartPending, isScanning, downloadBusy, queueFailure, videos]);
+
+  function removeWaitingLink() {
+    const url = deferredLinksRef.current.keys().next().value;
+    if (url !== undefined) deferredLinksRef.current.delete(url);
+    setDeferredLinkCount(deferredLinksRef.current.size);
+  }
+
+  function resolveQueueFailure(skip: boolean) {
+    if (!queueFailure || batches.isStarting()) return;
+    setQueueFailure(null);
+    if (queueFailure.stage === "scan") {
+      if (skip) removeWaitingLink();
+      return;
+    }
+    if (skip) void batches.skip();
+    else void batches.retry();
+  }
 
   function requestAutoScan(links: DetectedYouTubeLink[]): void {
     const fingerprint = completeLinkFingerprint(links);
@@ -1287,6 +1350,10 @@ export function YouTubeView({
         toast.message("Download not started", { description: "Choose a destination folder to start downloading." });
         return { started: false, reason: "no destination folder was chosen" };
       }
+      const send = (request: StartYouTubeDownloadRequest) => retryWhileBusy(
+        () => startYouTubeDownload(request),
+        { isCurrent: clickStillWanted, onWaiting: () => setWaitingForLookup(true) }
+      );
       const submit = async (scanPlanId: string) => {
         if (downloadMode !== "video_only") {
           const inspection = await requestTranscriptInspection(scanPlanId, group.occurrenceIds);
@@ -1309,29 +1376,28 @@ export function YouTubeView({
             });
           }
         }
-        // One submission id for every attempt: the backend replays an identical resubmission.
-        const clientSubmissionId = createClientId("youtube-submission");
-        return retryWhileBusy(
-          () => startYouTubeDownload({
-            clientSubmissionId,
-            scanPlanId,
-            selectedOccurrenceIds: group.occurrenceIds,
-            outputDir: resolvedOutputDir,
-            mode: downloadMode,
-            maxHeight,
-            preferredLanguage,
-            fallbackLanguages,
-            allowAutomaticCaptions: true,
-            continueWithoutTranscript: true
-          }),
-          { isCurrent: clickStillWanted, onWaiting: () => setWaitingForLookup(true) }
-        );
+        // Preserve the exact request across an ambiguous IPC failure. Native
+        // replay is keyed by submission ID AND the request fingerprint.
+        group.submission = {
+          clientSubmissionId: createClientId("youtube-submission"),
+          scanPlanId,
+          selectedOccurrenceIds: group.occurrenceIds,
+          outputDir: resolvedOutputDir,
+          mode: downloadMode,
+          maxHeight,
+          preferredLanguage,
+          fallbackLanguages,
+          allowAutomaticCaptions: true,
+          continueWithoutTranscript: true
+        };
+        return send(group.submission);
       };
       let response;
       try {
-        response = await submit(scan.scanPlanId);
+        response = await (group.submission ? send(group.submission) : submit(scan.scanPlanId));
       } catch (error) {
         if (!needsPlanRefresh(error)) throw error;
+        group.submission = undefined;
         // Only an explicit eviction/expiry permits a new plan. A transport
         // failure could hide an already accepted submission.
         const refreshed = await retryWhileBusy(() => scanYouTubeSource({
@@ -1358,14 +1424,6 @@ export function YouTubeView({
       runOutputDirRef.current = resolvedOutputDir;
       setQueueSection("active");
       setRunSnapshot(null);
-      try {
-        const snapshot = await getYouTubeDownloadState({ runId: response.receipt.runId });
-        if (snapshot) applyRunSnapshot(snapshot, true);
-      } catch {
-        // Start already committed. The next progress event can reconcile
-        // the run. Never report a failed start or discard its successors.
-        toast.warning("Download accepted. Waiting for progress…");
-      }
       return { started: true, runId: response.receipt.runId };
     } catch (error) {
       if (error instanceof BusyRetryCancelled) {
@@ -1379,7 +1437,11 @@ export function YouTubeView({
       const reason = describeBusyFailure(error) ?? formatYouTubeInvokeError(error);
       toast.error("YouTube download could not start", { description: reason });
       recoverFromHelperFailure(error);
-      return { started: false, reason };
+      // Only this explicit pre-admission rejection allows changing a frozen
+      // request. Transport failures may hide a successful submission.
+      const changeFolder = youtubeErrorFromUnknown(error).code === "OUTPUT_ROOT_INVALID";
+      if (changeFolder) group.submission = undefined;
+      return { started: false, reason, changeFolder };
     } finally {
       setIsStarting(false);
       setStartingOccurrenceIds(NO_OCCURRENCES);
@@ -1405,8 +1467,7 @@ export function YouTubeView({
       groups.length
     );
     if (batching) toast.message(batching.title, { description: batching.description });
-    // The first batch starts now; each later one starts when the run before it ends.  A start that
-    // fails clears the rest and says how many videos were left.
+    // Failed starts retain their batch and every successor for explicit retry.
     if (!deferred) {
       previousSources.current = new Set(detectedLinks.filter(link => link.complete).map(link => link.canonicalUrl));
       submittedVideos.current.clear();
@@ -1430,23 +1491,14 @@ export function YouTubeView({
 
   async function handleCancel(): Promise<void> {
     if (!runSnapshot || !activeRun) return;
-    // Cancel also drops every batch not yet started.  (A start in flight cannot be cancelled: the
-    // Cancel control exists only once a run does, and a start has no run until it succeeds.)
-    batches.clear();
-    // Cancelling also drops links waiting behind this run, or they would start the moment it ends.
-    deferredLinksRef.current.clear();
-    if (autoScanTimerRef.current !== null) {
-      window.clearTimeout(autoScanTimerRef.current);
-      autoScanTimerRef.current = null;
-      setPendingInput(false);
-    }
-    setDeferredLinkCount(0);
-    setAutoStartPending(false);
+    cancelledHere.current = runSnapshot.runId;
+    clearWaiting();
     setIsCancelling(true);
     try {
       const snapshot = await cancelYouTubeDownload({ runId: runSnapshot.runId });
       applyRunSnapshot(snapshot);
     } catch (error) {
+      cancelledHere.current = null;
       toast.error("Could not cancel YouTube run", { description: formatYouTubeInvokeError(error) });
     } finally {
       setIsCancelling(false);
@@ -1659,7 +1711,7 @@ export function YouTubeView({
               type="button"
               className="youtube-folder-field"
               onClick={() => void pickOutputDirectory()}
-              disabled={hasQueue}
+              disabled={hasQueue && !queueFailure?.changeFolder}
               aria-label="YouTube output directory"
               title={outputDir || "Choose a folder"}
             >
@@ -1712,6 +1764,23 @@ export function YouTubeView({
             {scanNotes.map((note) => (
               <p key={note.key} className="youtube-scan-note">{note.text}</p>
             ))}
+            {queueFailure ? (
+              <div className="youtube-scan-note">
+                <p>Queue paused. {queueFailure.message}{queueFailure.changeFolder ? " Choose a new Save to folder before retrying." : ""}</p>
+                <Button type="button" size="xs" variant="primary" disabled={!helperReady} onClick={() => resolveQueueFailure(false)}>
+                  Retry
+                </Button>{" "}
+                <Button type="button" size="xs" variant="outline" onClick={() => resolveQueueFailure(true)}>
+                  {queueFailure.stage === "scan" ? "Skip link" : "Skip batch"}
+                </Button>{" "}
+                <Button type="button" size="xs" variant="outline" onClick={clearWaiting}>Clear queue</Button>
+              </div>
+            ) : suspended && hasQueue ? (
+              <div className="youtube-scan-note">
+                Continue the interrupted download to resume this queue.{" "}
+                <Button type="button" size="xs" variant="outline" onClick={clearWaiting}>Clear queue</Button>
+              </div>
+            ) : null}
             {deferredLinkCount > 0 ? (
               <p className="youtube-scan-note">
                 {deferredLinkCount === 1 ? "1 new link is" : `${deferredLinkCount} new links are`} waiting. Keep the app open to download queued links.
