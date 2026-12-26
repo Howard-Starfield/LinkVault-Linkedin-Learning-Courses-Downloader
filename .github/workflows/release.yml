@@ -55,6 +55,7 @@ jobs:
       - run: npm run cargo:clippy -- --locked
       - run: npm run verify:release
       - run: npm --prefix apps/desktop run verify:youtube-queue-browser
+      - run: npm --prefix apps/desktop run verify:youtube-performance
       - run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --features youtube-process-test --test youtube_managed_process_windows
       - name: Reject lockfile drift
         run: git diff --exit-code -- apps/desktop/package-lock.json apps/desktop/src-tauri/Cargo.lock

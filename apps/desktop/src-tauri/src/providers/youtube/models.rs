@@ -249,6 +249,14 @@ pub struct YouTubeHistoryEntry {
 #[serde(rename_all = "camelCase")]
 pub struct ListYouTubeHistoryRequest {
     pub limit: Option<u32>,
+    pub before: Option<YouTubeHistoryCursor>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct YouTubeHistoryCursor {
+    pub created_at: i64,
+    pub run_id: String,
 }
 
 pub type GetYouTubeDownloadStateResponse = Option<TransientRunSnapshot>;

@@ -53,6 +53,7 @@ import {
   type StartYouTubeDownloadRequest,
   type YouTubeDownloadMode,
   type YouTubeError,
+  type YouTubeHistoryCursor,
   type YouTubeHistoryEntry,
   type YouTubeItemState,
   type YouTubePlayerSession,
@@ -61,6 +62,7 @@ import {
   type YouTubeScanItem,
   type YouTubeTranscriptTrack
 } from "../../lib/youtube/types";
+import { useQueueWindow } from "./useQueueWindow";
 import { YouTubeHistoryRow } from "./YouTubeHistoryRow";
 import { YouTubeResumePanel } from "./YouTubeResumePanel";
 import { YouTubePlayerPane } from "./YouTubePlayerPane";
@@ -467,9 +469,6 @@ export function YouTubeView({
   const [isCancelling, setIsCancelling] = useState(false);
   const [runSnapshot, setRunSnapshot] = useState<YouTubeRunSnapshot | null>(null);
   const [queueSection, setQueueSection] = useState<YouTubeQueueSection>("queue");
-  const [historyEntries, setHistoryEntries] = useState<YouTubeHistoryEntry[]>([]);
-  const [historyLoading, setHistoryLoading] = useState(mode === "history");
-  const [historyError, setHistoryError] = useState<string | null>(null);
   const [player, setPlayer] = useState<YouTubePlayerSession | null>(null);
   const [playerClosedCount, setPlayerClosedCount] = useState(0);
   const sourceInputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -593,29 +592,6 @@ export function YouTubeView({
     onPlayerOpenChange?.(player !== null);
     return () => onPlayerOpenChange?.(false);
   }, [mode, onPlayerOpenChange, player]);
-
-  useEffect(() => {
-    if (mode !== "history") return;
-    let disposed = false;
-    setHistoryLoading(true);
-    setHistoryError(null);
-    void listYouTubeHistory()
-      .then((entries) => {
-        if (disposed) return;
-        setHistoryEntries(entries);
-      })
-      .catch((error: unknown) => {
-        if (disposed) return;
-        setHistoryError(formatYouTubeInvokeError(error));
-        setHistoryEntries([]);
-      })
-      .finally(() => {
-        if (!disposed) setHistoryLoading(false);
-      });
-    return () => {
-      disposed = true;
-    };
-  }, [mode]);
 
   const applyRunSnapshot = useCallback((snapshot: YouTubeRunSnapshot | null, allowRunSwitch = false) => {
     if (!snapshot) return;
@@ -809,6 +785,11 @@ export function YouTubeView({
   const sectionVideos = useMemo(
     () => videosWithSection.filter((entry) => entry.section === queueSection),
     [videosWithSection, queueSection]
+  );
+  const queueWindow = useQueueWindow(sectionVideos);
+  const planKinds = useMemo(
+    () => new Map(scanPlans.map(plan => [plan.scanPlanId, plan.kind])),
+    [scanPlans]
   );
   // A run suspended after a failed resumed attempt is waiting for Continue in
   // the interrupted-downloads panel; it is neither running nor finished.
@@ -1063,9 +1044,8 @@ export function YouTubeView({
         // A video scan already carries its captions, so this probe answers instantly. Playlist
         // entries carry none: probing a sample would launch yt-dlp per entry and hold the single
         // discovery slot for a minute, so playlists are probed lazily (Language focus, or Download).
-        const captionedVideos = mergedVideos.filter((video) => mergedPlans.some(
-          (plan) => plan.scanPlanId === video.scanPlanId && plan.kind === "video"
-        ));
+        const videoPlans = new Set(mergedPlans.filter(plan => plan.kind === "video").map(plan => plan.scanPlanId));
+        const captionedVideos = mergedVideos.filter(video => videoPlans.has(video.scanPlanId));
         // Probe a bounded sample only — never full-playlist caption inspection after scan.
         if (captionedVideos.length > 0) {
           await refreshDetectedLanguages(captionedVideos, generation, YOUTUBE_LANGUAGE_PROBE_LIMIT);
@@ -1607,9 +1587,6 @@ export function YouTubeView({
         hidden={player !== null}
         playerClosedCount={playerClosedCount}
         onPlay={setPlayer}
-        entries={historyEntries}
-        loading={historyLoading}
-        error={historyError}
         onOpenFolder={async (entry) => {
           try {
             await openYouTubeDownloadFolder({
@@ -1825,8 +1802,14 @@ export function YouTubeView({
             className={`queue-section-panel queue-section-panel-${queueSection}`}
             aria-label={`${queueSection} YouTube downloads`}
           >
-            <ol className="youtube-result-list" aria-label="Scanned YouTube occurrences">
-              {sectionVideos.map(({ video, state }) => {
+            <ol
+              ref={queueWindow.listRef}
+              style={queueWindow.style}
+              className="youtube-result-list"
+              aria-label="Scanned YouTube occurrences"
+            >
+              {queueWindow.rows.map(({ index, style }) => {
+                const { video, state } = sectionVideos[index];
                 const outcome = runItems.get(video.item.occurrenceId);
                 const available = video.item.availability === "available";
                 const availabilityLabel = video.item.availability === "unknown" ? "Unconfirmed" : "Unavailable";
@@ -1847,15 +1830,29 @@ export function YouTubeView({
                   : null;
                 const progressDetail = percent !== null ? youtubeProgressDetail(percent, runBytes) : "";
                 const duration = formatDuration(video.item.durationSeconds);
-                const plan = scanPlans.find((candidate) => candidate.scanPlanId === video.scanPlanId);
-                const kind = plan?.kind === "playlist" ? "playlist" : "video";
+                const kind = planKinds.get(video.scanPlanId) === "playlist" ? "playlist" : "video";
                 const meta = [detectedKindLabel(kind), video.item.channelName, duration].filter(Boolean).join(" · ");
                 const showRowDownload = showQueueDownloads && !multipleResults;
                 const showInlineDownload = showQueueDownloads && multipleResults && available;
                 const showFileAction = queueSection === "completed"
                   && (state === "completed" || state === "completed_with_warnings" || state === "skipped_existing");
                 return (
-                  <li key={video.item.occurrenceId} className="youtube-result-row" data-state={state} data-unavailable={!available || undefined}>
+                  <li
+                    key={video.item.occurrenceId}
+                    className="youtube-result-row"
+                    ref={queueWindow.measure}
+                    style={style}
+                    data-index={index}
+                    aria-posinset={index + 1}
+                    aria-setsize={sectionVideos.length}
+                    onFocus={() => queueWindow.setFocused(video.item.occurrenceId)}
+                    onBlur={event => {
+                      // A blur runs before the next focus. Keep both rows mounted during Tab.
+                      if (!queueWindow.listRef.current?.contains(event.relatedTarget)) queueWindow.setFocused(null);
+                    }}
+                    data-state={state}
+                    data-unavailable={!available || undefined}
+                  >
                     <div className="youtube-result-copy">
                       <strong>{video.item.title}</strong>
                       <span>{meta || video.item.sourceUrl}</span>
@@ -1929,9 +1926,6 @@ export function YouTubeView({
               {queueSection === "queue" && isScanning && videos.length === 0 ? (
                 <YouTubeScanSkeletonRows count={YOUTUBE_SCAN_SKELETON_COUNT} />
               ) : null}
-              {queueSection === "queue" && isScanning && videos.length > 0 ? (
-                <YouTubeScanSkeletonRows count={1} />
-              ) : null}
               {!isScanning && sectionVideos.length === 0 ? (
                 <li className="youtube-result-empty" aria-live="polite">
                   {queueSection === "queue" && videos.length === 0
@@ -1940,6 +1934,11 @@ export function YouTubeView({
                 </li>
               ) : null}
             </ol>
+            {queueSection === "queue" && isScanning && videos.length > 0 ? (
+              <ol className="youtube-result-list" aria-hidden="true">
+                <YouTubeScanSkeletonRows count={1} />
+              </ol>
+            ) : null}
             {isScanning && queueSection === "queue" ? (
               <p className="youtube-scanning" role="status">Finding videos…</p>
             ) : null}
@@ -1985,23 +1984,47 @@ function formatYouTubeHistoryState(state: string): string {
   return state.split("_").join(" ");
 }
 
+const HISTORY_PAGE_SIZE = 50;
+
 function YouTubeHistoryPage({
-  entries,
-  loading,
-  error,
   hidden,
   playerClosedCount,
   onOpenFolder,
   onPlay
 }: {
   hidden: boolean;
-  entries: YouTubeHistoryEntry[];
-  loading: boolean;
-  error: string | null;
   playerClosedCount: number;
   onOpenFolder: (entry: YouTubeHistoryEntry) => void | Promise<void>;
   onPlay: (session: YouTubePlayerSession) => void;
 }) {
+  const [cursors, setCursors] = useState<YouTubeHistoryCursor[]>([]);
+  const [entries, setEntries] = useState<YouTubeHistoryEntry[]>([]);
+  const [hasOlder, setHasOlder] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let disposed = false;
+    setLoading(true);
+    setError(null);
+    setEntries([]);
+    // The extra row is a lookahead. Seek from the last displayed row.
+    void listYouTubeHistory({ limit: HISTORY_PAGE_SIZE + 1, before: cursors[cursors.length - 1] })
+      .then(page => {
+        if (disposed) return;
+        setHasOlder(page.length > HISTORY_PAGE_SIZE);
+        setEntries(page.slice(0, HISTORY_PAGE_SIZE));
+      })
+      .catch((failure: unknown) => {
+        if (!disposed) setError(formatYouTubeInvokeError(failure));
+      })
+      .finally(() => {
+        if (!disposed) setLoading(false);
+      });
+    return () => { disposed = true; };
+  }, [cursors]);
+
+  const last = entries[entries.length - 1];
   return (
     <div
       className="lv-workspace download-history-workspace youtube-history-workspace"
@@ -2011,8 +2034,17 @@ function YouTubeHistoryPage({
         <p className="download-history-count">
           {loading
             ? "Loading history…"
-            : `${entries.length} completed download${entries.length === 1 ? "" : "s"}`}
+            : `Page ${cursors.length + 1} · ${entries.length} download${entries.length === 1 ? "" : "s"}`}
         </p>
+        {(cursors.length > 0 || hasOlder || error) && (
+          <nav aria-label="YouTube history pages">
+            <Button size="xs" variant="ghost" disabled={loading || !cursors.length}
+              onClick={() => setCursors(cursors.slice(0, -1))}>Newer</Button>
+            <Button size="xs" variant="ghost" disabled={loading || !hasOlder || !last}
+              onClick={() => setCursors([...cursors, { createdAt: last.createdAt, runId: last.runId }])}>Older</Button>
+            {error && <Button size="xs" variant="ghost" onClick={() => setCursors([...cursors])}>Retry</Button>}
+          </nav>
+        )}
       </div>
       {error ? (
         <div className="youtube-helper-error" role="alert">{error}</div>

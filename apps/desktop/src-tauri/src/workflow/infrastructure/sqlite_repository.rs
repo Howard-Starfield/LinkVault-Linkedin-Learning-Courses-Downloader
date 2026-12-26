@@ -15,6 +15,43 @@ use crate::workflow::ports::repository::WorkflowRepository;
 pub struct SqliteWorkflowRepository;
 
 impl SqliteWorkflowRepository {
+    /// Seek through finished runs without sorting large request bodies or
+    /// retaining a page of them. The caller projects each row on its reader.
+    pub(crate) fn terminal_page<T>(
+        connection: &Connection,
+        workflow_type: &WorkflowType,
+        before: Option<(i64, &str)>,
+        limit: i64,
+        project: impl Fn(&RunRecord) -> T,
+    ) -> Result<Vec<T>, WorkflowError> {
+        let mut keys = connection.prepare(
+            "SELECT rowid FROM workflow_runs
+             WHERE workflow_type = ?1
+               AND state IN ('succeeded','succeeded_with_warnings','failed','cancelled')
+               AND (?2 IS NULL OR (created_at, id) < (?2, ?3))
+             ORDER BY created_at DESC, id DESC LIMIT ?4",
+        )?;
+        let mut lookup = connection.prepare(
+            "SELECT id, workflow_type, provider, state, legacy_origin, legacy_id,
+                    request_json, output_root, error_message, created_at, updated_at, completed_at
+             FROM workflow_runs WHERE rowid = ?1",
+        )?;
+        // Keep the key cursor open for a single SQLite read snapshot. A join
+        // with a second ORDER BY would spool the page's large JSON bodies.
+        let mut rows = keys.query(params![
+            workflow_type.as_str(),
+            before.map(|cursor| cursor.0),
+            before.map(|cursor| cursor.1),
+            limit
+        ])?;
+        let mut page = Vec::new();
+        while let Some(key) = rows.next()? {
+            let run = lookup.query_row([key.get::<_, i64>(0)?], map_run)?;
+            page.push(project(&run));
+        }
+        Ok(page)
+    }
+
     /// A claimed step that never acquired a worker must be ready immediately,
     /// without consuming an execution attempt or undoing concurrent cancellation.
     pub fn release_unstarted_claim(
