@@ -742,16 +742,16 @@ fn quote_windows_argument(argument: &OsStr) -> Vec<u16> {
             continue;
         }
         if unit == '"' as u16 {
-            output.extend(std::iter::repeat('\\' as u16).take(backslashes * 2 + 1));
+            output.extend(std::iter::repeat_n('\\' as u16, backslashes * 2 + 1));
             output.push(unit);
             backslashes = 0;
             continue;
         }
-        output.extend(std::iter::repeat('\\' as u16).take(backslashes));
+        output.extend(std::iter::repeat_n('\\' as u16, backslashes));
         backslashes = 0;
         output.push(unit);
     }
-    output.extend(std::iter::repeat('\\' as u16).take(backslashes * 2));
+    output.extend(std::iter::repeat_n('\\' as u16, backslashes * 2));
     output.push('"' as u16);
     output
 }

@@ -6,7 +6,7 @@ authors = ["LinkedVault"]
 license = "MIT"
 repository = "https://github.com/Howard-Starfield/LinkVault-Linkedin-Learning-Courses-Downloader"
 edition = "2021"
-rust-version = "1.77.2"
+rust-version = "1.89.0"
 default-run = "linkvault"
 
 [lib]
@@ -53,12 +53,12 @@ chrono = { version = "0.4", features = ["serde"] }
 image = { version = "0.24.9", default-features = false, features = ["jpeg", "png", "webp"] }
 mime = "0.3"
 regex = "1"
-rusqlite = { version = "0.32", features = ["backup", "bundled"] }
+rusqlite = { version = "0.41", features = ["backup", "bundled", "fallible_uint"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "cookies", "json", "rustls-tls-native-roots"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 semver = "1"
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-dialog = "2"
@@ -82,8 +82,9 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_SystemInformation",
   "Win32_System_Threading",
 ] }
-zip = { version = "2", default-features = false, features = ["deflate"] }
-tauri-plugin-updater = "2"
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
+# The Windows channel publishes signed raw NSIS installers, never legacy ZIP bundles.
+tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls"] }
 
 [dev-dependencies]
 wiremock = "0.6"

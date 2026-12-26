@@ -79,7 +79,7 @@ Your downloads are saved into the folder you picked. Your saved session is prote
 ## Requirements
 
 - Node.js with npm (Node 20.19+ or 22.12+ recommended)
-- Rust toolchain (MSRV **1.77.2**)
+- Rust toolchain (MSRV **1.89.0**)
 - Microsoft C++ Build Tools or Visual Studio Build Tools
 - Microsoft WebView2 Runtime
 

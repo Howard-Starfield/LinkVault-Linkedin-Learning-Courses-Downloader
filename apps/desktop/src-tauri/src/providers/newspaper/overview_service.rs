@@ -82,12 +82,12 @@ fn job_has_live_activity(job: &NewspaperJob, batch: Option<&NewspaperBatch>, now
     match job.status.as_str() {
         "active" | "optimizing" => true,
         "queued" => {
-            job.retry_at.map_or(true, |retry_at| retry_at <= now)
-                && batch.map_or(true, |batch| {
+            job.retry_at.is_none_or(|retry_at| retry_at <= now)
+                && batch.is_none_or(|batch| {
                     matches!(batch.status.as_str(), "queued" | "scheduled" | "active")
                         && batch
                             .scheduled_at
-                            .map_or(true, |scheduled_at| scheduled_at <= now)
+                            .is_none_or(|scheduled_at| scheduled_at <= now)
                 })
         }
         _ => false,
