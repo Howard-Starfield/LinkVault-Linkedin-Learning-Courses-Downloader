@@ -183,11 +183,7 @@ fn ensure_writable_child_dir(
 }
 
 fn probe_writable_dir(path: &Path) -> Result<(), StoragePathError> {
-    let probe_path = path.join(format!(
-        ".linkvault-write-probe-{}-{}",
-        std::process::id(),
-        now_nanos()
-    ));
+    let probe_path = path.join(probe_name(now_nanos()));
     let probe_result = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -203,6 +199,19 @@ fn probe_writable_dir(path: &Path) -> Result<(), StoragePathError> {
 
     let _ = fs::remove_file(probe_path);
     Ok(())
+}
+
+fn probe_name(timestamp: u128) -> String {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Concurrent helper launches can observe the same Windows clock tick.
+    // Only uniqueness is needed here, not ordering of other memory accesses.
+    static NEXT_PROBE: AtomicUsize = AtomicUsize::new(0);
+    let sequence = NEXT_PROBE.fetch_add(1, Ordering::Relaxed);
+    format!(
+        ".linkvault-write-probe-{}-{timestamp}-{sequence}",
+        std::process::id()
+    )
 }
 
 fn is_symlink_or_reparse(metadata: &fs::Metadata) -> bool {
@@ -282,6 +291,13 @@ mod tests {
             data_dir,
             PathBuf::from(r"C:\Users\howard\AppData\Local\Programs\LinkedVault\LinkVaultData")
         );
+    }
+
+    #[test]
+    fn simultaneous_write_probes_have_distinct_names_on_the_same_clock_tick() {
+        let first = probe_name(123);
+        let second = probe_name(123);
+        assert_ne!(first, second);
     }
 
     #[test]
