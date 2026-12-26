@@ -377,6 +377,8 @@ function readPreviewScans(): Record<string, ScanYouTubeSourceResponse> {
 function writePreviewScan(response: ScanYouTubeSourceResponse): void {
   const all = readPreviewScans();
   all[response.scanPlanId] = response;
+  // Match the native plan cache so previews exercise eviction recovery.
+  for (const key of Object.keys(all).slice(0, -8)) delete all[key];
   writeStoredValue(PREVIEW_SCANS_KEY, all);
   writeStoredValue(PREVIEW_SCAN_KEY, response);
 }
@@ -427,7 +429,7 @@ function scanPreviewSource(request: ScanYouTubeSourceRequest): ScanYouTubeSource
     };
   });
   const response: ScanYouTubeSourceResponse = {
-    scanPlanId: `preview-scan-${Date.now()}`,
+    scanPlanId: `preview-scan-${request.clientOperationId}`,
     expiresAt: new Date(Date.now() + 15 * 60_000).toISOString(),
     kind: playlist ? "playlist" : "video",
     title: playlist ? "Playlist" : sourceId,
@@ -449,7 +451,7 @@ function inspectPreviewTranscripts(
 ): InspectYouTubeTranscriptsResponse {
   const scan = findPreviewScan(request.scanPlanId);
   if (!scan || scan.scanPlanId !== request.scanPlanId) {
-    throw new Error("The preview scan has expired. Scan the source again.");
+    throw { code: "SCAN_PLAN_NOT_FOUND", message: "The preview scan has expired." };
   }
   const selected = new Set<string>();
   const occurrences: YouTubeTranscriptOccurrence[] = [];
@@ -525,7 +527,7 @@ function buildUiMockScan(): ScanYouTubeSourceResponse {
 function startPreviewDownload(request: StartYouTubeDownloadRequest): StartYouTubeDownloadResponse {
   const scan = findPreviewScan(request.scanPlanId);
   if (!scan || scan.scanPlanId !== request.scanPlanId) {
-    throw new Error("The preview scan has expired. Scan the source again.");
+    throw { code: "SCAN_PLAN_NOT_FOUND", message: "The preview scan has expired." };
   }
   const selected = new Set(request.selectedOccurrenceIds);
   const selectedItems = scan.items.filter((item) => selected.has(item.occurrenceId));

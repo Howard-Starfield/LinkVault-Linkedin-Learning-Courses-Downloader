@@ -446,6 +446,7 @@ export default function App() {
   const [emulatorJobs, setEmulatorJobs] = useState<QueuedDownloadJob[]>([]);
   const [emulatorEvents, setEmulatorEvents] = useState<PersistedJobEvent[]>([]);
   const [queueSection, setQueueSection] = useState<DownloadQueueSection>("queue");
+  const [retainYouTubeQueue, setRetainYouTubeQueue] = useState(false);
   const [activeView, setActiveView] = useState<AppView>("downloads");
   const [clippingGallerySummary, setClippingGallerySummary] = useState<{
     total: number;
@@ -2684,17 +2685,22 @@ export default function App() {
           </div>
         ) : null}
         <div className="lv-content" data-active-view={activeView}>
+          {/* One queue owner across route changes. Background mode renders no view. */}
+          {(retainYouTubeQueue || activeView === "youtube" || activeView === "youtube-history") && (
+            <YouTubeView
+              mode={activeView === "youtube" ? "downloads" : activeView === "youtube-history" ? "history" : "background"}
+              onRetainQueue={setRetainYouTubeQueue}
+              onPlayerOpenChange={setLinkedinCinema}
+            />
+          )}
           {activeView === "newspaper-clippings" && activeSearchQuery && !isClippingDetailOpen && !clippingNavigation.pendingClippingId ? (
             <NewspaperClippingSearch query={activeSearchQuery} onOpen={(id) => void clippingNavigation.openClipping(id)} />
           ) : activeView === "coursera" ? (
             <CourseraView />
           ) : activeView === "coursera-history" ? (
             <CourseraView mode="history" />
-          ) : activeView === "youtube" ? (
-            <YouTubeView />
-          ) : activeView === "youtube-history" ? (
-            <YouTubeView mode="history" onPlayerOpenChange={setLinkedinCinema} />
-          ) : activeView === "newspaper-download" ? (
+          ) : activeView === "youtube" || activeView === "youtube-history" ? null
+          : activeView === "newspaper-download" ? (
             <NewspaperView
               onRequestQueueProcess={(options) => ensureNewspaperQueueProcessing(options ?? null, true)}
             />
