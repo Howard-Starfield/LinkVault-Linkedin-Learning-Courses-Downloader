@@ -645,9 +645,9 @@ export function YouTubeView({
   // Local Cancel already dropped everything queued at click time. Keep
   // links appended while the native process was shutting down.
   const settleCancellation = useCallback((id: string) => {
-    if (cancelledHere.current !== id) clearWaiting();
+    if (cancelledHere.current !== id && batches.acceptsCancellation(id)) clearWaiting();
     cancelledHere.current = null;
-  }, [clearWaiting]);
+  }, [batches, clearWaiting]);
 
   // Reconcile an accepted start immediately, then only after a quiet interval.
   // An automatic resume may already have displaced our last live snapshot.

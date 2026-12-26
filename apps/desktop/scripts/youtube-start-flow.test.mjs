@@ -375,6 +375,22 @@ test("clearing the pending tail updates the view and permits a new sequence", as
   assert.deepEqual(counts, [5, 0, 0, 3]);
 });
 
+test("only the current owner can cancel a queue while its first receipt is pending or stalled", async () => {
+  let release;
+  const wait = new Promise(resolve => { release = resolve; });
+  const { sequencer } = harness([{ started: true, runId: "old" }, () => wait]);
+  await sequencer.begin(batches(1));
+  assert.equal(sequencer.acceptsCancellation("old"), true);
+  const start = sequencer.begin(batches(1, 2));
+  assert.equal(sequencer.acceptsCancellation("old"), false);
+  release({ started: false, reason: "busy" });
+  await start;
+  assert.equal(sequencer.acceptsCancellation("old"), false);
+  await sequencer.retry();
+  assert.equal(sequencer.acceptsCancellation("old"), false);
+  assert.equal(sequencer.acceptsCancellation("run-3"), true);
+});
+
 test("a begin while a start is in flight is ignored and does not replace the queue", async () => {
   let release;
   const gate = new Promise((resolve) => { release = resolve; });
