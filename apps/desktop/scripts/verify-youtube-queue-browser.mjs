@@ -18,16 +18,26 @@ try {
   await page.addInitScript(() => {
     localStorage.setItem("linkvault.youtube.outputDir", "C:/Preview");
     const realTimeout = window.setTimeout.bind(window);
-    const steps = [];
+    const realClearTimeout = window.clearTimeout.bind(window);
+    const steps = new Map();
+    let nextTimer = -1;
+    window.clearTimeout = id => {
+      if (!steps.delete(id)) realClearTimeout(id);
+    };
     window.setTimeout = (fn, delay, ...args) => {
       if (window.busyAttempts && [200, 400, 800, 1200, 1600, 2000].includes(delay)) {
         return realTimeout(fn, 1, ...args);
       }
       if (delay !== 360) return realTimeout(fn, delay, ...args);
-      steps.push(fn);
-      return -steps.length;
+      const id = nextTimer--;
+      steps.set(id, fn);
+      return id;
     };
-    window.advancePreview = () => steps.shift()?.();
+    window.advancePreview = () => {
+      const [id, fn] = steps.entries().next().value ?? [];
+      steps.delete(id);
+      fn?.();
+    };
     window.starts = [];
     window.submissions = [];
     window.busyAttempts = 0;
@@ -232,6 +242,27 @@ try {
   await retry.click();
   await expectRuns(["A"]);
   assert.equal(await page.evaluate(() => new Set(window.submissions).size), 2);
+  await advance();
+
+  // Cancelling a previous interrupted run cannot clear a newer stalled
+  // queue, even before the new run has a receipt to take over the live slot.
+  await startA();
+  await page.locator(".youtube-results-toolbar").getByRole("button", { name: "Cancel" }).waitFor();
+  await page.evaluate(() => window.changeState("paused"));
+  await page.getByLabel("YouTube output directory").evaluate(button => {
+    if (button.disabled) throw new Error("Single suspended run retained queue controls");
+  });
+  await paste(["B", "C"].map(link).join("\n"));
+  await page.evaluate(() => { window.busyAttempts = 9; });
+  await page.getByRole("button", { name: "Download all", exact: true }).click();
+  await retry.waitFor();
+  await page.evaluate(() => window.changeState("cancelled"));
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.ok(await retry.isVisible(), "Cancelling the previous run cleared the new queue");
+  await retry.click();
+  await expectRuns(["A", "B"]);
+  await advance();
+  await expectRuns(["A", "B", "C"]);
   await advance();
 
   // Select just one result. The unselected source must still be accepted.

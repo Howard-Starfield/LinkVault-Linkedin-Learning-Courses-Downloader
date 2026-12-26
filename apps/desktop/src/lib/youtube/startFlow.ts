@@ -77,6 +77,8 @@ export interface BatchSequencer<Group> {
   skip(): Promise<void>;
   /** Drops every batch not yet started (cancel or a deliberate reset). */
   clear(): void;
+  /** Does this cancellation apply to the current queue? */
+  acceptsCancellation(runId: string): boolean;
   isStarting(): boolean;
   pendingVideos(): number;
 }
@@ -170,6 +172,10 @@ export function createBatchSequencer<Group extends { occurrenceIds: readonly str
       ports.onPendingChange?.(0);
       awaitedRunId = null;
     },
+    // A run observed on mount can have deferred links without a local
+    // batch. Once a new start owns the queue, ignore the older run.
+    acceptsCancellation: runId => !starting && !stalled
+      && (awaitedRunId === null || awaitedRunId === runId),
     isStarting: () => starting,
     pendingVideos
   };
