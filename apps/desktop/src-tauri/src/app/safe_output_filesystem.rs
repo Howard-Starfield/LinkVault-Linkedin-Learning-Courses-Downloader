@@ -290,26 +290,31 @@ pub struct ExistingOutputDirectoryLease {
 }
 
 #[cfg(windows)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct StableIdentity {
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct StableIdentity {
     volume_serial_number: u32,
     file_index: u64,
 }
 
 #[cfg(unix)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct StableIdentity {
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct StableIdentity {
     device: u64,
     inode: u64,
 }
 
 #[cfg(not(any(windows, unix)))]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct StableIdentity;
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct StableIdentity;
 
 impl ValidatedOutputRoot {
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Opaque identity from the guarded directory, shared by path aliases.
+    pub(crate) fn directory_identity(&self) -> Result<StableIdentity, SafeOutputError> {
+        Ok(self.root_lease()?.identity)
     }
 
     /// The canonical form of the admitted root, for containment checks.

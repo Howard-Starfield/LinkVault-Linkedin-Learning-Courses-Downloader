@@ -197,6 +197,13 @@ export async function getYouTubeDownloadState(
   return readPreviewRun();
 }
 
+export type YouTubeRunOutcome = "succeeded" | "succeeded_with_warnings" | "failed" | "cancelled";
+
+export async function getYouTubeRunOutcome(runId: string): Promise<YouTubeRunOutcome | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<YouTubeRunOutcome | null>("get_youtube_run_outcome", { runId });
+}
+
 export async function cancelYouTubeDownload(
   request: CancelYouTubeRunRequest
 ): Promise<YouTubeRunSnapshot | null> {

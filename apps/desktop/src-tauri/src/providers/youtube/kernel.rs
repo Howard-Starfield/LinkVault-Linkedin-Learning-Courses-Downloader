@@ -111,13 +111,16 @@ impl ResumeLedger for WorkflowRuntime {
         root: &str,
         decide: &mut dyn FnMut(&std::collections::HashSet<String>),
     ) {
-        self.with_drain_lock(|| {
-            if let Some(shared) =
-                crate::providers::youtube::resume::staging_shared_with_others(self, run_id, root)
-            {
+        // A disconnected drive can be slow to resolve. Check ownership
+        // outside the shared lock, then reject stale results before deletion.
+        let admissions = self.youtube_admissions();
+        if let Some(shared) =
+            crate::providers::youtube::resume::staging_shared_with_others(self, run_id, root)
+        {
+            if let Some(_guard) = self.guard_youtube_cleanup(admissions) {
                 decide(&shared);
             }
-        });
+        }
     }
 
     fn record_expected_bytes(&self, run_id: &str, item_key: &str, bytes: u64) {
