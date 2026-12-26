@@ -54,10 +54,6 @@ pub trait ResumeLedger: Send + Sync {
         last_revision: u64,
     ) -> PauseCommit;
 
-    /// Staging directory names that other unfinished runs under `root` still
-    /// reference; they must survive this run's cleanup.
-    fn shared_staging(&self, run_id: &str, root: &str) -> std::collections::HashSet<String>;
-
     /// Run `decide` with the shared set while holding the lock that
     /// serializes new admissions, so a cleanup that follows cannot race one.
     fn with_shared_staging(
@@ -65,9 +61,7 @@ pub trait ResumeLedger: Send + Sync {
         run_id: &str,
         root: &str,
         decide: &mut dyn FnMut(&std::collections::HashSet<String>),
-    ) {
-        decide(&self.shared_staging(run_id, root));
-    }
+    );
 }
 
 /// Result of committing a pause for the user.
@@ -118,14 +112,12 @@ impl ResumeLedger for WorkflowRuntime {
         decide: &mut dyn FnMut(&std::collections::HashSet<String>),
     ) {
         self.with_drain_lock(|| {
-            decide(&crate::providers::youtube::resume::staging_shared_with_others(
-                self, run_id, root,
-            ))
+            if let Some(shared) =
+                crate::providers::youtube::resume::staging_shared_with_others(self, run_id, root)
+            {
+                decide(&shared);
+            }
         });
-    }
-
-    fn shared_staging(&self, run_id: &str, root: &str) -> std::collections::HashSet<String> {
-        crate::providers::youtube::resume::staging_shared_with_others(self, run_id, root)
     }
 
     fn record_expected_bytes(&self, run_id: &str, item_key: &str, bytes: u64) {
@@ -987,8 +979,8 @@ mod tests {
                 .push((item_key.to_string(), bytes));
         }
 
-        fn shared_staging(&self, _: &str, _: &str) -> std::collections::HashSet<String> {
-            Default::default()
+        fn with_shared_staging(&self, _: &str, _: &str, decide: &mut dyn FnMut(&std::collections::HashSet<String>)) {
+            decide(&Default::default());
         }
 
         fn pause_for_user(&self, run_id: &str, reason: &str, code: &str, _: u64) -> PauseCommit {
@@ -1173,8 +1165,8 @@ mod tests {
                 true
             }
             fn record_expected_bytes(&self, _: &str, _: &str, _: u64) {}
-            fn shared_staging(&self, _: &str, _: &str) -> std::collections::HashSet<String> {
-                Default::default()
+            fn with_shared_staging(&self, _: &str, _: &str, decide: &mut dyn FnMut(&std::collections::HashSet<String>)) {
+                decide(&Default::default());
             }
             fn pause_for_user(&self, run_id: &str, _: &str, _: &str, _: u64) -> PauseCommit {
                 let already = self
@@ -1238,8 +1230,8 @@ mod tests {
                 true
             }
             fn record_expected_bytes(&self, _: &str, _: &str, _: u64) {}
-            fn shared_staging(&self, _: &str, _: &str) -> std::collections::HashSet<String> {
-                Default::default()
+            fn with_shared_staging(&self, _: &str, _: &str, decide: &mut dyn FnMut(&std::collections::HashSet<String>)) {
+                decide(&Default::default());
             }
             fn pause_for_user(&self, run_id: &str, _: &str, _: &str, _: u64) -> PauseCommit {
                 // The durable pause committed; the user's cancel arrives
@@ -1294,8 +1286,8 @@ mod tests {
                 true
             }
             fn record_expected_bytes(&self, _: &str, _: &str, _: u64) {}
-            fn shared_staging(&self, _: &str, _: &str) -> std::collections::HashSet<String> {
-                Default::default()
+            fn with_shared_staging(&self, _: &str, _: &str, decide: &mut dyn FnMut(&std::collections::HashSet<String>)) {
+                decide(&Default::default());
             }
             fn pause_for_user(&self, _: &str, _: &str, _: &str, _: u64) -> PauseCommit {
                 PauseCommit::AlreadyCancelled
@@ -1392,8 +1384,8 @@ mod tests {
                 true
             }
             fn record_expected_bytes(&self, _: &str, _: &str, _: u64) {}
-            fn shared_staging(&self, _: &str, _: &str) -> std::collections::HashSet<String> {
-                Default::default()
+            fn with_shared_staging(&self, _: &str, _: &str, decide: &mut dyn FnMut(&std::collections::HashSet<String>)) {
+                decide(&Default::default());
             }
             fn pause_for_user(&self, _: &str, _: &str, _: &str, _: u64) -> PauseCommit {
                 PauseCommit::Failed("database or disk is full".to_string())

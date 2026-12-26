@@ -794,9 +794,11 @@ pub(super) fn cancel_youtube_download_blocking(
             .map_err(|error| YouTubeError::new("CANCEL_FAILED", error.to_string()))?;
         // Only a run with no attached control has no executor to clean up.
         if let Some(run) = paused.filter(|_| !live.has_active_run(run_id)) {
-            let shared =
-                resume::staging_shared_with_others(runtime, run_id, &run.output_root);
-            resume::discard_paused_run_staging(&run, &shared);
+            if let Some(shared) =
+                resume::staging_shared_with_others(runtime, run_id, &run.output_root)
+            {
+                resume::discard_paused_run_staging(&run, &shared);
+            }
             live.publish_snapshot(snapshot.clone());
         }
         Ok::<_, YouTubeError>(snapshot)
