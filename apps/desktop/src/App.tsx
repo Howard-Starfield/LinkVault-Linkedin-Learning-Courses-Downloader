@@ -421,6 +421,7 @@ export default function App() {
   const [isRecoveringNewspaperLibrary, setIsRecoveringNewspaperLibrary] = useState(false);
   const [newspaperSnapshotRootsRefreshToken, setNewspaperSnapshotRootsRefreshToken] = useState(0);
   const [isRepairingNewspaperLibrary, setIsRepairingNewspaperLibrary] = useState(false);
+  const updateInFlight = useRef(false);
   const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
   const [isInstallingUpdate, setIsInstallingUpdate] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
@@ -587,7 +588,7 @@ export default function App() {
   useEffect(() => {
     if (startupUpdateCheckedRef.current) return;
     startupUpdateCheckedRef.current = true;
-    void checkForUpdatesOnLaunch();
+    void checkForUpdates(true);
   }, []);
 
   function ensureNewspaperQueueProcessing(
@@ -1899,7 +1900,10 @@ export default function App() {
     }
   }
 
-  async function checkForUpdates() {
+  async function checkForUpdates(silent = false) {
+    if (!isTauriRuntime() && silent) return;
+    if (updateInFlight.current) return;
+    updateInFlight.current = true;
     setIsCheckingUpdate(true);
     try {
       const update = await checkForAppUpdate();
@@ -1908,26 +1912,14 @@ export default function App() {
         setUpdateBannerDismissed(false);
         return;
       }
-      toast.info("LinkedVault is up to date", {
+      if (!silent) toast.info("LinkedVault is up to date", {
         description: `Current version ${APP_VERSION} is installed.`
       });
     } catch (error) {
-      toast.error("Update check failed", { description: String(error) });
+      if (!silent) toast.error("Update check failed", { description: String(error) });
     } finally {
+      updateInFlight.current = false;
       setIsCheckingUpdate(false);
-    }
-  }
-
-  async function checkForUpdatesOnLaunch() {
-    if (!isTauriRuntime()) return;
-
-    try {
-      const update = await checkForAppUpdate();
-      setPendingUpdate(update);
-      // Reset dismissed state so the banner re-appears if a new update is available.
-      if (update) setUpdateBannerDismissed(false);
-    } catch {
-      // Startup checks should never block downloading courses.
     }
   }
 
@@ -1938,16 +1930,18 @@ export default function App() {
       });
       return;
     }
-    if (clippingFlushRef.current && !(await clippingFlushRef.current())) {
-      toast.error("Update paused", {
-        description: "Save or resolve the current clipping note before installing an update."
-      });
-      return;
-    }
-
+    if (updateInFlight.current) return;
+    updateInFlight.current = true;
     setIsInstallingUpdate(true);
     try {
-      await installAppUpdate();
+      if (clippingFlushRef.current && !(await clippingFlushRef.current())) {
+        toast.error("Update paused", {
+          description: "Save or resolve the current clipping note before installing an update."
+        });
+        return;
+      }
+      if (!await installAppUpdate()) return;
+      setPendingUpdate(null);
       toast.dismiss(UPDATE_TOAST_ID);
       setUpdateBannerDismissed(true);
       toast.success("Update installed", {
@@ -1956,13 +1950,14 @@ export default function App() {
     } catch (error) {
       toast.error("Update install failed", { description: String(error) });
     } finally {
+      updateInFlight.current = false;
       setIsInstallingUpdate(false);
     }
   }
 
   useEffect(() => {
     if (!pendingUpdate || updateBannerDismissed) {
-      if (updateBannerDismissed) toast.dismiss(UPDATE_TOAST_ID);
+      toast.dismiss(UPDATE_TOAST_ID);
       return;
     }
 
@@ -1977,7 +1972,7 @@ export default function App() {
           <button
             type="button"
             className="lv-toast-update-install"
-            disabled={isInstallingUpdate}
+            disabled={isInstallingUpdate || isCheckingUpdate}
             onClick={() => {
               void installUpdate(pendingUpdate);
             }}
@@ -2001,7 +1996,7 @@ export default function App() {
       id: UPDATE_TOAST_ID,
       duration: Infinity
     });
-  }, [isInstallingUpdate, pendingUpdate, updateBannerDismissed]);
+  }, [isCheckingUpdate, isInstallingUpdate, pendingUpdate, updateBannerDismissed]);
 
   async function cancelQueueSubmission() {
     cancellationRequestedRef.current = true;
@@ -3307,11 +3302,11 @@ export default function App() {
             </span>
           </div>
           <div className="settings-button-row">
-            <Button type="button" variant="outline" onClick={checkForUpdates} loading={isCheckingUpdate} loadingLabel="Checking">
+            <Button type="button" variant="outline" onClick={() => void checkForUpdates()} disabled={isInstallingUpdate} loading={isCheckingUpdate} loadingLabel="Checking">
               <RotateCcw aria-hidden="true" className="h-3.5 w-3.5" />
               Check for updates
             </Button>
-            <Button type="button" variant="primary" onClick={() => void installUpdate()} disabled={!pendingUpdate} loading={isInstallingUpdate} loadingLabel="Installing">
+            <Button type="button" variant="primary" onClick={() => void installUpdate()} disabled={!pendingUpdate || isCheckingUpdate} loading={isInstallingUpdate} loadingLabel="Installing">
               <Play aria-hidden="true" className="h-3.5 w-3.5" />
               Install update
             </Button>
