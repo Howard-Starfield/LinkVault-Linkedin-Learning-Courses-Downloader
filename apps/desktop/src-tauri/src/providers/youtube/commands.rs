@@ -708,6 +708,30 @@ pub fn get_youtube_download_state(
         .map_err(YouTubeError::from)
 }
 
+/// A live snapshot may have been displaced by an automatic resume. Only
+/// advance a waiting queue after an exact, durable terminal result.
+#[tauri::command]
+pub async fn get_youtube_run_outcome(
+    runtime: State<'_, WorkflowRuntime>,
+    run_id: String,
+) -> Result<Option<&'static str>, YouTubeError> {
+    let runtime = runtime.inner().clone();
+    run_youtube_blocking(move || durable_run_outcome(&runtime, run_id)).await
+}
+
+pub(super) fn durable_run_outcome(
+    runtime: &WorkflowRuntime,
+    run_id: String,
+) -> Result<Option<&'static str>, YouTubeError> {
+    let run = runtime
+        .get_run(run_id)
+        .map_err(|error| YouTubeError::new("HISTORY_UNAVAILABLE", error.to_string()))?;
+    Ok(run
+        .filter(|run| run.workflow_type == crate::workflow::domain::types::WorkflowType::youtube_download())
+        .filter(|run| run.state.is_terminal())
+        .map(|run| run.state.as_str()))
+}
+
 #[tauri::command]
 pub fn pause_youtube_download(
     live: State<'_, Arc<YouTubeLiveHandle>>,
@@ -760,10 +784,7 @@ pub(super) fn cancel_youtube_download_blocking(
     // therefore either lands on a live control that is attached (and signals
     // it), or makes the durable run non-paused first so a later admission
     // refuses it; the executor can never start behind a cancel.
-    // The reference check and the deletion of any staging nothing else needs
-    // also happen under this lock, so an admission of a run using the same
-    // directory waits for the cleanup instead of racing it.
-    let snapshot = runtime.with_drain_lock(|| {
+    let (snapshot, cleanup) = runtime.with_drain_lock(|| {
         let durable = runtime
             .get_run(run_id.to_string())
             .map_err(|error| YouTubeError::new("CANCEL_FAILED", error.to_string()))?;
@@ -793,16 +814,18 @@ pub(super) fn cancel_youtube_download_blocking(
             .cancel_run(run_id.to_string(), chrono::Utc::now().timestamp())
             .map_err(|error| YouTubeError::new("CANCEL_FAILED", error.to_string()))?;
         // Only a run with no attached control has no executor to clean up.
-        if let Some(run) = paused.filter(|_| !live.has_active_run(run_id)) {
-            if let Some(shared) =
-                resume::staging_shared_with_others(runtime, run_id, &run.output_root)
-            {
-                resume::discard_paused_run_staging(&run, &shared);
-            }
+        let cleanup = paused.filter(|_| !live.has_active_run(run_id));
+        if cleanup.is_some() {
             live.publish_snapshot(snapshot.clone());
         }
-        Ok::<_, YouTubeError>(snapshot)
+        Ok::<_, YouTubeError>((snapshot, cleanup))
     })?;
+    if let Some(run) = cleanup {
+        use crate::providers::youtube::kernel::ResumeLedger;
+        runtime.with_shared_staging(run_id, &run.output_root, &mut |shared| {
+            resume::discard_paused_run_staging(&run, shared);
+        });
+    }
     Ok(snapshot)
 }
 

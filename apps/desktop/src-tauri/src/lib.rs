@@ -227,6 +227,7 @@ pub fn run() {
             youtube::commands::cancel_youtube_discovery,
             youtube::commands::start_youtube_download,
             youtube::commands::get_youtube_download_state,
+            youtube::commands::get_youtube_run_outcome,
             youtube::commands::pause_youtube_download,
             youtube::commands::resume_youtube_download,
             youtube::commands::cancel_youtube_download,
