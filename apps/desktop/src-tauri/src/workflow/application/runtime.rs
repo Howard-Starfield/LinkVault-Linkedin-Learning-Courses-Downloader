@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Condvar, Mutex,
 };
 use std::thread::{self, JoinHandle};
@@ -42,6 +42,8 @@ struct WorkflowRuntimeInner {
     executors: Mutex<Vec<Arc<dyn StepExecutor>>>,
     /// Serializes claim + apply only. Long `executor.execute` work runs outside.
     drain_lock: Mutex<()>,
+    /// Invalidates startup cleanup snapshots on fresh durable admissions.
+    youtube_admissions: AtomicU64,
     /// One in-flight execute per workflow type so providers can overlap without
     /// double-running the same provider (shared cancel flags, rate limits).
     executing_types: Mutex<HashSet<String>>,
@@ -137,6 +139,7 @@ impl WorkflowRuntime {
                 join: Mutex::new(None),
                 executors: Mutex::new(Vec::new()),
                 drain_lock: Mutex::new(()),
+                youtube_admissions: AtomicU64::new(0),
                 executing_types: Mutex::new(HashSet::new()),
                 executing_run_ids: Mutex::new(HashSet::new()),
                 hooks: Mutex::new(Vec::new()),
@@ -717,8 +720,23 @@ impl WorkflowRuntime {
             "submitted",
             "{}".to_string(),
         )?;
+        self.inner.youtube_admissions.fetch_add(1, Ordering::Release);
         self.wake();
         Ok(run_id)
+    }
+
+    pub(crate) fn youtube_admissions(&self) -> u64 {
+        self.inner.youtube_admissions.load(Ordering::Acquire)
+    }
+
+    /// Fresh submits take the same lock. Resumes already own their staging
+    /// in the snapshot. A new submit invalidates the rest of this sweep.
+    pub(crate) fn guard_youtube_cleanup(
+        &self,
+        expected: u64,
+    ) -> Option<std::sync::MutexGuard<'_, ()>> {
+        let guard = self.inner.drain_lock.lock().ok()?;
+        (self.youtube_admissions() == expected).then_some(guard)
     }
 
     pub fn list_youtube_runs(

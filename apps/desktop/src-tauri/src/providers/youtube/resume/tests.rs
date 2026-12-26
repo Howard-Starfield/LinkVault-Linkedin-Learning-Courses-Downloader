@@ -544,7 +544,7 @@ fn only_non_terminal_runs_reference_their_staging() {
     let mut other = run_with_root("D:/Other");
     other.id = "other".to_string();
     other.request_json = request_json(&[work_item(2)]);
-    let referenced = referenced_staging_names(&[paused, done, other]);
+    let referenced = StagingOwners::collect([&paused, &done, &other].into_iter()).names;
     let expected_one = resumable_staging_name("occ-1", "af-1");
     let expected_two = resumable_staging_name("occ-2", "af-2");
     assert_eq!(
@@ -895,6 +895,70 @@ fn a_cancelled_run_never_wipes_the_partials_of_a_paused_run_sharing_its_staging(
     crate::providers::youtube::commands::cancel_youtube_download_blocking(&live, &runtime, "yt-b")
         .unwrap();
     assert!(!path.exists());
+}
+
+#[test]
+fn unknown_owner_protects_partials_on_cancel_and_sweep_until_resolved() {
+    let (_db, runtime) = runtime();
+    let out = tempdir().unwrap();
+    let root = out.path().to_string_lossy().into_owned();
+    let path = stage_partials(out.path());
+    let other = tempdir().unwrap();
+    let other_path = stage_partials(other.path());
+    runtime
+        .submit_youtube_download(
+            "unknown".into(), "vid-1".into(), "{}".into(), root.clone(), 1,
+        )
+        .unwrap();
+    interrupted_run(&runtime, "to-cancel", &root);
+    interrupted_run(&runtime, "independent", &other.path().to_string_lossy());
+    runtime.cancel_run("independent".into(), 120).unwrap();
+    crate::providers::youtube::commands::cancel_youtube_download_blocking(
+        &YouTubeLiveHandle::default(), &runtime, "to-cancel",
+    )
+    .unwrap();
+    assert!(path.exists(), "an unreadable sibling is not permission to delete");
+    sweep_orphans_at(&runtime, &[], SystemTime::now() + ORPHAN_MIN_AGE * 2);
+    assert_eq!(std::fs::read(path.join("media.f137.mp4.part")).unwrap(), b"partial");
+    assert!(!other_path.exists(), "an unrelated root can still be cleaned");
+    runtime.cancel_run("unknown".into(), 121).unwrap();
+    sweep_orphans(&runtime, &[]);
+    assert!(!path.exists(), "retry after ownership is known");
+}
+
+#[test]
+fn an_admission_after_the_sweep_snapshot_preserves_the_new_owners_partials() {
+    let (_db, runtime) = runtime();
+    let out = tempdir().unwrap();
+    let path = stage_partials(out.path());
+    let root = validate_output_root(out.path()).unwrap();
+    let old = runtime.youtube_admissions();
+    interrupted_run(&runtime, "late-owner", &out.path().to_string_lossy());
+    let report = root
+        .sweep_orphan_staging(
+            &HashSet::new(),
+            SystemTime::now() + ORPHAN_MIN_AGE * 2,
+            ORPHAN_MIN_AGE,
+            || runtime.guard_youtube_cleanup(old),
+        )
+        .unwrap();
+    assert!(report.removed.is_empty());
+    assert!(path.exists());
+}
+
+#[test]
+fn failed_owner_query_never_authorizes_cleanup() {
+    use crate::providers::youtube::kernel::ResumeLedger;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("test.sqlite3");
+    drop(initialize_database(&path).unwrap());
+    let writer = DatabaseWriter::start(path, DatabaseDiagnostics::default()).unwrap();
+    let runtime = WorkflowRuntime::new(writer.clone());
+    writer.shutdown().unwrap();
+    assert!(staging_shared_with_others(&runtime, "any", ".").is_none());
+    let mut called = false;
+    runtime.with_shared_staging("any", ".", &mut |_| called = true);
+    assert!(!called);
 }
 
 #[test]
