@@ -66,7 +66,7 @@ tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["fs", "rt-multi-thread", "macros", "time"] }
+tokio = { version = "1", features = ["fs", "rt-multi-thread", "macros", "sync", "time"] }
 url = "2"
 unicode-normalization = "0.1.25"
 webp = "0.3"
