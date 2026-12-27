@@ -4,6 +4,8 @@ Keep courses, videos and newspapers on your Windows PC. Save lessons with their 
 
 [**Download for Windows**](https://github.com/Howard-Starfield/LinkVault-Linkedin-Learning-Courses-Downloader/releases/latest) · [All releases](https://github.com/Howard-Starfield/LinkVault-Linkedin-Learning-Courses-Downloader/releases) · [Report a problem](https://github.com/Howard-Starfield/LinkVault-Linkedin-Learning-Courses-Downloader/issues) · [Build from source](docs/DEVELOPMENT.md)
 
+LinkedVault is seeking free Windows code signing through [SignPath Foundation](https://signpath.org/). See the [Code signing policy](CODE_SIGNING.md) and [Privacy policy](PRIVACY.md).
+
 ## Start here
 
 1. Download the Windows x64 setup executable from the latest release. The v0.2.30 installer has no Windows publisher signature. The separate `.sig` file is for the in-app updater.
