@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
 import { preview } from "vite";
+import { installClippingNoteExitBrowserHarness } from "./clipping-note-exit-browser-harness.mjs";
 
 // Run the built UI against its browser-only IPC adapter. Hold preview progress
 // until the test explicitly completes each run, independent of machine speed.
@@ -15,6 +16,7 @@ try {
   page.on("pageerror", error => errors.push(error.message));
   await page.route("**/*", route => route.request().url().startsWith(base)
     ? route.continue() : route.abort());
+  await page.addInitScript(installClippingNoteExitBrowserHarness);
   await page.addInitScript(() => {
     localStorage.setItem("linkvault.youtube.outputDir", "C:/Preview");
     const realTimeout = window.setTimeout.bind(window);
@@ -117,7 +119,14 @@ try {
   await paste(link("C"));
   await paste(link("C"));
   await page.getByText(/2 new links are waiting/).waitFor();
+  // A rejected lazy import must leave the app shell and pending queue alive.
+  await page.route("**/CourseraView-*.js", route => route.abort());
+  await page.getByLabel("Download Coursera courses").click();
+  await page.getByRole("alert").filter({ hasText: "This workspace couldn’t load" }).waitFor();
   await page.getByLabel("Download LinkedIn courses").click();
+  await page.getByLabel("Course URLs", { exact: true }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.__CLIPPING_NOTE_EXIT_BRIDGE__.listenerCounts()),
+    { prepare: 1, blocked: 1 });
   await field.waitFor({ state: "detached" });
   await advance();
   await expectRuns(["A", "B"]);

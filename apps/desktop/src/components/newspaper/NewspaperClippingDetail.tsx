@@ -1,4 +1,5 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { WorkspaceBoundary } from "../WorkspaceBoundary";
+import { lazy, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { toast } from "sonner";
 import { AlertTriangle, Check, Clipboard, LoaderCircle, MoreHorizontal, RotateCcw } from "lucide-react";
@@ -131,6 +132,17 @@ export function NewspaperClippingDetail({
     );
   }
 
+  const saveStatus = (
+    <div className="clipping-save-status" data-status={view.status} role="status">
+      {view.status === "saving" ? <LoaderCircle aria-hidden="true" className="animate-spin" /> : <Check aria-hidden="true" />}
+      <span>{statusCopy}</span>
+      {view.status === "failed" && !effectiveError?.startsWith("CLIPPING_INVALID") && effectiveError !== "CLIPPING_NOTE_TOO_LARGE" ? (
+        <Button size="xs" variant="outline" onClick={() => void durability.retry()}>
+          <RotateCcw aria-hidden="true" /> Retry
+        </Button>
+      ) : null}
+    </div>
+  );
   const titleSlot = typeof document !== "undefined"
     ? document.getElementById("clipping-detail-title-slot")
     : null;
@@ -171,28 +183,21 @@ export function NewspaperClippingDetail({
               <RotateCcw aria-hidden="true" /> Recovered unsaved changes
             </div>
           ) : null}
-          <Suspense fallback={<div className="clipping-editor-loading"><LoaderCircle aria-hidden="true" className="animate-spin" /> Loading note editor…</div>}>
+          <WorkspaceBoundary
+            loading={<div className="clipping-editor-loading"><LoaderCircle aria-hidden="true" className="animate-spin" /> Loading note editor…</div>}
+            unavailable={<><p role="alert">The note editor couldn’t load. Restart LinkedVault to edit the note body.</p>{saveStatus}</>}
+          >
             <LazyClippingNoteEditor
               key={`${detail.id}-${editorIdentity}`}
               autoFocus={focusEditor}
               documentId={`${detail.id}-${editorIdentity}`}
               headerContent={sourceHeader}
-              footerContent={(
-                <div className="clipping-save-status" data-status={view.status} role="status">
-                  {view.status === "saving" ? <LoaderCircle aria-hidden="true" className="animate-spin" /> : <Check aria-hidden="true" />}
-                  <span>{statusCopy}</span>
-                  {view.status === "failed" && !effectiveError?.startsWith("CLIPPING_INVALID") && effectiveError !== "CLIPPING_NOTE_TOO_LARGE" ? (
-                    <Button size="xs" variant="outline" onClick={() => void durability.retry()}>
-                      <RotateCcw aria-hidden="true" /> Retry
-                    </Button>
-                  ) : null}
-                </div>
-              )}
+              footerContent={saveStatus}
               initialMarkdown={view.draftMarkdown}
               onBlur={() => void durability.flush()}
               onMarkdownChange={durability.setMarkdown}
             />
-          </Suspense>
+          </WorkspaceBoundary>
           {view.status === "conflict" ? (
             <section className="clipping-conflict" role="alert">
               <div><AlertTriangle aria-hidden="true" /><strong>This note changed in another window.</strong></div>
