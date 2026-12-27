@@ -35,9 +35,7 @@ pub fn parse_path_document(html: &str) -> Result<ParsedPath, PathParseError> {
 }
 
 fn collect_json_ld_courses(html: &str, courses: &mut Vec<CourseUrl>) -> Option<String> {
-    let Some(script_re) = json_ld_script_regex() else {
-        return None;
-    };
+    let script_re = json_ld_script_regex()?;
     let mut title = None;
     for capture in script_re.captures_iter(html) {
         let Some(body) = capture.get(1).map(|matched| matched.as_str().trim()) else {

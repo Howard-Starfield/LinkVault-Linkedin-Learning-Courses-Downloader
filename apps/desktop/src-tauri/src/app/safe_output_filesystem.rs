@@ -593,15 +593,8 @@ impl ValidatedOutputRoot {
         })?;
 
         self.revalidate()?;
-        let published_handle = open_directory_nofollow(&destination, false).map_err(|error| {
-            SafeOutputError::IdentityChanged {
-                path: if error.kind() == std::io::ErrorKind::NotFound {
-                    destination.clone()
-                } else {
-                    destination.clone()
-                },
-            }
-        })?;
+        let published_handle = open_directory_nofollow(&destination, false)
+            .map_err(|_| SafeOutputError::IdentityChanged { path: destination.clone() })?;
         let published_metadata = published_handle.metadata()?;
         if is_untrusted_directory(&published_metadata)
             || stable_identity(&published_handle)? != attempt.identity
@@ -1068,8 +1061,7 @@ fn retry_win_io<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Resul
         }
     }
     Err(last.unwrap_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::Other,
+        std::io::Error::other(
             "helper filesystem retry exhausted",
         )
     }))
@@ -2827,11 +2819,11 @@ fn stable_identity(file: &File) -> std::io::Result<StableIdentity> {
         {
             return Err(std::io::Error::last_os_error());
         }
-        return Ok(StableIdentity {
+        Ok(StableIdentity {
             volume_serial_number: information.dwVolumeSerialNumber,
             file_index: ((information.nFileIndexHigh as u64) << 32)
                 | information.nFileIndexLow as u64,
-        });
+        })
     }
     #[cfg(unix)]
     {
@@ -3444,7 +3436,7 @@ mod tests {
         let mut recovery = OutputAttemptCleanupRecovery::from_attempt(attempt);
         recovery.set_cleanup_fault_after(0);
         recovery.verify_cleanup().unwrap_err();
-        fs::write(&attempt_path.join("unexpected.partial"), b"must survive").unwrap();
+        fs::write(attempt_path.join("unexpected.partial"), b"must survive").unwrap();
         recovery.set_cleanup_fault_after(u64::MAX);
         assert!(recovery.verify_cleanup().is_err());
         assert!(attempt_path.join("unexpected.partial").exists());
@@ -3907,7 +3899,7 @@ mod tests {
         assert!(matches!(error, SafeOutputError::HelperTemp { .. }));
         assert!(recovery.plan.is_none());
         let direct_entries = fs::read_dir(&root).unwrap().count();
-        assert!(direct_entries >= MAX_HELPER_CLEANUP_NODES + 1);
+        assert!(direct_entries > MAX_HELPER_CLEANUP_NODES);
 
         for entry in fs::read_dir(&root).unwrap() {
             let entry = entry.unwrap();

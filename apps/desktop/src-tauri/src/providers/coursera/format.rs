@@ -39,17 +39,7 @@ pub fn build_section_dir_name(
 ) -> String {
     let safe_mod = clean_filename(module_name, opts.unrestricted_filenames);
     let safe_lesson = clean_filename(lesson_name, opts.unrestricted_filenames);
-    if opts.verbose_dirs {
-        format!(
-            "{:02}_{}/{:02}_{}",
-            module_idx, safe_mod, lesson_idx, safe_lesson
-        )
-    } else {
-        format!(
-            "{:02}_{}/{:02}_{}",
-            module_idx, safe_mod, lesson_idx, safe_lesson
-        )
-    }
+    format!("{module_idx:02}_{safe_mod}/{lesson_idx:02}_{safe_lesson}")
 }
 
 /// Build a filename for an inline asset like `_slides.pdf`.

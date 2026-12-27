@@ -1679,7 +1679,7 @@ fn record_quiz_metadata_discovery_for_next_job(
     timestamp: i64,
 ) -> Vec<crate::course::CourseAssessment> {
     let Ok(Some(job)) =
-        list_ready_queued_jobs(&connection, timestamp).map(|jobs| jobs.into_iter().next())
+        list_ready_queued_jobs(connection, timestamp).map(|jobs| jobs.into_iter().next())
     else {
         return Vec::new();
     };
@@ -1689,7 +1689,7 @@ fn record_quiz_metadata_discovery_for_next_job(
 
     let hints = quiz_hints_from_json(&job.quiz_hints_json);
     let _ = append_job_event(
-        &connection,
+        connection,
         &NewJobEvent {
             job_id: job.id,
             event_type: "quiz.metadata_discovery".to_string(),
@@ -1729,7 +1729,12 @@ fn queue_download_jobs_with_expander(
 ) -> Result<StartDownloadResponse, String> {
     let classified =
         classify_learning_urls(&request.course_urls).map_err(|error| error.to_string())?;
-    let (courses, expansion, paths, standalone) = resolve_download_catalog(classified, expander)?;
+    let DownloadCatalog {
+        courses,
+        expansion,
+        paths,
+        standalone,
+    } = resolve_download_catalog(classified, expander)?;
     if let Some(path_library) = path_library {
         capture_expanded_catalog(path_library, &request.output_dir, paths, standalone)?;
     }
@@ -1811,34 +1816,38 @@ fn queue_download_jobs_with_expander(
     })
 }
 
+struct DownloadCatalog {
+    courses: Vec<CourseUrl>,
+    expansion: Option<ExpansionSummary>,
+    paths: Vec<PathCapture>,
+    standalone: Vec<String>,
+}
+
 fn resolve_download_catalog(
     classified: ClassifiedPaste,
     expander: Option<&mut dyn CourseApiClient>,
-) -> Result<
-    (
-        Vec<CourseUrl>,
-        Option<ExpansionSummary>,
-        Vec<PathCapture>,
-        Vec<String>,
-    ),
-    String,
-> {
+) -> Result<DownloadCatalog, String> {
     match classified.schedule_policy {
         SchedulePolicy::KnownCount => {
             let courses = classified.course_urls();
             let standalone = courses.iter().map(|course| course.slug.clone()).collect();
-            Ok((courses, None, Vec::new(), standalone))
+            Ok(DownloadCatalog {
+                courses,
+                expansion: None,
+                paths: Vec::new(),
+                standalone,
+            })
         }
         SchedulePolicy::Discovering => {
             let client = expander.ok_or_else(|| ExpansionError::SessionRequired.to_string())?;
             let catalog = expand_learning_urls(client, &classified.refs)
                 .map_err(|error| error.to_string())?;
-            Ok((
-                catalog.courses,
-                Some(catalog.summary),
-                catalog.paths,
-                catalog.standalone,
-            ))
+            Ok(DownloadCatalog {
+                courses: catalog.courses,
+                expansion: Some(catalog.summary),
+                paths: catalog.paths,
+                standalone: catalog.standalone,
+            })
         }
     }
 }

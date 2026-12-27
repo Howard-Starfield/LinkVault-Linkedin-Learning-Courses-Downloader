@@ -158,6 +158,22 @@ fn optimize_job_with_options(
     cancelled: Arc<AtomicBool>,
     reporter: RuntimeReporter,
 ) -> Result<bool, String> {
+    optimize_job_with_governor(
+        db_path,
+        job,
+        ResourceGovernor::new(options),
+        cancelled,
+        reporter,
+    )
+}
+
+fn optimize_job_with_governor(
+    db_path: &Path,
+    job: &NewspaperJob,
+    mut governor: ResourceGovernor,
+    cancelled: Arc<AtomicBool>,
+    reporter: RuntimeReporter,
+) -> Result<bool, String> {
     let mut connection = crate::cache::open_runtime(db_path).map_err(|error| error.to_string())?;
     if cancelled.load(Ordering::SeqCst)
         || eligible_job_ids(&connection, Utc::now().timestamp(), Some(&job.id), true)?.is_empty()
@@ -199,7 +215,6 @@ fn optimize_job_with_options(
     }
     let lease_owner = naming::unique_id(&format!("optimizer-{}", std::process::id()));
     let mut warnings = Vec::new();
-    let mut governor = ResourceGovernor::new(options);
     let (sender, receiver) = mpsc::channel::<WorkerResult>();
     let mut claimed_any = false;
     std::thread::scope(|scope| -> Result<(), String> {
@@ -640,14 +655,16 @@ mod tests {
         let fixture = swarm_fixture(500);
         let max_active = Arc::new(AtomicUsize::new(0));
         let observed = max_active.clone();
-        optimize_job_with_options(
+        // Exercise the real admission policy with enough memory for parallelism
+        // even on a busy CI host. Low-memory admission has its own regression.
+        optimize_job_with_governor(
             &fixture.db_path,
             &fixture.job,
-            OptimizationRunOptions {
+            ResourceGovernor::for_swarm_test(OptimizationRunOptions {
                 mode: "manual".to_string(),
                 worker_ceiling: 20,
                 ..OptimizationRunOptions::default()
-            },
+            }),
             Arc::new(AtomicBool::new(false)),
             Arc::new(move |runtime| {
                 observed.fetch_max(usize::from(runtime.active_workers), Ordering::SeqCst);

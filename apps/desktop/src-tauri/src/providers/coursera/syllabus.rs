@@ -139,7 +139,7 @@ pub fn parse_syllabus(json: &Value) -> CourseraResult<ModulesV1> {
         let module_obj = module_table.get(module_id).ok_or_else(|| {
             CourseraError::SyllabusParse(format!("module {} not in linked", module_id))
         })?;
-        let module = parse_module(module_obj, &lesson_table, &item_table)?;
+        let module = parse_module(module_obj, lesson_table, item_table)?;
         modules.push(module);
     }
 

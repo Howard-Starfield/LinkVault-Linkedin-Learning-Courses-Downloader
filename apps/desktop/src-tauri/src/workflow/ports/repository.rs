@@ -8,6 +8,13 @@ use crate::workflow::domain::types::{
     NewWorkflowRun, NewWorkflowStep, RunRecord, StepRecord, WorkflowEventRecord,
 };
 
+/// The audit record committed with a run or step transition.
+pub struct TransitionEvent<'a> {
+    pub event_type: &'a str,
+    pub payload_json: &'a str,
+    pub updated_at: i64,
+}
+
 pub trait WorkflowRepository {
     fn insert_run_with_steps_and_event(
         &self,
@@ -49,9 +56,7 @@ pub trait WorkflowRepository {
         run_id: &str,
         to: RunState,
         error_message: Option<&str>,
-        event_type: &str,
-        payload_json: &str,
-        updated_at: i64,
+        event: TransitionEvent<'_>,
     ) -> Result<RunRecord, WorkflowError>;
 
     fn transition_step(
@@ -60,9 +65,7 @@ pub trait WorkflowRepository {
         step_id: &str,
         to: StepState,
         error_message: Option<&str>,
-        event_type: &str,
-        payload_json: &str,
-        updated_at: i64,
+        event: TransitionEvent<'_>,
     ) -> Result<StepRecord, WorkflowError>;
 
     fn claim_next_ready_step(

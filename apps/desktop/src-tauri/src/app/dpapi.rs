@@ -30,7 +30,7 @@ fn protect(input: &[u8], description: &str) -> Result<Vec<u8>, DpapiError> {
         CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
 
-    let mut input_blob = CRYPT_INTEGER_BLOB {
+    let input_blob = CRYPT_INTEGER_BLOB {
         cbData: input.len() as u32,
         pbData: input.as_ptr() as *mut u8,
     };
@@ -42,7 +42,7 @@ fn protect(input: &[u8], description: &str) -> Result<Vec<u8>, DpapiError> {
         // description is a NUL-terminated UTF-16 buffer; output_blob is written
         // by CryptProtectData and freed with LocalFree below.
         CryptProtectData(
-            &mut input_blob,
+            &input_blob,
             description.as_ptr(),
             ptr::null(),
             ptr::null(),
@@ -78,7 +78,7 @@ fn unprotect(input: &[u8]) -> Result<Vec<u8>, DpapiError> {
         CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
 
-    let mut input_blob = CRYPT_INTEGER_BLOB {
+    let input_blob = CRYPT_INTEGER_BLOB {
         cbData: input.len() as u32,
         pbData: input.as_ptr() as *mut u8,
     };
@@ -88,7 +88,7 @@ fn unprotect(input: &[u8]) -> Result<Vec<u8>, DpapiError> {
         // SAFETY: input_blob points at `input` for the duration of the call;
         // output_blob is written by CryptUnprotectData and freed with LocalFree.
         CryptUnprotectData(
-            &mut input_blob,
+            &input_blob,
             ptr::null_mut(),
             ptr::null(),
             ptr::null(),

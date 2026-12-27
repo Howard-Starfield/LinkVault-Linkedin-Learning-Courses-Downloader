@@ -1205,10 +1205,10 @@ fn verify_no_extra_bin_files(
     Ok(())
 }
 
-fn artifact_for<'a>(
-    platform: &'a MediaToolchainPlatformManifest,
+fn artifact_for(
+    platform: &MediaToolchainPlatformManifest,
     kind: MediaToolchainComponentKind,
-) -> ToolchainResult<&'a MediaToolchainComponentArtifact> {
+) -> ToolchainResult<&MediaToolchainComponentArtifact> {
     platform
         .components
         .iter()

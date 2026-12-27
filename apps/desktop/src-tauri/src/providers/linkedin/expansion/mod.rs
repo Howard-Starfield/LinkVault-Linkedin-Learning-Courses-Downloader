@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use super::linkedin::CourseUrl;
+use super::learning_url::CourseUrl;
 
 mod classify;
 mod expand;

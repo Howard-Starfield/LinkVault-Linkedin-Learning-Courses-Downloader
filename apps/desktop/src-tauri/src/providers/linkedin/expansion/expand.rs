@@ -7,17 +7,21 @@ use super::path::parse_path_document;
 use super::topic::parse_topic_listing;
 use super::{ExpandedCourseCatalog, ExpansionError, ExpansionSummary, LearningUrlRef, PathCapture};
 
+#[derive(Default)]
+struct PathExpansion {
+    captures: Vec<PathCapture>,
+    failures: Vec<(String, String)>,
+    attempted: BTreeSet<String>,
+}
+
 pub fn expand_learning_urls(
     client: &mut (impl CourseApiClient + ?Sized),
     refs: &[LearningUrlRef],
 ) -> Result<ExpandedCourseCatalog, ExpansionError> {
     let mut courses = BTreeMap::new();
-    let mut paths = Vec::new();
+    let mut paths = PathExpansion::default();
     let mut standalone = Vec::new();
     let mut standalone_seen = HashSet::new();
-    let mut failed_paths = Vec::new();
-    let mut failed_path_details = Vec::new();
-    let mut attempted_paths = BTreeSet::new();
 
     for learning_ref in refs {
         match learning_ref {
@@ -28,15 +32,7 @@ pub fn expand_learning_urls(
                 push_standalone(&mut standalone, &mut standalone_seen, course.slug.clone());
             }
             LearningUrlRef::Path { path_slug, .. } => {
-                expand_path(
-                    client,
-                    path_slug,
-                    &mut courses,
-                    &mut paths,
-                    &mut failed_paths,
-                    &mut failed_path_details,
-                    &mut attempted_paths,
-                );
+                expand_path(client, path_slug, &mut courses, &mut paths);
             }
             LearningUrlRef::Topic { topic_slug, .. } => {
                 expand_topic(
@@ -46,28 +42,25 @@ pub fn expand_learning_urls(
                     &mut paths,
                     &mut standalone,
                     &mut standalone_seen,
-                    &mut failed_paths,
-                    &mut failed_path_details,
-                    &mut attempted_paths,
                 )?;
             }
         }
     }
 
     if courses.is_empty() {
-        return Err(empty_catalog_error(&failed_path_details));
+        return Err(empty_catalog_error(&paths.failures));
     }
 
     let unique_course_count = courses.len();
     Ok(ExpandedCourseCatalog {
         courses: courses.into_values().collect(),
-        paths,
+        paths: paths.captures,
         standalone,
         summary: ExpansionSummary {
             paste_ref_count: refs.len(),
-            path_count: attempted_paths.len(),
+            path_count: paths.attempted.len(),
             unique_course_count,
-            failed_paths,
+            failed_paths: paths.failures.into_iter().map(|(slug, _)| slug).collect(),
         },
     })
 }
@@ -100,12 +93,9 @@ fn expand_path(
     client: &mut (impl CourseApiClient + ?Sized),
     path_slug: &str,
     courses: &mut BTreeMap<String, CourseUrl>,
-    paths: &mut Vec<PathCapture>,
-    failed_paths: &mut Vec<String>,
-    failed_path_details: &mut Vec<(String, String)>,
-    attempted_paths: &mut BTreeSet<String>,
+    paths: &mut PathExpansion,
 ) {
-    if !attempted_paths.insert(path_slug.to_string()) {
+    if !paths.attempted.insert(path_slug.to_string()) {
         return;
     }
     let source_url = format!("https://www.linkedin.com/learning/paths/{path_slug}");
@@ -123,7 +113,7 @@ fn expand_path(
                 .title
                 .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| path_slug.to_string());
-            paths.push(PathCapture {
+            paths.captures.push(PathCapture {
                 path_slug: path_slug.to_string(),
                 title,
                 source_url,
@@ -131,8 +121,7 @@ fn expand_path(
             });
         }
         Err(detail) => {
-            failed_paths.push(path_slug.to_string());
-            failed_path_details.push((path_slug.to_string(), detail));
+            paths.failures.push((path_slug.to_string(), detail));
         }
     }
 }
@@ -149,12 +138,9 @@ fn expand_topic(
     client: &mut (impl CourseApiClient + ?Sized),
     topic_slug: &str,
     courses: &mut BTreeMap<String, CourseUrl>,
-    paths: &mut Vec<PathCapture>,
+    paths: &mut PathExpansion,
     standalone: &mut Vec<String>,
     standalone_seen: &mut HashSet<String>,
-    failed_paths: &mut Vec<String>,
-    failed_path_details: &mut Vec<(String, String)>,
-    attempted_paths: &mut BTreeSet<String>,
 ) -> Result<(), ExpansionError> {
     let mut url = format!("https://www.linkedin.com/learning/topics/{topic_slug}");
     let mut seen_urls = HashSet::new();
@@ -208,20 +194,12 @@ fn expand_topic(
         });
     }
 
-    let paths_before = paths.len();
+    let paths_before = paths.captures.len();
     for path_slug in path_slugs {
-        expand_path(
-            client,
-            &path_slug,
-            courses,
-            paths,
-            failed_paths,
-            failed_path_details,
-            attempted_paths,
-        );
+        expand_path(client, &path_slug, courses, paths);
     }
 
-    let harvested_members: HashSet<&str> = paths[paths_before..]
+    let harvested_members: HashSet<&str> = paths.captures[paths_before..]
         .iter()
         .flat_map(|path| path.members.iter().map(String::as_str))
         .collect();
@@ -274,6 +252,21 @@ mod tests {
             normalized_url: format!("https://www.linkedin.com/learning/topics/{topic_slug}"),
             topic_slug: topic_slug.to_string(),
         }
+    }
+
+    #[test]
+    fn repeated_path_failures_keep_first_seen_order_and_count_once() {
+        let mut client = ScriptedClient { pages: HashMap::new() };
+        let refs = [
+            path_ref("zeta"),
+            path_ref("alpha"),
+            path_ref("zeta"),
+            course_ref("course"),
+        ];
+        let catalog = expand_learning_urls(&mut client, &refs).unwrap();
+        assert_eq!(catalog.summary.path_count, 2);
+        assert_eq!(catalog.summary.failed_paths, ["zeta", "alpha"]);
+        assert_eq!(catalog.standalone, ["course"]);
     }
 
     #[test]
