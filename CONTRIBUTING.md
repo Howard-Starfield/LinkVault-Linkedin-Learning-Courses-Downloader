@@ -8,7 +8,7 @@ linked docs below — do not invent APIs or duplicate those contracts here.
 
 - **Node.js** with npm (Vite 8 expects a current Node; Node 20.19+ or 22.12+ is a
   safe baseline)
-- **Rust** toolchain with MSRV **1.89.0** (see `apps/desktop/src-tauri/Cargo.toml`)
+- **Rust** toolchain with MSRV **1.94.0** (see `apps/desktop/src-tauri/Cargo.toml`)
 - **Microsoft C++ Build Tools** or Visual Studio Build Tools (Windows)
 - **Microsoft WebView2 Runtime**
 

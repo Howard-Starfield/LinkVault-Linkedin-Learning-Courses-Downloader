@@ -827,40 +827,45 @@ mod tests {
     #[ignore = "paired deep cursor timing fixture"]
     fn youtube_perf_deep_history_keys() {
         let (_dir, db) = history_keys_fixture();
-        let measure = |sql: &str, legacy: bool| {
-            let mut query = db.prepare(sql).unwrap();
-            let mut times = Vec::new();
-            let mut ids = Vec::new();
-            for _ in 0..12 {
-                let start = std::time::Instant::now();
-                let mut rows = if legacy {
-                    query.query(params!["test", 101, "id-00101", 10]).unwrap()
-                } else {
-                    query.query(params!["test", 10, 101, "id-00101"]).unwrap()
-                };
-                ids.clear();
-                while let Some(row) = rows.next().unwrap() {
-                    ids.push(row.get::<_, i64>(0).unwrap());
-                }
-                times.push(start.elapsed().as_nanos());
-            }
-            times.remove(0);
-            times.sort_unstable();
-            (times[5], ids)
-        };
-        db.execute_batch("DROP INDEX idx_workflow_terminal_history")
+        let (_baseline, legacy) = history_keys_fixture();
+        legacy
+            .execute_batch("DROP INDEX idx_workflow_terminal_history")
             .unwrap();
-        let (before, old_ids) = measure(
-            "SELECT rowid FROM workflow_runs WHERE workflow_type = ?1
+        let mut original = legacy
+            .prepare(
+                "SELECT rowid FROM workflow_runs WHERE workflow_type = ?1
                AND state IN ('succeeded','succeeded_with_warnings','failed','cancelled')
                AND (?2 IS NULL OR (created_at, id) < (?2, ?3))
              ORDER BY created_at DESC, id DESC LIMIT ?4",
-            true,
-        );
-        crate::app::database_migrations::install_query_indexes(&db).unwrap();
-        let (after, ids) = measure(NEXT_TERMINAL_KEYS, false);
-        assert_eq!(ids.len(), 10);
-        assert_eq!(old_ids, ids);
+            )
+            .unwrap();
+        let mut indexed = db.prepare(NEXT_TERMINAL_KEYS).unwrap();
+        let mut times = [Vec::new(), Vec::new()];
+        for iteration in 0..24 {
+            let mode = (iteration / 2 + iteration) % 2;
+            let start = std::time::Instant::now();
+            let mut rows = if mode == 0 {
+                original
+                    .query(params!["test", 101, "id-00101", 10])
+                    .unwrap()
+            } else {
+                indexed.query(params!["test", 10, 101, "id-00101"]).unwrap()
+            };
+            for expected in (91..=100).rev() {
+                assert_eq!(
+                    rows.next().unwrap().unwrap().get::<_, i32>(0).unwrap(),
+                    expected
+                );
+            }
+            assert!(rows.next().unwrap().is_none());
+            if iteration >= 2 {
+                times[mode].push(start.elapsed().as_nanos());
+            }
+        }
+        let [before, after] = times.map(|mut samples| {
+            samples.sort_unstable();
+            samples[5]
+        });
         println!("PAIRED deep history 10 keys after 9900 of 10000 median_ns before={before} after={after}");
     }
 

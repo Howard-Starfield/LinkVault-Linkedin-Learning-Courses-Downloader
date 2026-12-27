@@ -578,6 +578,40 @@ fn invalid_utf8_machine_output_is_rejected() {
 }
 
 #[test]
+fn cancelling_discovery_stops_both_inspection_processes_and_cleans_their_roots() {
+    let temp = tempdir().unwrap();
+    let parent = temp.path();
+    let operation = DiscoveryOperation::new();
+    let ready = [parent.join("first.ready"), parent.join("second.ready")];
+    thread::scope(|scope| {
+        let launch = |path: &Path| {
+            let spec = fixture_spec_os(
+                vec![
+                    OsString::from("grandchild"),
+                    path.as_os_str().to_owned(),
+                    path.with_extension("survivor").into_os_string(),
+                    OsString::from("30000"),
+                ],
+                Duration::from_secs(30),
+            );
+            let context = ManagedProcessContext::Discovery(&operation);
+            scope.spawn(move || run_test_in_parent(spec, parent, Some(context)))
+        };
+        let first = launch(&ready[0]);
+        let second = launch(&ready[1]);
+        for marker in &ready {
+            wait_for_path(marker, Duration::from_secs(10));
+        }
+        operation.request_cancel();
+        for worker in [first, second] {
+            let output = worker.join().unwrap().unwrap();
+            assert!(output.cancelled && !output.timed_out);
+        }
+    });
+    assert_launch_roots_clean(parent);
+}
+
+#[test]
 fn cancellation_terminates_direct_child_and_grandchild() {
     let temp = tempdir().expect("temporary directory should be available");
     let ready = temp.path().join("ready.txt");
