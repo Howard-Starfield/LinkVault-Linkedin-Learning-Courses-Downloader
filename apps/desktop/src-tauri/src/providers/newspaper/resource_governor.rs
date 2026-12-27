@@ -56,6 +56,7 @@ pub(super) struct ResourceGovernor {
     high_cpu_samples: u8,
     previous_cpu: Option<CpuTimes>,
     sample: SystemSample,
+    read_sample: fn(Option<CpuTimes>) -> SystemSample,
     limited_reason: Option<String>,
     worker_memory_budget_bytes: u64,
     memory_reserve_bytes: u64,
@@ -63,6 +64,22 @@ pub(super) struct ResourceGovernor {
 
 impl ResourceGovernor {
     pub(super) fn new(options: OptimizationRunOptions) -> Self {
+        Self::with_sampler(options, system_sample)
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_swarm_test(options: OptimizationRunOptions) -> Self {
+        Self::with_sampler(options, |_| SystemSample {
+            total_memory: Some(16 << 30),
+            available_memory: Some(12 << 30),
+            ..SystemSample::default()
+        })
+    }
+
+    fn with_sampler(
+        options: OptimizationRunOptions,
+        read_sample: fn(Option<CpuTimes>) -> SystemSample,
+    ) -> Self {
         let mode = if options.mode.eq_ignore_ascii_case("manual") {
             "manual"
         } else {
@@ -92,7 +109,7 @@ impl ResourceGovernor {
             .memory_reserve_bytes
             .unwrap_or(DEFAULT_MEMORY_RESERVE_BYTES)
             .clamp(MIN_MEMORY_RESERVE_BYTES, MAX_MEMORY_RESERVE_BYTES);
-        let sample = system_sample(None);
+        let sample = read_sample(None);
         let memory_ceiling =
             memory_worker_limit(&sample, worker_memory_budget_bytes, memory_reserve_bytes).max(1);
         let safe_ceiling = requested.min(cpu_ceiling).min(memory_ceiling);
@@ -111,6 +128,7 @@ impl ResourceGovernor {
             high_cpu_samples: 0,
             previous_cpu: sample.cpu_times,
             sample,
+            read_sample,
             limited_reason,
             worker_memory_budget_bytes,
             memory_reserve_bytes,
@@ -118,7 +136,7 @@ impl ResourceGovernor {
     }
 
     pub(super) fn refresh(&mut self) {
-        self.sample = system_sample(self.previous_cpu);
+        self.sample = (self.read_sample)(self.previous_cpu);
         self.previous_cpu = self.sample.cpu_times;
         let memory_ceiling = memory_worker_limit(
             &self.sample,
@@ -311,6 +329,26 @@ mod tests {
     }
 
     #[test]
+    fn manual_mode_preserves_a_single_worker_below_the_memory_reserve() {
+        let mut governor = ResourceGovernor::with_sampler(
+            OptimizationRunOptions {
+                mode: "manual".to_string(),
+                worker_ceiling: 20,
+                ..Default::default()
+            },
+            |_| SystemSample {
+                total_memory: Some(64 << 30),
+                available_memory: Some(5 << 30),
+                ..Default::default()
+            },
+        );
+        assert_eq!(governor.admitted_workers(), 1);
+        governor.refresh();
+        assert_eq!(governor.admitted_workers(), 1);
+        assert!(governor.runtime_status(1).limited_reason.is_some());
+    }
+
+    #[test]
     fn unknown_memory_does_not_disable_the_cpu_governor() {
         assert_eq!(
             memory_worker_limit(
@@ -358,8 +396,10 @@ mod tests {
     #[test]
     fn auto_mode_cpu_target_is_fifty_percent() {
         assert_eq!(AUTO_CPU_TARGET_PERCENT, 50.0);
-        assert!(AUTO_CPU_SCALE_UP_PERCENT < AUTO_CPU_TARGET_PERCENT);
-        assert!(AUTO_CPU_SCALE_DOWN_PERCENT <= AUTO_CPU_TARGET_PERCENT);
+        const {
+            assert!(AUTO_CPU_SCALE_UP_PERCENT < AUTO_CPU_TARGET_PERCENT);
+            assert!(AUTO_CPU_SCALE_DOWN_PERCENT <= AUTO_CPU_TARGET_PERCENT);
+        }
     }
 
     #[test]

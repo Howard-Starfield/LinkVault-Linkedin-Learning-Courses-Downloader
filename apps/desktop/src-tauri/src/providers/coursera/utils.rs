@@ -51,7 +51,7 @@ pub fn clean_filename(name: &str, unrestricted: bool) -> String {
     // Trailing underscores are also trimmed (no orphan `_` from a trailing
     // forbidden char). Trailing dots are kept — the file extension matters
     // and is added by the caller.
-    let trimmed_start = collapsed.trim_start_matches(|c: char| c == '_' || c == '.');
+    let trimmed_start = collapsed.trim_start_matches(['_', '.']);
     let trimmed = trimmed_start.trim_end_matches('_').to_string();
 
     // Truncate to MAX_LEN, breaking on a char boundary.

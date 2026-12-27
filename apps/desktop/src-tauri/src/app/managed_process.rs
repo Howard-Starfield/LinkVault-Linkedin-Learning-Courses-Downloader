@@ -719,7 +719,7 @@ struct HelperTempCleanupVerifier {
 
 #[cfg(windows)]
 enum HelperTempCleanupVerifierState {
-    Recoverable(HelperTempCleanupRecovery),
+    Recoverable(Box<HelperTempCleanupRecovery>),
     PermanentUnproven,
     Verifying,
     Settled,
@@ -729,7 +729,7 @@ enum HelperTempCleanupVerifierState {
 impl HelperTempCleanupVerifier {
     fn recoverable(recovery: HelperTempCleanupRecovery) -> Self {
         Self {
-            state: Mutex::new(HelperTempCleanupVerifierState::Recoverable(recovery)),
+            state: Mutex::new(HelperTempCleanupVerifierState::Recoverable(Box::new(recovery))),
         }
     }
 

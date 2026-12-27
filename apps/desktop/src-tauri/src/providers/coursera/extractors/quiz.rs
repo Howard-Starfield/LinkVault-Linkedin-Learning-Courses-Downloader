@@ -85,8 +85,10 @@ mod tests {
     #[tokio::test]
     async fn extract_returns_html_when_quizzes_enabled() {
         let client = client::build_client().unwrap();
-        let mut opts = CourseraOptions::default();
-        opts.download_quizzes = true;
+        let opts = CourseraOptions {
+            download_quizzes: true,
+            ..Default::default()
+        };
         let ctx = ExtractionContext::new(&client, &opts);
         let item = fixture_item();
         let html = extract(&ctx, &item).await.unwrap();
@@ -108,8 +110,10 @@ mod tests {
     #[tokio::test]
     async fn extract_exam_returns_html_when_enabled() {
         let client = client::build_client().unwrap();
-        let mut opts = CourseraOptions::default();
-        opts.download_quizzes = true;
+        let opts = CourseraOptions {
+            download_quizzes: true,
+            ..Default::default()
+        };
         let ctx = ExtractionContext::new(&client, &opts);
         let item = ItemV2 {
             id: "i1".to_string(),

@@ -193,16 +193,16 @@ pub fn fetch_selected_video_with_fallback(
             .as_deref()
             .is_some_and(|url| !url.trim().is_empty())
         {
-            if selected_quality == VideoQuality::P1080 && quality == VideoQuality::P1080 {
-                if details
+            if selected_quality == VideoQuality::P1080
+                && quality == VideoQuality::P1080
+                && details
                     .video
                     .download_url
                     .as_deref()
                     .and_then(infer_video_height_from_url)
                     .is_some_and(|height| height < 720)
-                {
-                    continue;
-                }
+            {
+                continue;
             }
             hydrate_selected_video_transcript(client, course_slug, video_slug, &mut details);
             return Ok(details.video);
@@ -789,7 +789,7 @@ pub fn parse_detailed_assessment_markdown(json: &str) -> Option<String> {
         markdown.push_str(&(index + 1).to_string());
         markdown.push_str(". ");
         markdown.push_str(&question_text);
-        markdown.push_str("\n");
+        markdown.push('\n');
 
         for option in &question.options {
             let option_text = non_empty(option.label.clone())
@@ -1141,7 +1141,7 @@ fn extract_quiz_question_segments(text: &str) -> Vec<String> {
         let end = markers
             .get(index + 1)
             .copied()
-            .unwrap_or_else(|| text.len());
+            .unwrap_or(text.len());
         let segment = normalize_whitespace(&text[*start..end]);
         let segment = trim_quiz_segment_tail(&segment);
         if segment.contains('?') || segment.to_ascii_lowercase().contains(" options ") {

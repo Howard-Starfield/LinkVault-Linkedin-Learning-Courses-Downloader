@@ -95,8 +95,7 @@ pub async fn validate_existing_page(path: &Path) -> Result<DownloadedPage, PageD
     })
     .await
     .map_err(|error| {
-        PageDownloadError::Io(std::io::Error::new(
-            std::io::ErrorKind::Other,
+        PageDownloadError::Io(std::io::Error::other(
             error.to_string(),
         ))
     })?
@@ -114,8 +113,7 @@ async fn decode_page_image(bytes: Vec<u8>) -> Result<DecodedPage, PageDownloadEr
     tauri::async_runtime::spawn_blocking(move || inspect_page_bytes(bytes))
         .await
         .map_err(|error| {
-            PageDownloadError::Io(std::io::Error::new(
-                std::io::ErrorKind::Other,
+            PageDownloadError::Io(std::io::Error::other(
                 error.to_string(),
             ))
         })?

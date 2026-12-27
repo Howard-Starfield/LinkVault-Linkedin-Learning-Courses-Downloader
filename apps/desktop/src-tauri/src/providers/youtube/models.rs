@@ -1,17 +1,12 @@
 use crate::app::managed_process::TransientRunSnapshot;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum YouTubePlaylistMode {
+    #[default]
     Video,
     Playlist,
-}
-
-impl Default for YouTubePlaylistMode {
-    fn default() -> Self {
-        Self::Video
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

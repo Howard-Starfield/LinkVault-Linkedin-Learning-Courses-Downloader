@@ -8,7 +8,7 @@ use crate::app::database::initialize_database;
 use crate::workflow::domain::resume::{ResumeState, ResumeTrigger, RunResumeRecord};
 use crate::workflow::domain::state::RunState;
 use crate::workflow::domain::types::{NewWorkflowRun, NewWorkflowStep, StepType, WorkflowType};
-use crate::workflow::ports::repository::WorkflowRepository;
+use crate::workflow::ports::repository::{TransitionEvent, WorkflowRepository};
 
 const REASON: &str = "Interrupted by an application restart";
 
@@ -116,9 +116,11 @@ fn restart_reconcile_finishes_a_cancelling_run_as_cancelled() {
             "run-cancel",
             RunState::Cancelling,
             None,
-            "run_cancelling",
-            "{}",
-            3,
+            TransitionEvent {
+                event_type: "run_cancelling",
+                payload_json: "{}",
+                updated_at: 3,
+            },
         )
         .unwrap();
     let summary = SqliteWorkflowRepository

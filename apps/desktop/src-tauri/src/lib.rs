@@ -15,7 +15,7 @@ pub use providers::linkedin::{
     artifact_downloader, auth, browser_cookies, course, download_orchestrator, exercise_archive,
     live_clients, quality, quiz_hints, token_store,
 };
-use providers::linkedin::{commands, executor, linkedin};
+use providers::linkedin::{commands, executor, learning_url as linkedin};
 pub use providers::{coursera, newspaper, youtube};
 
 use std::sync::{atomic::AtomicBool, Arc, Mutex};

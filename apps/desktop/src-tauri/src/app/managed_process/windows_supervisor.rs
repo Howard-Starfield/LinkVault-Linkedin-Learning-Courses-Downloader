@@ -542,7 +542,7 @@ fn create_kill_on_close_job() -> Result<OwnedHandle, ManagedProcessError> {
 fn create_child_pipes() -> Result<ChildPipes, ManagedProcessError> {
     let (stdout_read, stdout_write) = create_inheritable_pipe("stdout")?;
     let (stderr_read, stderr_write) = create_inheritable_pipe("stderr")?;
-    let mut security = inheritable_security_attributes();
+    let security = inheritable_security_attributes();
     let nul = to_wide_nul(OsStr::new("NUL"));
     let stdin_read = OwnedHandle::new(
         unsafe {
@@ -550,7 +550,7 @@ fn create_child_pipes() -> Result<ChildPipes, ManagedProcessError> {
                 nul.as_ptr(),
                 GENERIC_READ,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
-                &mut security,
+                &security,
                 OPEN_EXISTING,
                 FILE_ATTRIBUTE_NORMAL,
                 null_mut(),
@@ -568,10 +568,10 @@ fn create_child_pipes() -> Result<ChildPipes, ManagedProcessError> {
 }
 
 fn create_inheritable_pipe(label: &str) -> Result<(File, OwnedHandle), ManagedProcessError> {
-    let mut security = inheritable_security_attributes();
+    let security = inheritable_security_attributes();
     let mut read_handle: HANDLE = null_mut();
     let mut write_handle: HANDLE = null_mut();
-    if unsafe { CreatePipe(&mut read_handle, &mut write_handle, &mut security, 0) } == 0 {
+    if unsafe { CreatePipe(&mut read_handle, &mut write_handle, &security, 0) } == 0 {
         return Err(last_start_error(&format!("CreatePipe({label})")));
     }
     let read = OwnedHandle::new(read_handle, &format!("{label} read handle"))?;

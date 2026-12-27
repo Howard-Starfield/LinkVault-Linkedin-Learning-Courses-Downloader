@@ -9,7 +9,7 @@ use crate::workflow::domain::types::{
     NewWorkflowRun, NewWorkflowStep, RunRecord, StepRecord, StepType, WorkflowEventRecord,
     WorkflowType,
 };
-use crate::workflow::ports::repository::WorkflowRepository;
+use crate::workflow::ports::repository::{TransitionEvent, WorkflowRepository};
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SqliteWorkflowRepository;
@@ -382,10 +382,9 @@ impl WorkflowRepository for SqliteWorkflowRepository {
         run_id: &str,
         to: RunState,
         error_message: Option<&str>,
-        event_type: &str,
-        payload_json: &str,
-        updated_at: i64,
+        event: TransitionEvent<'_>,
     ) -> Result<RunRecord, WorkflowError> {
+        let TransitionEvent { event_type, payload_json, updated_at } = event;
         let tx = connection.unchecked_transaction()?;
         let current = tx
             .query_row(
@@ -421,10 +420,9 @@ impl WorkflowRepository for SqliteWorkflowRepository {
         step_id: &str,
         to: StepState,
         error_message: Option<&str>,
-        event_type: &str,
-        payload_json: &str,
-        updated_at: i64,
+        event: TransitionEvent<'_>,
     ) -> Result<StepRecord, WorkflowError> {
+        let TransitionEvent { event_type, payload_json, updated_at } = event;
         let tx = connection.unchecked_transaction()?;
         let current = tx
             .query_row(
