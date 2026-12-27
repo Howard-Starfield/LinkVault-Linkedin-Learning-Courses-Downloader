@@ -242,9 +242,17 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let file_path = tmp.path().join("not-a-dir");
         std::fs::write(&file_path, b"hi").unwrap();
+        let err = mkdir_p(&file_path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+
+        // A file in the parent chain is reported by create_dir_all itself.
         let target = file_path.join("subdir");
         let err = mkdir_p(&target).unwrap_err();
+        #[cfg(windows)]
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        #[cfg(unix)]
+        assert_eq!(err.kind(), std::io::ErrorKind::NotADirectory);
+        assert_eq!(std::fs::read(file_path).unwrap(), b"hi");
     }
 
     #[test]

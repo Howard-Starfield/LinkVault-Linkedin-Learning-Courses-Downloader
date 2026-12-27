@@ -2366,7 +2366,7 @@ checksum = "91d3c7928816ab9ebef4682f0ade7e64c74f0ecd50428cef4eeaa5aa62155307"
 
 [[package]]
 name = "linkvault"
-version = "0.2.30"
+version = "0.2.31"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",

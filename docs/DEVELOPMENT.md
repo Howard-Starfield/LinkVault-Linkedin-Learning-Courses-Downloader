@@ -170,16 +170,17 @@ apps\desktop\src-tauri\target\release\bundle\nsis\LinkedVault_<version>_x64-setu
 Pull requests run Windows verification. A version tag such as `vX.Y.Z` must point to a commit on `main` before the publishing job can run. The workflow builds a draft release and checks the installer and uploaded updater metadata before publication.
 Tags with a prerelease suffix, such as `vX.Y.Z-rc.1`, are published as GitHub prereleases and do not replace the stable `latest` release.
 
-1. Bump the version in `apps/desktop/package.json`, `apps/desktop/src-tauri/Cargo.toml`, and `apps/desktop/src-tauri/tauri.conf.json`.
+1. Update the release notes in `CHANGELOG.md`. Under `apps/desktop`, synchronize `package.json`, `package-lock.json`, `src/App.tsx` (`APP_VERSION`), `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, and `src-tauri/tauri.conf.json`.
 2. Run:
 
 ```powershell
+npm run verify:release-manifest
 npm run build
 npm run cargo:test
 ```
 
 3. Merge the reviewed version bump into `main` and check out that exact commit.
-4. Create and push the matching tag.
+4. Push the matching version tag only after approval to publish. The tag workflow downloads the draft installer, compares its hash to the build, verifies the updater signature with the configured public key and checks the update metadata. A successful run automatically publishes the draft.
 
 ```powershell
 git tag vX.Y.Z
