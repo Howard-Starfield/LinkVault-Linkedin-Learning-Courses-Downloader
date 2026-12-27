@@ -1,5 +1,5 @@
 use super::models::{EditionKind, NewspaperEdition, PublicationSchedule};
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use regex::Regex;
 use std::collections::HashSet;
 
@@ -126,7 +126,7 @@ pub fn built_in_catalog() -> Vec<NewspaperEdition> {
 pub fn special_edition(
     code: &str,
     name_zh: &str,
-    publication_date: NaiveDate,
+    publication_date: Date,
 ) -> Option<NewspaperEdition> {
     if code.len() != 2 || !code.bytes().all(|byte| byte.is_ascii_uppercase()) {
         return None;
@@ -186,7 +186,7 @@ pub fn discover_specials(homepage_html: &str) -> Vec<NewspaperEdition> {
         let Some(label) = label_pattern.captures(tag.as_str()) else {
             continue;
         };
-        let Ok(date) = NaiveDate::parse_from_str(&href[2], "%Y-%m-%d") else {
+        let Ok(date) = Date::strptime("%Y-%m-%d", &href[2]) else {
             continue;
         };
         let title = label[1].trim().trim_end_matches("選單").trim();
@@ -228,13 +228,13 @@ mod tests {
         let first = special_edition(
             "EA",
             "馬年春節專刊",
-            NaiveDate::from_ymd_opt(2026, 2, 17).unwrap(),
+            Date::new(2026, 2, 17).unwrap(),
         )
         .unwrap();
         let second = special_edition(
             "EA",
             "2026報稅新攻略",
-            NaiveDate::from_ymd_opt(2026, 3, 1).unwrap(),
+            Date::new(2026, 3, 1).unwrap(),
         )
         .unwrap();
 

@@ -637,7 +637,7 @@ fn start_youtube_download_blocking(
     };
     let request_json = serde_json::to_string(&durable)
         .map_err(|error| YouTubeError::new("MANIFEST_CONTRACT_INVALID", error.to_string()))?;
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     let video_id = work_items
         .first()
         .map(|item| item.video_id.clone())
@@ -815,7 +815,7 @@ pub(super) fn cancel_youtube_download_blocking(
             Err(error) => return Err(YouTubeError::from(error)),
         };
         runtime
-            .cancel_run(run_id.to_string(), chrono::Utc::now().timestamp())
+            .cancel_run(run_id.to_string(), jiff::Timestamp::now().as_second())
             .map_err(|error| YouTubeError::new("CANCEL_FAILED", error.to_string()))?;
         // Only a run with no attached control has no executor to clean up.
         let cleanup = paused.filter(|_| !live.has_active_run(run_id));

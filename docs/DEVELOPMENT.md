@@ -5,7 +5,7 @@
 ## Requirements
 
 - Node.js with npm (Node 20.19+ or 22.12+ recommended)
-- Rust toolchain (MSRV **1.89.0**)
+- Rust toolchain (MSRV **1.94.0**)
 - Microsoft C++ Build Tools or Visual Studio Build Tools
 - Microsoft WebView2 Runtime
 

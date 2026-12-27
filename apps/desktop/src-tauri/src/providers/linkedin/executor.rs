@@ -133,7 +133,7 @@ fn download_linkedin_run(
         &mut client,
         &mut artifact_client,
         &cancellation,
-        chrono::Utc::now().timestamp(),
+        jiff::Timestamp::now().as_second(),
         Vec::new(),
         job,
     )

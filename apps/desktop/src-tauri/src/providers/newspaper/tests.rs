@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use chrono::{Local, Utc};
+use jiff::{Timestamp, ToSpan, Zoned};
 use rusqlite::{params, Connection};
 use tempfile::tempdir;
 
@@ -585,12 +585,12 @@ fn last_seven_days_batch_creates_all_seven_daily_jobs() {
     let db_path = directory.path().join("test.db");
     let (mut connection, _) = crate::cache::initialize_database(&db_path).unwrap();
     let destination = directory.path().join("papers");
-    let today = Local::now().date_naive();
+    let today = Zoned::now().date();
     let mut batch_request = request(&destination, &today.to_string());
     batch_request.date_mode = DateMode::Last7Days;
 
     let response = batch_service::create_with_connection(&mut connection, batch_request).unwrap();
-    let expected_start = (today - chrono::Duration::days(6)).to_string();
+    let expected_start = (today - 6.days()).to_string();
     let expected_end = today.to_string();
     let dates = response
         .jobs
@@ -735,7 +735,7 @@ fn release_retry_is_persisted_for_thirty_minutes() {
     let directory = tempdir().unwrap();
     let db_path = directory.path().join("test.db");
     let (mut connection, _) = crate::cache::initialize_database(&db_path).unwrap();
-    let today = Local::now().date_naive().to_string();
+    let today = Zoned::now().date().to_string();
     let mut job = batch_service::create_with_connection(
         &mut connection,
         request(&directory.path().join("papers"), &today),
@@ -743,7 +743,7 @@ fn release_retry_is_persisted_for_thirty_minutes() {
     .unwrap()
     .jobs
     .remove(0);
-    let before = Utc::now().timestamp();
+    let before = Timestamp::now().as_second();
 
     queue_service::schedule_release_retry(&db_path, &mut job, "Not released.").unwrap();
 
@@ -1047,7 +1047,7 @@ fn due_daily_schedule_materializes_only_once_per_local_date() {
         )
         .unwrap();
     assert_eq!(count, 7);
-    assert_eq!(last_run, Local::now().date_naive().to_string());
+    assert_eq!(last_run, Zoned::now().date().to_string());
     writer.shutdown().unwrap();
 }
 
@@ -1071,12 +1071,12 @@ fn due_last_seven_days_schedule_materializes_the_rolling_window() {
     let window: (i64, String, String) = connection.query_row(
         "SELECT COUNT(*), MIN(json_extract(request_json, '$.publicationDate')), MAX(json_extract(request_json, '$.publicationDate')) FROM workflow_runs WHERE workflow_type = 'newspaper_download'", [],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap();
-    let today = Local::now().date_naive();
+    let today = Zoned::now().date();
     assert_eq!(
         window,
         (
             7,
-            (today - chrono::Duration::days(6)).to_string(),
+            (today - 6.days()).to_string(),
             today.to_string()
         )
     );
@@ -1123,7 +1123,7 @@ fn deleting_a_schedule_stops_retry_and_allows_immediate_manual_download() {
     // must both retire atomically when their schedule is removed.
     let mut job = batch_service::create_with_connection(
         &mut connection,
-        request(&destination, &Local::now().date_naive().to_string()),
+        request(&destination, &Zoned::now().date().to_string()),
     )
     .unwrap()
     .jobs
@@ -1155,7 +1155,7 @@ fn deleting_a_schedule_stops_retry_and_allows_immediate_manual_download() {
     assert_eq!(unfinished, 0);
     let response = batch_service::create_with_connection(
         &mut connection,
-        request(&destination, &Local::now().date_naive().to_string()),
+        request(&destination, &Zoned::now().date().to_string()),
     )
     .unwrap();
     assert!(response.jobs.is_empty());

@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use chrono::Utc;
+use jiff::Timestamp;
 
 use super::models::NewspaperEdition;
 
@@ -18,7 +18,7 @@ pub(super) fn edition_key(edition: &NewspaperEdition) -> String {
 pub(super) fn unique_id(prefix: &str) -> String {
     format!(
         "{prefix}-{}-{}",
-        Utc::now().timestamp_millis(),
+        Timestamp::now().as_millisecond(),
         ID_COUNTER.fetch_add(1, Ordering::Relaxed)
     )
 }

@@ -6,7 +6,7 @@
 //! `TRUSTED_MANIFEST_KEYS`. Layout lives under `LinkVaultData/media-toolchain`.
 
 use base64::Engine;
-use chrono::Utc;
+use jiff::Timestamp;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -922,7 +922,7 @@ fn write_install_state_atomic(
     mut state: MediaToolchainInstallState,
 ) -> ToolchainResult<()> {
     state.schema_version = MEDIA_TOOLCHAIN_STATE_SCHEMA_VERSION;
-    state.updated_at = Some(Utc::now().to_rfc3339());
+    state.updated_at = Some(Timestamp::now().to_string());
     let bytes = serde_json::to_vec_pretty(&state).map_err(|error| {
         MediaToolchainError::new(
             MediaToolchainErrorCode::Io,
@@ -1478,7 +1478,7 @@ fn install_latest_inner() -> ToolchainResult<MediaToolchainStatus> {
             )
         {
             let mut state = installed;
-            state.last_checked_at = Some(Utc::now().to_rfc3339());
+            state.last_checked_at = Some(Timestamp::now().to_string());
             state.latest_available = Some(manifest.version.clone());
             write_install_state_atomic(&layout, state)?;
             return Ok(());
@@ -2010,7 +2010,7 @@ fn activate_candidate(
     }
     state.latest_available = Some(version.to_string());
     state.latest_manifest_size_bytes = manifest_size_bytes;
-    state.last_checked_at = Some(Utc::now().to_rfc3339());
+    state.last_checked_at = Some(Timestamp::now().to_string());
     let unix_seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
