@@ -10,7 +10,7 @@
 use crate::app::managed_process::{
     run, DiscoveryOperation, ManagedProcessContext, ManagedProcessOutput,
 };
-use crate::providers::youtube::error::YouTubeInternalError;
+use crate::providers::youtube::error::{YouTubeError, YouTubeInternalError};
 use crate::providers::youtube::helper::{invocation, output_error, MAX_DISCOVERY_STDOUT_BYTES};
 use crate::providers::youtube::models::{
     PlannedYouTubeTranscriptInspection, YouTubeTranscriptInspectionContext,
@@ -55,9 +55,7 @@ pub(crate) fn inspect_transcripts(
     operation: &DiscoveryOperation,
 ) -> Result<TranscriptInspectionResult, YouTubeInternalError> {
     if operation.cancellation_requested() {
-        return Err(YouTubeInternalError::InvalidRequest(
-            "transcript inspection was cancelled".to_string(),
-        ));
+        return Err(YouTubeError::inspection_cancelled().into());
     }
     let output = run(
         invocation(inspection_args(item), MAX_INSPECTION_OUTPUT_BYTES),
@@ -65,6 +63,13 @@ pub(crate) fn inspect_transcripts(
     )
     .map_err(YouTubeInternalError::from_helper_run)?;
     ensure_inspection_output(operation, &output)?;
+    // Helpers overlap their network waits, but only one large discovery JSON
+    // tree is materialized at a time. Never guard helper I/O or the plan cache.
+    static PARSER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _parse = PARSER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if operation.cancellation_requested() {
+        return Err(YouTubeError::inspection_cancelled().into());
+    }
     let tracks = parse_transcript_tracks(&item.public.occurrence_id, &output.stdout)?;
     Ok(TranscriptInspectionResult {
         occurrence_id: item.public.occurrence_id.clone(),
@@ -97,9 +102,7 @@ fn ensure_inspection_output(
     output: &ManagedProcessOutput,
 ) -> Result<(), YouTubeInternalError> {
     if operation.cancellation_requested() || output.cancelled {
-        return Err(YouTubeInternalError::InvalidRequest(
-            "transcript inspection was cancelled".to_string(),
-        ));
+        return Err(YouTubeError::inspection_cancelled().into());
     }
     if output.timed_out {
         return Err(YouTubeInternalError::Helper(

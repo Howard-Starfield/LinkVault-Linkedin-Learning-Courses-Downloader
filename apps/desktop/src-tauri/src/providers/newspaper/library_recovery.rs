@@ -6,7 +6,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use chrono::Utc;
+use jiff::Timestamp;
 use serde::Deserialize;
 
 use super::archive_service;
@@ -223,7 +223,7 @@ pub(super) fn recover(
         return Ok(result);
     };
 
-    let now = Utc::now().timestamp();
+    let now = Timestamp::now().as_second();
     match clipping_service.ensure_snapshot_root_for_destination(&save_to, now) {
         Ok((root, status)) => {
             result.snapshot_root = status;

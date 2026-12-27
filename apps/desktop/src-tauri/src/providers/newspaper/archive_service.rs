@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use chrono::{NaiveDate, Utc};
+use jiff::{civil::Date, Timestamp};
 use image::GenericImageView;
 use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
@@ -70,7 +70,7 @@ pub(super) fn repair(db_path: &Path) -> Result<RepairNewspaperLibraryResult, Str
                 params![
                     page_id,
                     destination.to_string_lossy(),
-                    Utc::now().timestamp()
+                    Timestamp::now().as_second()
                 ],
             )
             .map_err(|error| error.to_string())?;
@@ -109,7 +109,7 @@ pub(super) fn repair(db_path: &Path) -> Result<RepairNewspaperLibraryResult, Str
             )
             .map_err(|error| error.to_string())?;
         optimization_service::optimize_job(db_path, &job)?;
-        storage::finalize_job(&connection, &job.id, Utc::now().timestamp())
+        storage::finalize_job(&connection, &job.id, Timestamp::now().as_second())
             .map_err(|error| error.to_string())?;
         optimized_jobs = optimized_jobs.saturating_add(1);
     }
@@ -289,7 +289,7 @@ pub(super) fn import(db_path: &Path, root: &Path) -> Result<EditionImportCounts,
         }
     }
 
-    let now = Utc::now().timestamp();
+    let now = Timestamp::now().as_second();
     let batch_id = naming::unique_id("newspaper-import");
     let transaction = connection
         .transaction()
@@ -420,7 +420,7 @@ fn collect_edition_date_images(
         let Some(date) = path
             .file_name()
             .and_then(|value| value.to_str())
-            .filter(|value| NaiveDate::parse_from_str(value, "%Y-%m-%d").is_ok())
+            .filter(|value| Date::strptime("%Y-%m-%d", value).is_ok())
             .map(str::to_string)
         else {
             continue;
@@ -480,13 +480,13 @@ pub(super) fn archive_identity(file_name: &str, parent: Option<&Path>) -> Option
     let parent_date = parent
         .and_then(|path| path.file_name())
         .and_then(|value| value.to_str())
-        .filter(|value| NaiveDate::parse_from_str(value, "%Y-%m-%d").is_ok())
+        .filter(|value| Date::strptime("%Y-%m-%d", value).is_ok())
         .map(str::to_string);
     let file_date = file_name
         .split('_')
         .nth(1)
-        .filter(|value| value.len() >= 8)
-        .and_then(|value| NaiveDate::parse_from_str(&value[..8], "%Y%m%d").ok())
+        .and_then(|value| value.get(..8))
+        .and_then(|value| Date::strptime("%Y%m%d", value).ok())
         .map(|value| value.to_string());
     Some((code, parent_date.or(file_date)?))
 }

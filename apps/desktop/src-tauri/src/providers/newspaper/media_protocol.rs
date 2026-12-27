@@ -361,7 +361,7 @@ fn map_clipping_integrity_error(
     let _ = service.schedule_media_integrity_transition(
         clipping_id,
         safe_code,
-        chrono::Utc::now().timestamp(),
+        jiff::Timestamp::now().as_second(),
     );
     MediaError::NotFound
 }

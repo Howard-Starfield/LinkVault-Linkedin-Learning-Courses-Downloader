@@ -532,7 +532,7 @@ pub fn attach_and_begin(
     let guard = live
         .begin_discovery(opaque_id("resume"))
         .map_err(YouTubeError::from)?;
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     let base_revision = runtime
         .get_resume(run.id.clone())
         .ok()
@@ -615,7 +615,7 @@ pub fn continue_run_with(
     if resume.state == ResumeState::Resuming || resume.generation != generation {
         return not_started;
     }
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     if let Preflight::Park { code, reason } = preflight(&run, &resume) {
         // Only if the pause the user answered is still the current one.
         let _ = runtime.park_for_user(
@@ -693,7 +693,7 @@ pub fn auto_resume_next(
     let Some((run, resume)) = auto_pending(runtime)?.into_iter().next() else {
         return Ok(AutoResumeStep::Idle);
     };
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     match preflight(&run, &resume) {
         Preflight::Wait => Ok(AutoResumeStep::Waiting),
         Preflight::Park { code, reason } => {

@@ -12,7 +12,7 @@ use crate::app::database_diagnostics::DatabaseProvider;
 use crate::app::database_writer::{DatabaseWriteContext, DatabaseWriteError, DatabaseWriter};
 use crate::workflow::domain::types::{NewWorkflowRun, NewWorkflowStep, StepType, WorkflowType};
 use crate::workflow::infrastructure::sqlite_repository::SqliteWorkflowRepository;
-use chrono::{Days, Local, NaiveTime, TimeZone, Utc};
+use jiff::{civil::Time, tz::TimeZone, Timestamp, ToSpan};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -96,7 +96,7 @@ pub(super) fn create(
                 "Select at least one supported newspaper edition.".to_string(),
             ));
         }
-        let now = Utc::now().timestamp();
+        let now = Timestamp::now().as_second();
         let schedule = NewspaperSchedule {
             id: naming::unique_id("newspaper-schedule"),
             enabled: true,
@@ -135,7 +135,7 @@ pub(super) fn toggle(
     write(writer, "toggle_newspaper_schedule", move |connection| {
         connection.execute(
             "UPDATE newspaper_schedules SET enabled = ?2, updated_at = ?3 WHERE id = ?1",
-            params![schedule_id, enabled, Utc::now().timestamp()],
+            params![schedule_id, enabled, Timestamp::now().as_second()],
         )?;
         Ok(())
     })
@@ -144,7 +144,7 @@ pub(super) fn toggle(
 pub(super) fn delete(writer: &DatabaseWriter, schedule_id: &str) -> Result<bool, String> {
     let schedule_id = schedule_id.to_string();
     write(writer, "delete_newspaper_schedule", move |connection| {
-        let now = Utc::now().timestamp();
+        let now = Timestamp::now().as_second();
         let tx = connection.transaction()?;
         let batch_ids: HashSet<String> = {
             let mut statement =
@@ -248,7 +248,7 @@ pub(super) fn validate_request(request: &CreateNewspaperScheduleRequest) -> Resu
                 .to_string(),
         );
     }
-    NaiveTime::parse_from_str(&request.cron_time, "%H:%M")
+    Time::strptime("%H:%M", &request.cron_time)
         .map_err(|_| "Choose a valid daily schedule time.".to_string())?;
     if request.delay_seconds > 3_600 {
         return Err("Delay must be between 0 and 3,600 seconds.".to_string());
@@ -266,7 +266,7 @@ pub(super) fn validate_request(request: &CreateNewspaperScheduleRequest) -> Resu
 }
 
 pub(super) fn materialize_due(writer: &DatabaseWriter, db_path: &Path) -> Result<usize, String> {
-    materialize_due_at(writer, db_path, Utc::now().timestamp())
+    materialize_due_at(writer, db_path, Timestamp::now().as_second())
 }
 
 pub(super) fn materialize_due_at(
@@ -274,14 +274,26 @@ pub(super) fn materialize_due_at(
     db_path: &Path,
     now: i64,
 ) -> Result<usize, String> {
-    let local = Local
-        .timestamp_opt(now, 0)
-        .single()
-        .ok_or_else(|| "Invalid newspaper schedule timestamp.".to_string())?;
-    let today = local.date_naive();
+    materialize_in_zone(writer, db_path, now, schedule_zone()?)
+}
+
+fn schedule_zone() -> Result<TimeZone, String> {
+    TimeZone::try_system().map_err(|_| "Could not determine the local newspaper time zone.".into())
+}
+
+fn materialize_in_zone(
+    writer: &DatabaseWriter,
+    db_path: &Path,
+    now: i64,
+    zone: TimeZone,
+) -> Result<usize, String> {
+    let local = Timestamp::from_second(now)
+        .map_err(|_| "Invalid newspaper schedule timestamp.".to_string())?
+        .to_zoned(zone);
+    let today = local.date();
     let first = today
-        .checked_sub_days(Days::new(6))
-        .ok_or_else(|| "Newspaper schedule date is out of range.".to_string())?;
+        .checked_sub(6.days())
+        .map_err(|_| "Newspaper schedule date is out of range.".to_string())?;
     // Preflight only the bounded candidate paths. No filesystem or runtime
     // calls occur on the writer thread or while its transaction is held.
     let connection = crate::cache::open_runtime(db_path).map_err(|error| error.to_string())?;
@@ -297,14 +309,18 @@ pub(super) fn materialize_due_at(
         // Disabled schedules still identify known vault roots. Inventory their
         // bounded markers without interpreting a cron that cannot run.
         let last = if schedule.enabled {
-            let cron = NaiveTime::parse_from_str(&schedule.cron_time, "%H:%M")
+            let cron = Time::strptime("%H:%M", &schedule.cron_time)
                 .map_err(|_| "Invalid persisted newspaper schedule time.".to_string())?;
-            if local.time() >= cron {
+            // A repeated hour must not move an already-due checkpoint back
+            // to yesterday. Use the same instant as the supervisor's wakeup.
+            if schedule_instant(local.time_zone(), today.to_datetime(cron))
+                .is_some_and(|due| due <= now)
+            {
                 today
             } else {
                 today
-                    .pred_opt()
-                    .ok_or_else(|| "Newspaper schedule date is out of range.".to_string())?
+                    .yesterday()
+                    .map_err(|_| "Newspaper schedule date is out of range.".to_string())?
             }
         } else {
             today
@@ -318,8 +334,8 @@ pub(super) fn materialize_due_at(
         }) {
             for offset in 0..=6 {
                 let date = first
-                    .checked_add_days(Days::new(offset))
-                    .ok_or_else(|| "Newspaper schedule date is out of range.".to_string())?;
+                    .checked_add(offset.days())
+                    .map_err(|_| "Newspaper schedule date is out of range.".to_string())?;
                 if !edition.schedule.accepts(date)
                     || (edition.kind == EditionKind::Special
                         && edition.publication_date != Some(date))
@@ -583,37 +599,42 @@ fn reconcile(
 
 pub(super) fn next_due_at(db_path: &Path, now: i64) -> Result<Option<i64>, String> {
     let connection = crate::cache::open_runtime(db_path).map_err(|error| error.to_string())?;
-    let local = Local
-        .timestamp_opt(now, 0)
-        .single()
-        .ok_or_else(|| "Invalid newspaper schedule timestamp.".to_string())?;
+    let local = Timestamp::from_second(now)
+        .map_err(|_| "Invalid newspaper schedule timestamp.".to_string())?
+        .to_zoned(schedule_zone()?);
     let mut next = None;
     for schedule in list(&connection)?
         .into_iter()
         .filter(|schedule| schedule.enabled)
     {
-        let cron = NaiveTime::parse_from_str(&schedule.cron_time, "%H:%M")
+        let cron = Time::strptime("%H:%M", &schedule.cron_time)
             .map_err(|_| "Invalid persisted newspaper schedule time.".to_string())?;
         for day in 0..=1 {
             let date = local
-                .date_naive()
-                .checked_add_days(Days::new(day))
-                .ok_or_else(|| "Newspaper schedule date is out of range.".to_string())?;
-            // On the spring-forward gap, admit the first valid local minute
-            // after the requested time. On fall-back use the first occurrence.
-            for minutes in 0..=120 {
-                let naive = date.and_time(cron) + chrono::Duration::minutes(minutes);
-                if let Some(due) = Local.from_local_datetime(&naive).earliest() {
-                    let due = due.timestamp();
-                    if due > now {
-                        next = Some(next.map_or(due, |previous: i64| previous.min(due)));
-                    }
-                    break;
+                .date()
+                .checked_add(day.days())
+                .map_err(|_| "Newspaper schedule date is out of range.".to_string())?;
+            if let Some(due) = schedule_instant(local.time_zone(), date.to_datetime(cron)) {
+                if due > now {
+                    next = Some(next.map_or(due, |previous: i64| previous.min(due)));
                 }
             }
         }
     }
     Ok(next)
+}
+
+// Skip nonexistent minutes in a spring gap, and choose the first instant
+// in a fall fold so a repeated clock hour cannot schedule two runs.
+fn schedule_instant(zone: &TimeZone, start: jiff::civil::DateTime) -> Option<i64> {
+    for minutes in 0..=120 {
+        let local = start.checked_add(minutes.minutes()).ok()?;
+        let instant = zone.to_ambiguous_timestamp(local);
+        if !matches!(instant.offset(), jiff::tz::AmbiguousOffset::Gap { .. }) {
+            return instant.earlier().ok().map(Timestamp::as_second);
+        }
+    }
+    None
 }
 
 #[cfg(test)]

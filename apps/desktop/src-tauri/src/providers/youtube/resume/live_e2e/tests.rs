@@ -44,7 +44,7 @@ fn live_resume_phase() {
         resume: Some(Arc::new(runtime.clone())),
         notify_resume_changed: None,
     }));
-    runtime.reconcile_youtube_after_restart(chrono::Utc::now().timestamp()).expect("reconcile");
+    runtime.reconcile_youtube_after_restart(jiff::Timestamp::now().as_second()).expect("reconcile");
     runtime.register_supervisor_hook(Arc::new(YoutubeResumeSupervisor::new(
         Arc::clone(&live),
         None,
@@ -110,7 +110,7 @@ fn live_resume_phase() {
                     "vid".to_string(),
                     json,
                     out.clone(),
-                    chrono::Utc::now().timestamp(),
+                    jiff::Timestamp::now().as_second(),
                 )
                 .expect("submit");
         });

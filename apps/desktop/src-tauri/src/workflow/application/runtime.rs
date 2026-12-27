@@ -277,7 +277,7 @@ impl WorkflowRuntime {
                         .wake_generation
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let now = chrono::Utc::now().timestamp();
+                    let now = jiff::Timestamp::now().as_second();
                     let _ = runtime.reclaim_expired_leases(30 * 60, now);
                     let mut next_deadline =
                         now.saturating_add(SUPERVISOR_SAFETY_INTERVAL.as_secs() as i64);
@@ -313,7 +313,7 @@ impl WorkflowRuntime {
                     // Re-read wall time after callbacks; an overdue deadline
                     // must not acquire a new full delay after a slow callback.
                     let remaining = next_deadline
-                        .saturating_sub(chrono::Utc::now().timestamp())
+                        .saturating_sub(jiff::Timestamp::now().as_second())
                         .max(1) as u64;
                     runtime.wait_for_wake(
                         generation,
@@ -480,7 +480,7 @@ impl WorkflowRuntime {
                     failed_claim.run.id,
                     failed_claim.step.id,
                     failed_claim.step.attempt,
-                    chrono::Utc::now().timestamp(),
+                    jiff::Timestamp::now().as_second(),
                 ))?;
                 Ok(false)
             }
@@ -839,7 +839,7 @@ impl WorkflowRuntime {
             reason,
             Some(reason_code),
             last_revision,
-            chrono::Utc::now().timestamp(),
+            jiff::Timestamp::now().as_second(),
         ))
     }
 
@@ -1170,7 +1170,7 @@ fn claim_ready_step(
     runtime: &WorkflowRuntime,
     only_type: Option<&str>,
 ) -> Result<Option<(ClaimedStep, ExecuteGuard)>, WorkflowError> {
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     let registered = runtime
         .inner
         .executors
@@ -1258,7 +1258,7 @@ fn finish_claimed_step(
     claimed: &ClaimedStep,
     outcome: ExecutorOutcome,
 ) -> Result<DrainOutcome, WorkflowError> {
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     let retried = apply_executor_outcome(
         service,
         &claimed.run.id,
@@ -1606,7 +1606,7 @@ mod tests {
         let (sent, received) = std::sync::mpsc::channel();
         runtime.register_supervisor_hook(Arc::new(DeadlineHook {
             calls: sent,
-            deadline: std::sync::atomic::AtomicI64::new(chrono::Utc::now().timestamp() + 3600),
+            deadline: std::sync::atomic::AtomicI64::new(jiff::Timestamp::now().as_second() + 3600),
         }));
         runtime.start_supervisor().unwrap();
         received.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -1629,7 +1629,7 @@ mod tests {
     fn supervisor_rechecks_a_deadline_that_is_already_missed() {
         let (_dir, runtime) = runtime();
         let (sent, received) = std::sync::mpsc::channel();
-        let missed = chrono::Utc::now().timestamp() - 60;
+        let missed = jiff::Timestamp::now().as_second() - 60;
         runtime.register_supervisor_hook(Arc::new(DeadlineHook {
             calls: sent,
             deadline: std::sync::atomic::AtomicI64::new(missed),
@@ -1701,7 +1701,7 @@ mod tests {
             }
         }
         let (_dir, runtime) = runtime();
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let orphan = runtime.submit_synthetic("{}", now - 100).unwrap();
         runtime
             .inner
@@ -1796,7 +1796,7 @@ mod tests {
     #[test]
     fn pause_resume_retains_future_workflow_deadline_and_step_consistency() {
         let (_dir, runtime) = runtime();
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let run_id = runtime
             .submit_newspaper_download(
                 "future".to_string(),
@@ -1849,7 +1849,7 @@ mod tests {
     #[test]
     fn completed_worker_releases_admission_for_the_next_run() {
         let (_dir, runtime) = runtime();
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let first = runtime.submit_synthetic("{}", now).unwrap();
         let second = runtime.submit_synthetic("{}", now + 1).unwrap();
         runtime.start_supervisor().unwrap();
@@ -1874,7 +1874,7 @@ mod tests {
     #[test]
     fn rejected_worker_admission_releases_the_unstarted_claim_without_an_attempt() {
         let (_dir, runtime) = runtime();
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let run_id = runtime.submit_synthetic("{}", now).unwrap();
         let (claimed, guard) = claim_ready_step(&runtime, None).unwrap().unwrap();
         // Force the real shutdown race between durable claim and admission.
@@ -1889,7 +1889,7 @@ mod tests {
         assert_eq!(run.state, RunState::RetryWait);
         assert_eq!(steps[0].state, StepState::RetryWait);
         assert_eq!(steps[0].attempt, 0);
-        assert!(steps[0].updated_at <= chrono::Utc::now().timestamp());
+        assert!(steps[0].updated_at <= jiff::Timestamp::now().as_second());
         runtime.inner.shutdown.store(false, Ordering::SeqCst);
         assert!(runtime.drain_once().unwrap().processed);
         assert_eq!(
@@ -1902,7 +1902,7 @@ mod tests {
     fn rejected_worker_admission_does_not_overwrite_pause_or_cancel() {
         for paused in [true, false] {
             let (_dir, runtime) = runtime();
-            let now = chrono::Utc::now().timestamp();
+            let now = jiff::Timestamp::now().as_second();
             let run_id = runtime.submit_synthetic("{}", now).unwrap();
             let (claimed, guard) = claim_ready_step(&runtime, None).unwrap().unwrap();
             if paused {
@@ -1948,7 +1948,7 @@ mod tests {
     #[test]
     fn managed_task_admission_suppresses_an_overdue_workflow_deadline() {
         let (_dir, runtime) = runtime();
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         runtime.submit_synthetic("{}", now).unwrap();
         assert_eq!(runtime.next_ready_deadline(now).unwrap(), Some(now));
         let (release, waiting) = std::sync::mpsc::channel();
@@ -2229,7 +2229,7 @@ mod tests {
                 _step: &crate::workflow::domain::types::StepRecord,
             ) -> ExecutorOutcome {
                 self.runtime
-                    .cancel_run(run.id.clone(), chrono::Utc::now().timestamp())
+                    .cancel_run(run.id.clone(), jiff::Timestamp::now().as_second())
                     .expect("cancel during execute");
                 ExecutorOutcome::succeeded("{}".to_string())
             }
