@@ -1,5 +1,9 @@
 # LinkedVault
 
+[Download for Windows](https://github.com/Howard-Starfield/LinkVault-Linkedin-Learning-Courses-Downloader/releases/latest) · [Code signing policy](CODE_SIGNING.md) · [Privacy policy](PRIVACY.md)
+
+LinkedVault is seeking free Windows code signing through [SignPath Foundation](https://signpath.org/). The v0.2.30 installer has no Windows publisher signature. Its separate `.sig` file is for the Tauri updater.
+
 ## An open-source local archive workspace
 
 ## Screenshots
@@ -103,9 +107,10 @@ Your downloads are saved into the folder you picked. Your saved session is prote
 
 ## Privacy and responsible use
 
-LinkedVault is designed for local archives. Saved sessions are protected with
-Windows encryption and application data stays on the machine unless you copy
-it elsewhere. Do not use LinkedVault to bypass DRM, paid access controls,
+LinkedVault stores archives locally. It checks GitHub for updates at launch
+and contacts providers for online content and scheduled work. See the
+[privacy policy](PRIVACY.md) for session storage, network requests and removal.
+Do not use LinkedVault to bypass DRM, paid access controls,
 robots.txt restrictions, rate limits, or a provider's terms. Only download,
 scrape, archive, or share material you have permission to access.
 
