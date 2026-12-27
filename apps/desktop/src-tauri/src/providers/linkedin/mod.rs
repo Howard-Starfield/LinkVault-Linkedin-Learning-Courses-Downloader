@@ -13,7 +13,7 @@ pub mod executor;
 pub mod exercise_archive;
 pub(crate) mod expansion;
 pub(crate) mod folder_import;
-pub(crate) mod linkedin;
+pub(crate) mod learning_url;
 pub mod live_clients;
 pub(crate) mod media_protocol;
 pub(crate) mod path_library;

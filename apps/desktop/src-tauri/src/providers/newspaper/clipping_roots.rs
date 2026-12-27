@@ -967,7 +967,11 @@ mod tests {
 
         let reconnected = registry.reconnect(&root.id, &moved_root, 200).unwrap();
         assert_eq!(reconnected.status, ClippingRootStatus::Connected);
-        assert_eq!(reconnected.display_path, moved_root.to_string_lossy());
+        // TEMP can contain a Windows short alias. Reconnect displays the
+        // canonical directory without the verbatim path prefix.
+        let canonical = moved_root.canonicalize().unwrap();
+        assert_eq!(reconnected.display_path, user_display_path(&canonical));
+        assert_eq!(Path::new(&reconnected.display_path).canonicalize().unwrap(), canonical);
         assert_eq!(
             registry.resolve(&root.id).unwrap().root(),
             moved_root.canonicalize().unwrap()

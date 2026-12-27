@@ -110,8 +110,10 @@ mod tests {
 
     #[test]
     fn find_resources_to_get_applies_whitelist() {
-        let mut opts = CourseraOptions::default();
-        opts.formats = Some(vec!["mp4".to_string()]);
+        let opts = CourseraOptions {
+            formats: Some(vec!["mp4".to_string()]),
+            ..Default::default()
+        };
         let links = vec![
             link("https://x/a.mp4", "a.mp4", "video"),
             link("https://x/a.srt", "a.srt", "subtitle"),
@@ -123,8 +125,10 @@ mod tests {
 
     #[test]
     fn find_resources_to_get_applies_blacklist() {
-        let mut opts = CourseraOptions::default();
-        opts.ignored_formats = vec!["pdf".to_string()];
+        let opts = CourseraOptions {
+            ignored_formats: vec!["pdf".to_string()],
+            ..Default::default()
+        };
         let links = vec![
             link("https://x/a.pdf", "a.pdf", "asset"),
             link("https://x/a.mp4", "a.mp4", "video"),

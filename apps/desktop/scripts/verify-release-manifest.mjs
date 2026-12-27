@@ -19,4 +19,7 @@ assert.equal(packageJson.version, appVersion, "package.json and App.tsx versions
 assert.equal(packageJson.version, packageLock.version, "package.json and package-lock.json versions differ.");
 assert.equal(packageJson.version, packageLock.packages[""].version, "The root npm lock package version differs.");
 assert.equal(packageJson.version, cargoLockVersion, "Cargo.lock app version differs.");
+if (process.env.GITHUB_REF_TYPE === "tag") {
+  assert.equal(process.env.GITHUB_REF_NAME, `v${packageJson.version}`, "Release tag differs from app version.");
+}
 console.log(`Release manifest verification passed for ${packageJson.version}.`);

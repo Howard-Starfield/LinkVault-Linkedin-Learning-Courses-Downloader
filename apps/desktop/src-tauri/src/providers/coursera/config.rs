@@ -25,12 +25,13 @@ use crate::coursera::error::{CourseraError, CourseraResult};
 /// Video resolution requested by the user. Coursera serves 360p / 540p / 720p
 /// on the on-demand platform; the orchestrator will pick the best available
 /// ≤ requested, falling back to the next lower if the exact match is missing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum VideoResolution {
     #[serde(rename = "360p")]
     R360p,
     #[serde(rename = "540p")]
+    #[default]
     R540p,
     #[serde(rename = "720p")]
     R720p,
@@ -46,13 +47,6 @@ impl VideoResolution {
     }
 }
 
-impl Default for VideoResolution {
-    fn default() -> Self {
-        // Mirrors the Python tool's default of 540p.
-        VideoResolution::R540p
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Auth
 // ---------------------------------------------------------------------------
@@ -63,7 +57,6 @@ impl Default for VideoResolution {
 #[allow(dead_code)] // wired in by Phase 10 (Tauri commands)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-#[allow(dead_code)] // variants are added in Phase 3/10
 pub enum AuthMethod {
     /// A CAUTH cookie value pasted from the user's browser devtools.
     Cauth { cauth: String },
@@ -129,13 +122,13 @@ fn extract_slug_from_url(rest: &str) -> String {
         let after = &rest[idx + "/learn/".len()..];
         // Slug ends at the next `/`, `?`, or `#`.
         let end = after
-            .find(|c: char| c == '/' || c == '?' || c == '#')
+            .find(['/', '?', '#'])
             .unwrap_or(after.len());
         after[..end].to_string()
     } else {
         // Fallback: treat the first path segment as the slug.
         let end = rest
-            .find(|c: char| c == '/' || c == '?' || c == '#')
+            .find(['/', '?', '#'])
             .unwrap_or(rest.len());
         rest[..end].to_string()
     }
@@ -663,8 +656,11 @@ mod tests {
 
     #[test]
     fn coursera_options_validate_rejects_zero_jobs() {
-        let mut o = CourseraOptions::default();
-        o.jobs = 0;
+        let o = CourseraOptions {
+            jobs: 0,
+            class_names: vec!["ml-005".to_string()],
+            ..Default::default()
+        };
         assert!(matches!(
             o.validate(),
             Err(CourseraError::InvalidArgument(_))
@@ -673,9 +669,11 @@ mod tests {
 
     #[test]
     fn coursera_options_validate_rejects_bad_regex() {
-        let mut o = CourseraOptions::default();
-        o.class_names = vec!["ml-005".to_string()];
-        o.section_filter = Some("(unclosed".to_string());
+        let o = CourseraOptions {
+            class_names: vec!["ml-005".to_string()],
+            section_filter: Some("(unclosed".to_string()),
+            ..Default::default()
+        };
         assert!(matches!(
             o.validate(),
             Err(CourseraError::InvalidArgument(_))
@@ -694,11 +692,13 @@ mod tests {
 
     #[test]
     fn coursera_options_validate_accepts_good_input() {
-        let mut o = CourseraOptions::default();
-        o.class_names = vec!["ml-005".to_string()];
-        o.section_filter = Some("^Chapter_".to_string());
-        o.lecture_filter = Some(".*intro.*".to_string());
-        o.resource_filter = Some(".*\\.pdf$".to_string());
+        let o = CourseraOptions {
+            class_names: vec!["ml-005".to_string()],
+            section_filter: Some("^Chapter_".to_string()),
+            lecture_filter: Some(".*intro.*".to_string()),
+            resource_filter: Some(".*\\.pdf$".to_string()),
+            ..Default::default()
+        };
         o.validate().unwrap();
     }
 

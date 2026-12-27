@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -53,19 +53,53 @@ import {
   Tooltip,
   guardedToast
 } from "./components/primitives";
-import { CourseraView } from "./components/coursera/CourseraView";
-import { YouTubeView } from "./components/youtube/YouTubeView";
 import { formatYouTubeInvokeError, getYouTubeHelperStatus, startYouTubeUiMock } from "./lib/youtube/ipc";
 import { YOUTUBE_HELPER_STATUS_EVENT } from "./lib/youtube/helperRecovery";
 import { ensureDestination, parseDestination } from "./lib/destinations";
+import {
+  type QueuedDownloadJob,
+  type VideoDownloadArtifact,
+  type ArtifactProgressCounts,
+  type PersistedJobEvent,
+  type StartDownloadResponse,
+  type DownloadScheduleRequest,
+  type ProcessQueuedDownloadResponse,
+  type SavedDownloadPreferences,
+  type BootstrapState,
+  hasReadyQueuedJobs,
+  courseDisplayNameFromSlug,
+  emptyArtifactCounts,
+  linkedinLearningSourceUrl
+} from "./lib/linkedin/queue-model";
+import {
+  previewVideoArtifact,
+  readPreviewPreferences,
+  getBrowserPreviewState
+} from "./lib/linkedin/queue-preview";
+import {
+  isTauriRuntime,
+  saveLinkedInToken,
+  clearSavedLinkedInToken,
+  saveDownloadPreferences,
+  startDownloadJobs,
+  probeLinkedInQueueBusy,
+  requestActiveDownloadCancellation,
+  setDownloadJobPause,
+  setAllDownloadsPaused,
+  retryFailedDownloadJob,
+  clearFailedDownloadJobs,
+  downloadScheduledJobNow,
+  removeDownloadQueueItem,
+  processNextQueuedDownloadWithSavedToken,
+  loadDownloadQueue
+} from "./lib/linkedin/queue-api";
 import { commitLinkedInDestination } from "./lib/linkedin/ipc";
 import { nextPollDelayMs, nextPollRetryDelayMs, pollScheduleKey } from "./lib/linkedin/poll-schedule";
-import { LinkedinHistory } from "./components/linkedin/LinkedinHistory";
+import { WorkspaceBoundary } from "./components/WorkspaceBoundary";
 import { MiniCourseArt } from "./components/linkedin/MiniCourseArt";
 import {
   classifiedPasteToast,
   classifyLinkedInLearningUrls,
-  classifyLinkedInLearningUrlsForPreview,
   courseSlugsForHistoryConfirm,
   emptyClassifiedPaste,
   expandLinkedInLearningUrls,
@@ -73,10 +107,8 @@ import {
   knownCourseCount,
   learningRefPreview,
   type ClassifiedPaste,
-  type ExpansionSummary,
   type LearningUrlRef
 } from "./lib/linkedin/expansion";
-import { NewspaperView } from "./components/newspaper/NewspaperView";
 import { NewspaperClippings, type ClippingFlush } from "./components/newspaper/NewspaperClippings";
 import { NewspaperClippingSearch } from "./components/newspaper/NewspaperClippingSearch";
 import { NewspaperSnapshotRootsSettings } from "./components/newspaper/NewspaperSnapshotRootsSettings";
@@ -107,6 +139,19 @@ import {
   type ClippingViewMode
 } from "./components/newspaper/clipping-view-preferences";
 
+const CourseraView = lazy(() =>
+  import("./components/coursera/CourseraView").then(module => ({ default: module.CourseraView }))
+);
+const YouTubeView = lazy(() =>
+  import("./components/youtube/YouTubeView").then(module => ({ default: module.YouTubeView }))
+);
+const NewspaperView = lazy(() =>
+  import("./components/newspaper/NewspaperView").then(module => ({ default: module.NewspaperView }))
+);
+const LinkedinHistory = lazy(() =>
+  import("./components/linkedin/LinkedinHistory").then(module => ({ default: module.LinkedinHistory }))
+);
+
 const NEWSPAPER_READER_ZOOM_OPTIONS = Array.from(
   { length: Math.round((NEWSPAPER_READER_ZOOM_MAX - NEWSPAPER_READER_ZOOM_MIN) / NEWSPAPER_READER_ZOOM_STEP) + 1 },
   (_, index) => NEWSPAPER_READER_ZOOM_MIN + index * NEWSPAPER_READER_ZOOM_STEP
@@ -118,32 +163,8 @@ const NEWSPAPER_PAGE_TONE_LABELS: Record<NewspaperPageTone, string> = {
   inverted: "Inverted"
 };
 
-type QueuedDownloadJob = {
-  id: string;
-  course_slug: string;
-  source_url: string;
-  status: string;
-  title?: string | null;
-  thumbnail_url?: string | null;
-  selected_quality?: string;
-  output_dir?: string;
-  paused?: boolean;
-  scheduled_at?: number | null;
-  created_at?: number;
-  updated_at?: number;
-  artifact_counts?: ArtifactProgressCounts;
-  video_artifacts?: VideoDownloadArtifact[];
-  is_test_emulator?: boolean;
-};
-
-type VideoDownloadArtifact = {
-  id: string;
-  display_name: string;
-  status: string;
-  size_bytes?: number | null;
-  created_at: number;
-  updated_at: number;
-};
+type ActivityFilter = "active" | "completed" | "failed";
+type DownloadQueueSection = "queue" | ActivityFilter;
 
 type VideoPacingState = {
   artifact_id: string;
@@ -152,110 +173,10 @@ type VideoPacingState = {
   wait_until: number;
 };
 
-type ArtifactProgressCounts = {
-  total: number;
-  completed: number;
-  failed: number;
-  cancelled: number;
-  active: number;
-  pending: number;
-  skipped: number;
-  video_total: number;
-  video_completed: number;
-  subtitle_total: number;
-  subtitle_completed: number;
-  quiz_total?: number;
-  quiz_completed?: number;
-  study_guide_total?: number;
-  study_guide_completed?: number;
-  exercise_total: number;
-  exercise_completed: number;
-};
-
-type PersistedJobEvent = {
-  id: number;
-  job_id: string;
-  event_type: string;
-  message: string;
-  payload_json?: string | null;
-  created_at: number;
-};
-
-type ActivityFilter = "active" | "completed" | "failed";
-type DownloadQueueSection = "queue" | ActivityFilter;
-
-type StartDownloadResponse = {
-  jobs: QueuedDownloadJob[];
-  skipped: SkippedDownloadCourse[];
-  expansion?: ExpansionSummary | null;
-};
-
-type SkippedDownloadCourse = {
-  course_slug: string;
-  reason: string;
-};
-
-type StartDownloadRequest = {
-  courseUrls: string;
-  outputDir: string;
-  selectedQuality: string;
-  delaySeconds: number;
-  videoWaitMinSeconds: number;
-  videoWaitMaxSeconds: number;
-  browserSource: string;
-  downloadVideos: boolean;
-  downloadExercises: boolean;
-  downloadSubtitles: boolean;
-  downloadQuizzes: boolean;
-  schedule?: DownloadScheduleRequest;
-  forceRedownload?: boolean;
-};
-
-type DownloadScheduleRequest = {
-  windowMinutes: number;
-  minWaitMinutes: number;
-  maxWaitMinutes: number;
-};
-
 type AutomaticScheduleWaitRange = {
   targetWaitMinutes: number;
   minWaitMinutes: number;
   maxWaitMinutes: number;
-};
-
-type ProcessQueuedDownloadResponse = {
-  processed: boolean;
-  completed_artifacts: number;
-  failed_artifacts: number;
-  cancelled_artifacts: number;
-};
-
-type CancelDownloadResponse = {
-  cancellation_requested: boolean;
-};
-
-type SavedDownloadPreferences = {
-  outputDir: string;
-  selectedQuality: string;
-  delaySeconds: number;
-  videoWaitMinSeconds?: number;
-  videoWaitMaxSeconds?: number;
-  browserSource: string;
-  downloadVideos: boolean;
-  downloadExercises: boolean;
-  downloadSubtitles: boolean;
-  downloadQuizzes?: boolean;
-};
-
-type BootstrapState = {
-  default_resolution: string;
-  browser_sources: string[];
-  stores_plaintext_tokens_in_sqlite: boolean;
-  has_saved_token: boolean;
-  saved_download_preferences: SavedDownloadPreferences | null;
-  persisted_jobs: QueuedDownloadJob[];
-  recent_events: PersistedJobEvent[];
-  download_history_file_path: string;
 };
 
 type UpdateMetadata = {
@@ -421,6 +342,7 @@ export default function App() {
   const [isRecoveringNewspaperLibrary, setIsRecoveringNewspaperLibrary] = useState(false);
   const [newspaperSnapshotRootsRefreshToken, setNewspaperSnapshotRootsRefreshToken] = useState(0);
   const [isRepairingNewspaperLibrary, setIsRepairingNewspaperLibrary] = useState(false);
+  const updateInFlight = useRef(false);
   const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
   const [isInstallingUpdate, setIsInstallingUpdate] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
@@ -446,6 +368,7 @@ export default function App() {
   const [emulatorJobs, setEmulatorJobs] = useState<QueuedDownloadJob[]>([]);
   const [emulatorEvents, setEmulatorEvents] = useState<PersistedJobEvent[]>([]);
   const [queueSection, setQueueSection] = useState<DownloadQueueSection>("queue");
+  const [retainYouTubeQueue, setRetainYouTubeQueue] = useState(false);
   const [activeView, setActiveView] = useState<AppView>("downloads");
   const [clippingGallerySummary, setClippingGallerySummary] = useState<{
     total: number;
@@ -586,7 +509,7 @@ export default function App() {
   useEffect(() => {
     if (startupUpdateCheckedRef.current) return;
     startupUpdateCheckedRef.current = true;
-    void checkForUpdatesOnLaunch();
+    void checkForUpdates(true);
   }, []);
 
   function ensureNewspaperQueueProcessing(
@@ -854,32 +777,21 @@ export default function App() {
 
   async function refreshBootstrapState(): Promise<BootstrapState | null> {
     if (!isTauriRuntime()) {
-      const previewPreferences = readPreviewPreferences();
-      if (previewPreferences && !downloadPreferencesHydratedRef.current) {
-        applyDownloadPreferences(previewPreferences, true);
+      const preferences = readPreviewPreferences();
+      if (preferences && !downloadPreferencesHydratedRef.current) {
+        applyDownloadPreferences(preferences, true);
         downloadPreferencesHydratedRef.current = true;
       }
-      const previewState = getBrowserPreviewState();
-      if (previewState) {
-        setQueuedJobs(previewState.jobs);
-        setRecentEvents((previous) => serializedStateEqual(previous, previewState.events) ? previous : previewState.events);
-        setHasSavedToken(hasPreviewSavedToken());
-        return {
-          default_resolution: "P720",
-          browser_sources: ["Chrome", "Edge", "Firefox"],
-          stores_plaintext_tokens_in_sqlite: false,
-          has_saved_token: hasPreviewSavedToken(),
-          saved_download_preferences: previewPreferences,
-          persisted_jobs: previewState.jobs,
-          recent_events: previewState.events,
-          download_history_file_path: previewDownloadHistoryFilePath()
-        };
-      }
-      return null;
+      const state = getBrowserPreviewState();
+      if (!state) return null;
+      setQueuedJobs(state.persisted_jobs);
+      setRecentEvents(previous => serializedStateEqual(previous, state.recent_events) ? previous : state.recent_events);
+      setHasSavedToken(state.has_saved_token);
+      return state;
     }
 
     try {
-      const state = await invoke<BootstrapState>("bootstrap_state");
+      const state = await loadDownloadQueue();
       const nextBrowserSources = state.browser_sources.length > 0 ? state.browser_sources : browserSources;
       setBrowserSources((previous) => serializedStateEqual(previous, nextBrowserSources) ? previous : nextBrowserSources);
       const preferences = state.saved_download_preferences;
@@ -897,23 +809,7 @@ export default function App() {
       setHasSavedToken(state.has_saved_token);
       return state;
     } catch {
-      // Browser-only Vite previews do not expose Tauri commands.
-      const previewState = getBrowserPreviewState();
-      if (previewState) {
-        setQueuedJobs(previewState.jobs);
-        setRecentEvents((previous) => serializedStateEqual(previous, previewState.events) ? previous : previewState.events);
-        setHasSavedToken(hasPreviewSavedToken());
-        return {
-          default_resolution: "P720",
-          browser_sources: ["Chrome", "Edge", "Firefox"],
-          stores_plaintext_tokens_in_sqlite: false,
-          has_saved_token: hasPreviewSavedToken(),
-          saved_download_preferences: readPreviewPreferences(),
-          persisted_jobs: previewState.jobs,
-          recent_events: previewState.events,
-          download_history_file_path: previewDownloadHistoryFilePath()
-        };
-      }
+      // A native read failure must never hydrate the queue from browser fixtures.
       return null;
     }
   }
@@ -1898,7 +1794,10 @@ export default function App() {
     }
   }
 
-  async function checkForUpdates() {
+  async function checkForUpdates(silent = false) {
+    if (!isTauriRuntime() && silent) return;
+    if (updateInFlight.current) return;
+    updateInFlight.current = true;
     setIsCheckingUpdate(true);
     try {
       const update = await checkForAppUpdate();
@@ -1907,26 +1806,14 @@ export default function App() {
         setUpdateBannerDismissed(false);
         return;
       }
-      toast.info("LinkedVault is up to date", {
+      if (!silent) toast.info("LinkedVault is up to date", {
         description: `Current version ${APP_VERSION} is installed.`
       });
     } catch (error) {
-      toast.error("Update check failed", { description: String(error) });
+      if (!silent) toast.error("Update check failed", { description: String(error) });
     } finally {
+      updateInFlight.current = false;
       setIsCheckingUpdate(false);
-    }
-  }
-
-  async function checkForUpdatesOnLaunch() {
-    if (!isTauriRuntime()) return;
-
-    try {
-      const update = await checkForAppUpdate();
-      setPendingUpdate(update);
-      // Reset dismissed state so the banner re-appears if a new update is available.
-      if (update) setUpdateBannerDismissed(false);
-    } catch {
-      // Startup checks should never block downloading courses.
     }
   }
 
@@ -1937,16 +1824,18 @@ export default function App() {
       });
       return;
     }
-    if (clippingFlushRef.current && !(await clippingFlushRef.current())) {
-      toast.error("Update paused", {
-        description: "Save or resolve the current clipping note before installing an update."
-      });
-      return;
-    }
-
+    if (updateInFlight.current) return;
+    updateInFlight.current = true;
     setIsInstallingUpdate(true);
     try {
-      await installAppUpdate();
+      if (clippingFlushRef.current && !(await clippingFlushRef.current())) {
+        toast.error("Update paused", {
+          description: "Save or resolve the current clipping note before installing an update."
+        });
+        return;
+      }
+      if (!await installAppUpdate()) return;
+      setPendingUpdate(null);
       toast.dismiss(UPDATE_TOAST_ID);
       setUpdateBannerDismissed(true);
       toast.success("Update installed", {
@@ -1955,13 +1844,14 @@ export default function App() {
     } catch (error) {
       toast.error("Update install failed", { description: String(error) });
     } finally {
+      updateInFlight.current = false;
       setIsInstallingUpdate(false);
     }
   }
 
   useEffect(() => {
     if (!pendingUpdate || updateBannerDismissed) {
-      if (updateBannerDismissed) toast.dismiss(UPDATE_TOAST_ID);
+      toast.dismiss(UPDATE_TOAST_ID);
       return;
     }
 
@@ -1976,7 +1866,7 @@ export default function App() {
           <button
             type="button"
             className="lv-toast-update-install"
-            disabled={isInstallingUpdate}
+            disabled={isInstallingUpdate || isCheckingUpdate}
             onClick={() => {
               void installUpdate(pendingUpdate);
             }}
@@ -2000,7 +1890,7 @@ export default function App() {
       id: UPDATE_TOAST_ID,
       duration: Infinity
     });
-  }, [isInstallingUpdate, pendingUpdate, updateBannerDismissed]);
+  }, [isCheckingUpdate, isInstallingUpdate, pendingUpdate, updateBannerDismissed]);
 
   async function cancelQueueSubmission() {
     cancellationRequestedRef.current = true;
@@ -2346,6 +2236,11 @@ export default function App() {
         </div>
         <div className="lv-sidebar-brand border-b border-sidebar-border">
           <div className="lv-brand-logo" aria-label="LinkedVault">
+            <svg className="lv-archive-mark" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+              <path d="M3 6h5v17H3zM10 3h5v20h-5z" fill="currentColor" />
+              <path d="M17 7l5-1 4 16-5 1z" fill="currentColor" opacity=".72" />
+              <path d="M4 17h3m4-9h3m6 5 3-.8" stroke="var(--sidebar-bg)" strokeWidth="1.6" />
+            </svg>
             <span className="lv-brand-wordmark">LinkedVault</span>
           </div>
           <h1 className="sr-only">LinkedVault</h1>
@@ -2684,17 +2579,32 @@ export default function App() {
           </div>
         ) : null}
         <div className="lv-content" data-active-view={activeView}>
+          {/* One queue owner across route changes. Background mode renders no view. */}
+          {(retainYouTubeQueue || activeView === "youtube" || activeView === "youtube-history") && (
+            <WorkspaceBoundary
+              background={activeView !== "youtube" && activeView !== "youtube-history"}
+              onFailure={() => {
+                setRetainYouTubeQueue(false);
+                if (retainYouTubeQueue) toast.error("YouTube stopped. Check your queue for missing links before retrying.");
+              }}
+            >
+              <YouTubeView
+                mode={activeView === "youtube" ? "downloads" : activeView === "youtube-history" ? "history" : "background"}
+                onRetainQueue={setRetainYouTubeQueue}
+                onPlayerOpenChange={setLinkedinCinema}
+              />
+            </WorkspaceBoundary>
+          )}
+          <WorkspaceBoundary key={activeView === "coursera-history" ? "coursera"
+            : activeView === "newspaper-library" ? "newspaper-download" : activeView}>
           {activeView === "newspaper-clippings" && activeSearchQuery && !isClippingDetailOpen && !clippingNavigation.pendingClippingId ? (
             <NewspaperClippingSearch query={activeSearchQuery} onOpen={(id) => void clippingNavigation.openClipping(id)} />
           ) : activeView === "coursera" ? (
             <CourseraView />
           ) : activeView === "coursera-history" ? (
             <CourseraView mode="history" />
-          ) : activeView === "youtube" ? (
-            <YouTubeView />
-          ) : activeView === "youtube-history" ? (
-            <YouTubeView mode="history" onPlayerOpenChange={setLinkedinCinema} />
-          ) : activeView === "newspaper-download" ? (
+          ) : activeView === "youtube" || activeView === "youtube-history" ? null
+          : activeView === "newspaper-download" ? (
             <NewspaperView
               onRequestQueueProcess={(options) => ensureNewspaperQueueProcessing(options ?? null, true)}
             />
@@ -2979,7 +2889,10 @@ export default function App() {
                   parsedRefs={queueSection === "queue" ? parsedPaste.refs : []}
                   hasPersistedJobs={queuedJobs.length > 0}
                   emptyTitle={queueSection === "queue" ? "No active downloads" : `No ${queueSection} downloads`}
-                  emptyDescription=""
+                  emptyDescription={queueSection === "completed" ? "Finished courses appear here. Open Download history to browse your archive." :
+                    queueSection === "failed" ? "If a download fails, you can retry it here." :
+                    queueSection === "active" ? "Start a queued course to see its progress here." : undefined}
+                  onOpenGuide={queueSection === "queue" && !hasLinkedInSession && queuedJobs.length === 0 ? () => setIsTokenGuideOpen(true) : undefined}
                   hideColumnHeader
                   onRetry={retryDownloadJob}
                   onCopyUrl={copyQueuedCourseUrl}
@@ -2997,6 +2910,7 @@ export default function App() {
           </div>
           </>
           )}
+          </WorkspaceBoundary>
         </div>
       </main>
     </div>
@@ -3301,11 +3215,11 @@ export default function App() {
             </span>
           </div>
           <div className="settings-button-row">
-            <Button type="button" variant="outline" onClick={checkForUpdates} loading={isCheckingUpdate} loadingLabel="Checking">
+            <Button type="button" variant="outline" onClick={() => void checkForUpdates()} disabled={isInstallingUpdate} loading={isCheckingUpdate} loadingLabel="Checking">
               <RotateCcw aria-hidden="true" className="h-3.5 w-3.5" />
               Check for updates
             </Button>
-            <Button type="button" variant="primary" onClick={() => void installUpdate()} disabled={!pendingUpdate} loading={isInstallingUpdate} loadingLabel="Installing">
+            <Button type="button" variant="primary" onClick={() => void installUpdate()} disabled={!pendingUpdate || isCheckingUpdate} loading={isInstallingUpdate} loadingLabel="Installing">
               <Play aria-hidden="true" className="h-3.5 w-3.5" />
               Install update
             </Button>
@@ -3542,11 +3456,6 @@ function isScheduledJob(job: QueuedDownloadJob) {
   return job.status === "queued" && !job.paused && typeof job.scheduled_at === "number";
 }
 
-function hasReadyQueuedJobs(jobs: QueuedDownloadJob[]) {
-  const now = Math.floor(Date.now() / 1000);
-  return jobs.some((job) => job.status === "queued" && !job.paused && (!job.scheduled_at || job.scheduled_at <= now));
-}
-
 function skippedReasonLabel(reason: string) {
   switch (reason) {
     case "already_queued":
@@ -3762,6 +3671,7 @@ function DownloadQueueTable({
   hasPersistedJobs,
   emptyTitle = "No active downloads",
   emptyDescription,
+  onOpenGuide,
   hideColumnHeader = false,
   onRetry,
   onCopyUrl,
@@ -3779,6 +3689,7 @@ function DownloadQueueTable({
   hasPersistedJobs: boolean;
   emptyTitle?: string;
   emptyDescription?: string;
+  onOpenGuide?: () => void;
   hideColumnHeader?: boolean;
   onRetry: (job: QueuedDownloadJob) => void | Promise<void>;
   onCopyUrl: (job: QueuedDownloadJob) => void | Promise<void>;
@@ -3845,6 +3756,17 @@ function DownloadQueueTable({
         parsedRefs.map((learningRef, index) => (
           <ValidatedQueueRow key={`${learningRef.kind}-${index}`} learningRef={learningRef} />
         ))
+      ) : onOpenGuide ? (
+        <div className="lv-setup-prompt">
+          <div>
+            <strong>Set up LinkedIn Learning</strong>
+            <p>Connect your session, paste a course link and choose where to save it.</p>
+          </div>
+          <Button type="button" variant="outline" onClick={onOpenGuide}>
+            <CircleHelp aria-hidden="true" className="h-4 w-4" />
+            Open setup guide
+          </Button>
+        </div>
       ) : (
         <EmptyRow
           title={emptyTitle}
@@ -4179,12 +4101,6 @@ function QueueStatusBadge({ job, title, onRetry }: { job: QueuedDownloadJob; tit
   );
 }
 
-function courseInitials(title: string) {
-  const parts = title.split(/\s+/).filter(Boolean);
-  const initials = parts.slice(0, 3).map((part) => part.charAt(0).toUpperCase()).join("");
-  return initials || "LL";
-}
-
 function courseSubtitle(job: QueuedDownloadJob, counts: ArtifactProgressCounts) {
   return artifactSummaryText(counts, job.status);
 }
@@ -4252,14 +4168,6 @@ function courseDisplayName(job: QueuedDownloadJob) {
   return courseDisplayNameFromSlug(job.course_slug);
 }
 
-function courseDisplayNameFromSlug(slug: string) {
-  return slug
-    .split("-")
-    .filter(Boolean)
-    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
-    .join(" ") || "LinkedIn Learning Course";
-}
-
 function jobStatusBadgeClass(status: string) {
   if (status === "completed") return "bg-success/10 text-success";
   if (status === "failed") return "bg-danger/10 text-danger";
@@ -4321,10 +4229,6 @@ function mergeProcessQueuedDownloadResponses(
   };
 }
 
-function isTauriRuntime() {
-  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
-}
-
 function isLinkedInSessionError(error: unknown) {
   const message = String(error).toLowerCase();
   return [
@@ -4365,212 +4269,6 @@ async function copyTextToClipboard(value: string) {
   }
 }
 
-async function saveLinkedInToken(token: string) {
-  if (isTauriRuntime()) {
-    return invoke<{ has_saved_token: boolean }>("save_li_at_token", { token });
-  }
-
-  setPreviewSavedToken(token.trim().length > 0);
-  return { has_saved_token: token.trim().length > 0 };
-}
-
-async function clearSavedLinkedInToken() {
-  if (isTauriRuntime()) {
-    return invoke<{ has_saved_token: boolean }>("clear_saved_li_at_token");
-  }
-
-  setPreviewSavedToken(false);
-  return { has_saved_token: false };
-}
-
-async function saveDownloadPreferences(preferences: SavedDownloadPreferences) {
-  if (isTauriRuntime()) {
-    return invoke<SavedDownloadPreferences>("save_download_preferences", { preferences });
-  }
-
-  writePreviewPreferences(preferences);
-  return preferences;
-}
-
-async function startDownloadJobs(request: StartDownloadRequest) {
-  if (isTauriRuntime()) {
-    return invoke<StartDownloadResponse>("start_download_jobs", { request });
-  }
-
-  return startDownloadJobsForPreview(request);
-}
-
-async function probeLinkedInQueueBusy(): Promise<boolean> {
-  if (isTauriRuntime()) {
-    return invoke<boolean>("linkedin_queue_busy");
-  }
-
-  const jobs = readPreviewJobs();
-  return hasReadyQueuedJobs(jobs) || jobs.some((job) => job.status.toLowerCase() === "active");
-}
-
-async function requestActiveDownloadCancellation(jobId?: string) {
-  if (isTauriRuntime()) {
-    return invoke<CancelDownloadResponse>("cancel_active_download");
-  }
-
-  const timestamp = Math.floor(Date.now() / 1000);
-  const currentJobs = readPreviewJobs();
-  const activeJob = currentJobs.find((job) =>
-    job.status === "active" && (!jobId || job.id === jobId)
-  );
-  if (!activeJob) {
-    throw new Error("Active download was not found.");
-  }
-  const jobs = currentJobs.map((job) =>
-    job.id === activeJob.id
-      ? { ...job, status: "cancelled", paused: false, updated_at: timestamp }
-      : job
-  );
-  const events = [{
-    id: Date.now(),
-    job_id: activeJob.id,
-    event_type: "job.cancelled",
-    message: "Download cancelled by user.",
-    created_at: timestamp
-  }, ...readPreviewEvents()];
-  writePreviewState(jobs, events);
-  return { cancellation_requested: true } satisfies CancelDownloadResponse;
-}
-
-async function setDownloadJobPause(jobId: string, paused: boolean) {
-  if (isTauriRuntime()) {
-    return invoke<BootstrapState>("set_download_job_pause", { jobId, paused });
-  }
-
-  const timestamp = Math.floor(Date.now() / 1000);
-  const currentJobs = readPreviewJobs();
-  const target = currentJobs.find((job) => job.id === jobId);
-  if (!target || (target.status !== "active" && target.status !== "queued")) {
-    throw new Error("Pausable download was not found.");
-  }
-  const jobs = currentJobs.map((job) =>
-    job.id === jobId ? { ...job, paused, updated_at: timestamp } : job
-  );
-  const events = [{
-    id: Date.now(),
-    job_id: jobId,
-    event_type: paused ? "job.paused" : "job.resumed",
-    message: paused ? "Download paused by user." : "Download resumed by user.",
-    created_at: timestamp
-  }, ...readPreviewEvents()];
-  writePreviewState(jobs, events);
-  return previewBootstrapState(jobs, events);
-}
-
-async function setAllDownloadsPaused(paused: boolean) {
-  if (isTauriRuntime()) {
-    return invoke<BootstrapState>("set_all_downloads_paused", { paused });
-  }
-
-  const timestamp = Math.floor(Date.now() / 1000);
-  const currentJobs = readPreviewJobs();
-  const changedJobs = currentJobs.filter((job) =>
-    (job.status === "active" || job.status === "queued") && Boolean(job.paused) !== paused
-  );
-  const jobs = currentJobs.map((job) =>
-    job.status === "active" || job.status === "queued"
-      ? { ...job, paused, updated_at: timestamp }
-      : job
-  );
-  const events = [
-    ...changedJobs.map((job, index) => ({
-      id: Date.now() * 1000 + index,
-      job_id: job.id,
-      event_type: paused ? "job.paused" : "job.resumed",
-      message: paused ? "Download paused by user." : "Download resumed by user.",
-      created_at: timestamp
-    })),
-    ...readPreviewEvents()
-  ];
-  writePreviewState(jobs, events);
-  return previewBootstrapState(jobs, events);
-}
-
-async function retryFailedDownloadJob(jobId: string) {
-  if (isTauriRuntime()) {
-    return invoke<BootstrapState>("retry_failed_download_job", { jobId });
-  }
-
-  return retryFailedDownloadJobForPreview(jobId);
-}
-
-async function clearFailedDownloadJobs() {
-  if (isTauriRuntime()) {
-    return invoke<BootstrapState>("clear_failed_download_jobs");
-  }
-
-  const jobs = readPreviewJobs().filter((job) => job.status !== "failed" && job.status !== "cancelled");
-  const events = readPreviewEvents();
-  writePreviewState(jobs, events);
-  return {
-    persisted_jobs: jobs,
-    recent_events: events,
-    has_saved_token: hasPreviewSavedToken(),
-    saved_download_preferences: readPreviewPreferences(),
-    stores_plaintext_tokens_in_sqlite: false,
-    browser_sources: ["Chrome", "Edge", "Firefox"],
-    default_resolution: "P720",
-    download_history_file_path: previewDownloadHistoryFilePath()
-  } satisfies BootstrapState;
-}
-
-async function downloadScheduledJobNow(jobId: string) {
-  if (isTauriRuntime()) {
-    return invoke<BootstrapState>("download_scheduled_job_now", { jobId });
-  }
-
-  const timestamp = Math.floor(Date.now() / 1000);
-  const jobs = readPreviewJobs().map((job) => job.id === jobId ? { ...job, scheduled_at: null, updated_at: timestamp } : job);
-  const events = [{
-    id: timestamp,
-    job_id: jobId,
-    event_type: "job.schedule.override",
-    message: "Scheduled course was moved to the immediate download queue.",
-    created_at: timestamp
-  }, ...readPreviewEvents()];
-  writePreviewState(jobs, events);
-  return previewBootstrapState(jobs, events);
-}
-
-function previewBootstrapState(jobs: QueuedDownloadJob[], events: PersistedJobEvent[]): BootstrapState {
-  return {
-    default_resolution: "P720",
-    browser_sources: ["Chrome", "Edge", "Firefox"],
-    stores_plaintext_tokens_in_sqlite: false,
-    has_saved_token: hasPreviewSavedToken(),
-    saved_download_preferences: readPreviewPreferences(),
-    persisted_jobs: jobs,
-    recent_events: events,
-    download_history_file_path: previewDownloadHistoryFilePath()
-  };
-}
-
-async function removeDownloadQueueItem(jobId: string) {
-  if (isTauriRuntime()) {
-    return invoke<BootstrapState>("remove_download_queue_item", { jobId });
-  }
-
-  const jobs = readPreviewJobs().filter((job) => job.id !== jobId || job.status === "active");
-  const events = readPreviewEvents().filter((event) => event.job_id !== jobId);
-  writePreviewState(jobs, events);
-  return {
-    persisted_jobs: jobs,
-    recent_events: events,
-    has_saved_token: hasPreviewSavedToken(),
-    saved_download_preferences: readPreviewPreferences(),
-    stores_plaintext_tokens_in_sqlite: false,
-    browser_sources: ["Chrome", "Edge", "Firefox"],
-    default_resolution: "P720",
-    download_history_file_path: previewDownloadHistoryFilePath()
-  } satisfies BootstrapState;
-}
-
 async function checkForAppUpdate() {
   if (isTauriRuntime()) {
     return invoke<UpdateMetadata | null>("check_for_app_update");
@@ -4596,695 +4294,4 @@ async function openDownloadFolder(jobId: string, previewPath?: string) {
 
   guardedToast("Folder opener unavailable in preview", previewPath || jobId);
   return null;
-}
-
-async function processNextQueuedDownloadWithSavedToken() {
-  if (isTauriRuntime()) {
-    return invoke<ProcessQueuedDownloadResponse>("process_next_queued_download_with_saved_token");
-  }
-
-  if (!hasPreviewSavedToken()) {
-    throw new Error("Saved LinkedIn token is unavailable");
-  }
-  return processNextQueuedDownloadForPreview();
-}
-
-const previewJobsStorageKey = "linkvault.preview.jobs";
-const previewEventsStorageKey = "linkvault.preview.events";
-const previewSavedTokenStorageKey = "linkvault.preview.saved-token";
-const previewPreferencesStorageKey = "linkvault.preview.preferences";
-
-function getPreviewScenario() {
-  if (typeof window === "undefined") return "";
-  return new URLSearchParams(window.location.search).get("preview") ?? "";
-}
-
-function startDownloadJobsForPreview(request: StartDownloadRequest): StartDownloadResponse {
-  const classified = classifyLinkedInLearningUrlsForPreview(request.courseUrls);
-  if (classified.schedule_policy === "discovering") {
-    throw new Error("a LinkedIn Learning session is required to expand paths or topics");
-  }
-  const parsed = classified.refs.filter((learningRef) => learningRef.kind === "course");
-  const timestamp = Math.floor(Date.now() / 1000);
-  const requestId = Date.now();
-  const scheduledTimes = previewScheduledTimes(request.schedule, parsed.length, timestamp);
-  const existing = readPreviewJobs();
-  const outputDir = request.outputDir;
-  const forceRedownload = Boolean(request.forceRedownload);
-  const jobs: QueuedDownloadJob[] = [];
-  const skipped: SkippedDownloadCourse[] = [];
-
-  for (const [index, course] of parsed.entries()) {
-    const conflict = existing.find(
-      (job) =>
-        job.course_slug === course.slug &&
-        job.output_dir === outputDir &&
-        (job.status === "active" ||
-          job.status === "queued" ||
-          (job.status === "completed" && !forceRedownload))
-    );
-    if (conflict) {
-      skipped.push({
-        course_slug: course.slug,
-        reason:
-          conflict.status === "active"
-            ? "already_active"
-            : conflict.status === "queued"
-              ? "already_queued"
-              : "already_completed"
-      });
-      continue;
-    }
-
-    jobs.push({
-      id: `preview-job-${requestId}-${index + 1}-${course.slug}`,
-      course_slug: course.slug,
-      source_url: course.normalized_url,
-      status: "queued",
-      thumbnail_url: previewThumbnailForSlug(course.slug),
-      selected_quality: request.selectedQuality,
-      output_dir: request.outputDir,
-      paused: false,
-      scheduled_at: scheduledTimes[index],
-      updated_at: timestamp,
-      artifact_counts: emptyArtifactCounts()
-    });
-  }
-
-  writePreviewState([...jobs, ...existing], readPreviewEvents());
-  return { jobs, skipped };
-}
-
-function previewScheduledTimes(schedule: DownloadScheduleRequest | undefined, courseCount: number, timestamp: number) {
-  if (!schedule) return Array.from({ length: courseCount }, () => null as number | null);
-  const windowMinutes = schedule.windowMinutes;
-  let elapsedMinutes = 0;
-  return Array.from({ length: courseCount }, (_, index) => {
-    const remainingCourses = courseCount - index - 1;
-    const available = Math.max(schedule.minWaitMinutes, windowMinutes - elapsedMinutes - remainingCourses * schedule.minWaitMinutes);
-    const maxWait = Math.min(schedule.maxWaitMinutes, available);
-    const range = Math.max(1, maxWait - schedule.minWaitMinutes + 1);
-    const wait = schedule.minWaitMinutes + ((timestamp + index * 17) % range);
-    elapsedMinutes += wait;
-    return timestamp + elapsedMinutes * 60;
-  });
-}
-
-function retryFailedDownloadJobForPreview(jobId: string): BootstrapState {
-  const timestamp = Math.floor(Date.now() / 1000);
-  const jobs = readPreviewJobs();
-  const job = jobs.find((candidate) => candidate.id === jobId);
-  if (!job) {
-    throw new Error("Retry job was not found.");
-  }
-  if (job.status !== "failed" && job.status !== "cancelled") {
-    throw new Error("Only failed or cancelled jobs can be retried.");
-  }
-
-  const retriedJobs = jobs.map((candidate) =>
-    candidate.id === jobId
-      ? {
-          ...candidate,
-          status: "queued",
-          paused: false,
-          updated_at: timestamp,
-          artifact_counts: emptyArtifactCounts()
-        }
-      : candidate
-  );
-  const retryEvent: PersistedJobEvent = {
-    id: timestamp,
-    job_id: jobId,
-    event_type: "job.retry",
-    message: "Retry requested; job returned to the queue.",
-    created_at: timestamp
-  };
-  const events = [retryEvent, ...readPreviewEvents()];
-  writePreviewState(retriedJobs, events);
-
-  return {
-    default_resolution: "P1080",
-    browser_sources: ["Chrome", "Edge", "Firefox"],
-    stores_plaintext_tokens_in_sqlite: false,
-    has_saved_token: hasPreviewSavedToken(),
-    saved_download_preferences: readPreviewPreferences(),
-    persisted_jobs: retriedJobs,
-    recent_events: events,
-    download_history_file_path: previewDownloadHistoryFilePath()
-  };
-}
-
-async function processNextQueuedDownloadForPreview(): Promise<ProcessQueuedDownloadResponse> {
-  const jobs = readPreviewJobs();
-  const scenario = getPreviewScenario();
-  const readyAt = Math.floor(Date.now() / 1000);
-  const queuedIndex = jobs.findIndex((job) => job.status === "queued" && !job.paused && (!job.scheduled_at || job.scheduled_at <= readyAt));
-  if (queuedIndex < 0) {
-    return {
-      processed: false,
-      completed_artifacts: 0,
-      failed_artifacts: 0,
-      cancelled_artifacts: 0
-    };
-  }
-
-  if (scenario === "live-polling-progress") {
-    return processLivePollingProgressForPreview(jobs, queuedIndex);
-  }
-
-  if (scenario === "metadata-shape-drift") {
-    const timestamp = Math.floor(Date.now() / 1000);
-    const unsafeRawMetadataBody = "{\"unexpected\":\"unsafe raw body\",\"secret\":\"do-not-render\"}";
-    void unsafeRawMetadataBody;
-
-    if (jobs[0]) {
-      const failedJob = {
-        ...jobs[0],
-        status: "failed",
-        updated_at: timestamp,
-        artifact_counts: emptyArtifactCounts()
-      };
-      writePreviewState([failedJob, ...jobs.slice(1)], [
-        {
-          id: 1,
-          job_id: failedJob.id,
-          event_type: "job.failed",
-          message: "Course metadata fetch or artifact planning failed.",
-          created_at: timestamp
-        }
-      ]);
-    }
-
-    throw new Error("LinkedIn course metadata shape changed");
-  }
-
-  if (scenario === "exercise-404") {
-    const timestamp = Math.floor(Date.now() / 1000);
-    const unsafeSignedExerciseUrl = "https://cdn.linkedin.example/exercise.zip?signature=do-not-render-signed-url";
-    void unsafeSignedExerciseUrl;
-
-    if (jobs[0]) {
-      const completedJob = {
-        ...jobs[0],
-        status: "completed",
-        updated_at: timestamp,
-        artifact_counts: {
-          total: 3,
-          completed: 2,
-          failed: 1,
-          cancelled: 0,
-          active: 0,
-          pending: 0,
-          skipped: 0,
-          video_total: 1,
-          video_completed: 1,
-          subtitle_total: 1,
-          subtitle_completed: 1,
-          exercise_total: 1,
-          exercise_completed: 0
-        }
-      };
-      writePreviewState([completedJob, ...jobs.slice(1)], [
-        {
-          id: 1,
-          job_id: completedJob.id,
-          event_type: "artifact.failed",
-          message: "Exercise artifact returned 404 and was skipped.",
-          created_at: timestamp
-        },
-        {
-          id: 2,
-          job_id: completedJob.id,
-          event_type: "artifact.completed",
-          message: "Video artifact completed after optional exercise failure.",
-          created_at: timestamp - 1
-        },
-        {
-          id: 3,
-          job_id: completedJob.id,
-          event_type: "artifact.completed",
-          message: "Subtitle artifact completed after optional exercise failure.",
-          created_at: timestamp - 2
-        }
-      ]);
-    }
-
-    return {
-      processed: jobs.length > 0,
-      completed_artifacts: jobs.length > 0 ? 2 : 0,
-      failed_artifacts: jobs.length > 0 ? 1 : 0,
-      cancelled_artifacts: 0
-    };
-  }
-
-  if (scenario === "multi-course-progress") {
-    const timestamp = Math.floor(Date.now() / 1000);
-    const unsafeQueueSecret = "do-not-render-queue-secret";
-    void unsafeQueueSecret;
-
-    const completedJob = {
-      ...jobs[queuedIndex],
-      status: "completed",
-      updated_at: timestamp,
-      artifact_counts: {
-        total: 6,
-        completed: 6,
-        failed: 0,
-        cancelled: 0,
-        active: 0,
-        pending: 0,
-        skipped: 0,
-        video_total: 3,
-        video_completed: 3,
-        subtitle_total: 2,
-        subtitle_completed: 2,
-        exercise_total: 1,
-        exercise_completed: 1
-      }
-    };
-    const nextJobs = jobs.map((job, index) => (index === queuedIndex ? completedJob : job));
-    writePreviewState(nextJobs, [
-        {
-          id: 1,
-          job_id: completedJob.id,
-          event_type: "job.completed",
-          message: "Completed one queued course before continuing to the next course.",
-          created_at: timestamp
-        },
-        {
-          id: 2,
-          job_id: completedJob.id,
-          event_type: "artifact.completed",
-          message: "Course video, subtitle, and exercise artifacts completed.",
-          created_at: timestamp - 1
-        }
-    ]);
-
-    return {
-      processed: true,
-      completed_artifacts: 6,
-      failed_artifacts: 0,
-      cancelled_artifacts: 0
-    };
-  }
-
-  if (scenario === "failed-course-lifecycle") {
-    const timestamp = Math.floor(Date.now() / 1000);
-    const unsafeFailureBody = "{\"error\":\"do-not-render-failed-course-body\",\"li_at\":\"do-not-render-failed-course-token\"}";
-    void unsafeFailureBody;
-
-    const failedJob = jobs[0]
-      ? {
-          ...jobs[0],
-          status: "failed",
-          updated_at: timestamp,
-          artifact_counts: emptyArtifactCounts()
-        }
-      : null;
-    const queuedJob = jobs[1]
-      ? {
-          ...jobs[1],
-          status: "queued",
-          updated_at: timestamp - 1,
-          artifact_counts: {
-            total: 4,
-            completed: 0,
-            failed: 0,
-            cancelled: 0,
-            active: 0,
-            pending: 4,
-            skipped: 0,
-            video_total: 2,
-            video_completed: 0,
-            subtitle_total: 1,
-            subtitle_completed: 0,
-            exercise_total: 1,
-            exercise_completed: 0
-          }
-        }
-      : null;
-
-    const nextJobs = [failedJob, queuedJob, ...jobs.slice(2)].filter((job): job is QueuedDownloadJob => job !== null);
-    if (nextJobs.length > 0) {
-      writePreviewState(nextJobs, [
-        {
-          id: 1,
-          job_id: nextJobs[0].id,
-          event_type: "job.failed",
-          message: "First queued course failed before artifact planning; remaining courses stay queued.",
-          created_at: timestamp
-        }
-      ]);
-    }
-
-    throw new Error("Course metadata fetch or artifact planning failed.");
-  }
-
-  if (scenario === "repetitive-artifact-failures") {
-    const timestamp = Math.floor(Date.now() / 1000);
-    const unsafeFailureUrl = "https://cdn.linkedin.example/exercises.zip?signature=do-not-render-repeated-failure-url";
-    void unsafeFailureUrl;
-
-    if (jobs[0]) {
-      const completedWithIssuesJob = {
-        ...jobs[0],
-        status: "completed",
-        updated_at: timestamp,
-        artifact_counts: {
-          total: 8,
-          completed: 2,
-          failed: 6,
-          cancelled: 0,
-          active: 0,
-          pending: 0,
-          skipped: 0,
-          video_total: 1,
-          video_completed: 1,
-          subtitle_total: 1,
-          subtitle_completed: 1,
-          exercise_total: 6,
-          exercise_completed: 0
-        }
-      };
-      writePreviewState([completedWithIssuesJob, ...jobs.slice(1)], [
-        {
-          id: 1,
-          job_id: completedWithIssuesJob.id,
-          event_type: "artifact.failed",
-          message: "6 exercise artifacts failed; details are coalesced in activity.",
-          created_at: timestamp
-        },
-        {
-          id: 2,
-          job_id: completedWithIssuesJob.id,
-          event_type: "artifact.completed",
-          message: "Video and subtitle artifacts completed despite repeated exercise failures.",
-          created_at: timestamp - 1
-        }
-      ]);
-    }
-
-    return {
-      processed: jobs.length > 0,
-      completed_artifacts: jobs.length > 0 ? 2 : 0,
-      failed_artifacts: jobs.length > 0 ? 6 : 0,
-      cancelled_artifacts: 0
-    };
-  }
-
-  const timestamp = Math.floor(Date.now() / 1000);
-  const completedJob = {
-    ...jobs[queuedIndex],
-    status: "completed",
-    updated_at: timestamp,
-    artifact_counts: {
-      total: 1,
-      completed: 1,
-      failed: 0,
-      cancelled: 0,
-      active: 0,
-      pending: 0,
-      skipped: 0,
-      video_total: 1,
-      video_completed: 1,
-      subtitle_total: 0,
-      subtitle_completed: 0,
-      exercise_total: 0,
-      exercise_completed: 0
-    }
-  };
-  writePreviewState(jobs.map((job, index) => (index === queuedIndex ? completedJob : job)), [
-    {
-      id: timestamp,
-      job_id: completedJob.id,
-      event_type: "job.completed",
-      message: "Preview queued course completed.",
-      created_at: timestamp
-    }
-  ]);
-
-  return {
-    processed: true,
-    completed_artifacts: 1,
-    failed_artifacts: 0,
-    cancelled_artifacts: 0
-  };
-}
-
-async function processLivePollingProgressForPreview(jobs: QueuedDownloadJob[], queuedIndex: number): Promise<ProcessQueuedDownloadResponse> {
-  const timestamp = Math.floor(Date.now() / 1000);
-  const unsafeStreamingToken = "do-not-render-live-polling-token";
-  void unsafeStreamingToken;
-
-  const activeJob = {
-    ...jobs[queuedIndex],
-    status: "active",
-    updated_at: timestamp,
-    video_artifacts: [
-      previewVideoArtifact("preview-video-1", "01-course-introduction.mp4", "completed", timestamp - 2, 18_400_000),
-      previewVideoArtifact("preview-video-2", "02-building-the-first-workflow.mp4", "pending", timestamp),
-      previewVideoArtifact("preview-video-3", "03-review-and-next-steps.mp4", "pending", timestamp)
-    ],
-    artifact_counts: {
-      total: 6,
-      completed: 1,
-      failed: 0,
-      cancelled: 0,
-      active: 0,
-      pending: 5,
-      skipped: 0,
-      video_total: 3,
-      video_completed: 1,
-      subtitle_total: 2,
-      subtitle_completed: 0,
-      exercise_total: 1,
-      exercise_completed: 0
-    }
-  };
-  writePreviewState(jobs.map((job, index) => (index === queuedIndex ? activeJob : job)), [
-    {
-      id: 1,
-      job_id: activeJob.id,
-      event_type: "job.active",
-      message: "Live polling course started.",
-      created_at: timestamp
-    },
-    {
-      id: 2,
-      job_id: activeJob.id,
-      event_type: "video.pacing.wait",
-      message: "Waiting 20 seconds before the next video request.",
-      payload_json: JSON.stringify({
-        artifactId: "preview-video-2",
-        waitSeconds: 20,
-        waitStartedAt: timestamp,
-        waitUntil: timestamp + 20
-      }),
-      created_at: timestamp
-    }
-  ]);
-
-  await sleep(5_000);
-
-  const updatedActiveJob = {
-    ...activeJob,
-    updated_at: timestamp + 1,
-    video_artifacts: activeJob.video_artifacts.map((artifact) =>
-      artifact.id === "preview-video-2" ? { ...artifact, status: "active", updated_at: timestamp + 5 } : artifact
-    ),
-    artifact_counts: {
-      ...activeJob.artifact_counts,
-      completed: 2,
-      active: 1,
-      pending: 3,
-      video_completed: 1,
-      subtitle_completed: 1
-    }
-  };
-  writePreviewState(jobs.map((job, index) => (index === queuedIndex ? updatedActiveJob : job)), [
-    {
-      id: 3,
-      job_id: activeJob.id,
-      event_type: "artifact.active",
-      message: "Live polling course video started.",
-      created_at: timestamp + 5
-    },
-    {
-      id: 2,
-      job_id: activeJob.id,
-      event_type: "artifact.active",
-      message: "Live polling course subtitles started.",
-      created_at: timestamp
-    }
-  ]);
-
-  await sleep(1_500);
-
-  const completedJob = {
-    ...updatedActiveJob,
-    status: "completed",
-    updated_at: timestamp + 2,
-    video_artifacts: updatedActiveJob.video_artifacts.map((artifact, index) => ({
-      ...artifact,
-      status: "completed",
-      size_bytes: artifact.size_bytes ?? 22_000_000 + index * 4_000_000,
-      updated_at: timestamp + 7 + index
-    })),
-    artifact_counts: {
-      ...updatedActiveJob.artifact_counts,
-      completed: 6,
-      active: 0,
-      pending: 0,
-      video_completed: 3,
-      subtitle_completed: 2,
-      exercise_completed: 1
-    }
-  };
-  writePreviewState(jobs.map((job, index) => (index === queuedIndex ? completedJob : job)), [
-    {
-      id: 4,
-      job_id: activeJob.id,
-      event_type: "artifact.extracted",
-      message: "Live polling exercise archive extracted.",
-      created_at: timestamp + 2
-    },
-    {
-      id: 3,
-      job_id: activeJob.id,
-      event_type: "artifact.completed",
-      message: "Live polling course finished.",
-      created_at: timestamp + 1
-    }
-  ]);
-
-  return {
-    processed: true,
-    completed_artifacts: 6,
-    failed_artifacts: 0,
-    cancelled_artifacts: 0
-  };
-}
-
-function previewVideoArtifact(
-  id: string,
-  displayName: string,
-  status: string,
-  timestamp: number,
-  sizeBytes?: number
-): VideoDownloadArtifact {
-  return {
-    id,
-    display_name: displayName,
-    status,
-    size_bytes: sizeBytes ?? null,
-    created_at: timestamp,
-    updated_at: timestamp
-  };
-}
-
-function emptyArtifactCounts(): ArtifactProgressCounts {
-  return {
-    total: 0,
-    completed: 0,
-    failed: 0,
-    cancelled: 0,
-    active: 0,
-    pending: 0,
-    skipped: 0,
-    video_total: 0,
-    video_completed: 0,
-    subtitle_total: 0,
-    subtitle_completed: 0,
-    quiz_total: 0,
-    quiz_completed: 0,
-    exercise_total: 0,
-    exercise_completed: 0
-  };
-}
-
-function readPreviewJobs(): QueuedDownloadJob[] {
-  if (typeof window === "undefined") return [];
-  return parseStoredPreviewValue<QueuedDownloadJob[]>(window.sessionStorage.getItem(previewJobsStorageKey), []);
-}
-
-function readPreviewEvents(): PersistedJobEvent[] {
-  if (typeof window === "undefined") return [];
-  return parseStoredPreviewValue<PersistedJobEvent[]>(window.sessionStorage.getItem(previewEventsStorageKey), []);
-}
-
-function writePreviewState(jobs: QueuedDownloadJob[], events: PersistedJobEvent[]) {
-  if (typeof window === "undefined") return;
-  window.sessionStorage.setItem(previewJobsStorageKey, JSON.stringify(jobs));
-  window.sessionStorage.setItem(previewEventsStorageKey, JSON.stringify(events));
-}
-
-function linkedinLearningSourceUrl(job: Pick<QueuedDownloadJob, "source_url" | "course_slug">): string {
-  const trimmed = job.source_url.trim();
-  if (trimmed) return trimmed;
-  if (job.course_slug.startsWith("local:")) return "";
-  return `https://www.linkedin.com/learning/${job.course_slug}`;
-}
-
-function previewDownloadHistoryFilePath() {
-  return "Preview/LinkVaultData/download-history.md";
-}
-
-function readPreviewPreferences(): SavedDownloadPreferences | null {
-  if (typeof window === "undefined") return null;
-  return parseStoredPreviewValue<SavedDownloadPreferences | null>(window.sessionStorage.getItem(previewPreferencesStorageKey), null);
-}
-
-function writePreviewPreferences(preferences: SavedDownloadPreferences) {
-  if (typeof window === "undefined") return;
-  window.sessionStorage.setItem(previewPreferencesStorageKey, JSON.stringify(preferences));
-}
-
-function hasPreviewSavedToken() {
-  if (typeof window === "undefined") return false;
-  return window.sessionStorage.getItem(previewSavedTokenStorageKey) === "true";
-}
-
-function setPreviewSavedToken(saved: boolean) {
-  if (typeof window === "undefined") return;
-  if (saved) {
-    window.sessionStorage.setItem(previewSavedTokenStorageKey, "true");
-  } else {
-    window.sessionStorage.removeItem(previewSavedTokenStorageKey);
-  }
-}
-
-function parseStoredPreviewValue<T>(value: string | null, fallback: T): T {
-  if (!value) return fallback;
-  try {
-    return JSON.parse(value) as T;
-  } catch {
-    return fallback;
-  }
-}
-
-function getBrowserPreviewState(): { jobs: QueuedDownloadJob[]; events: PersistedJobEvent[] } | null {
-  if (typeof window === "undefined") return null;
-  const params = new URLSearchParams(window.location.search);
-  const preview = params.get("preview");
-  if (!preview) return null;
-  return { jobs: readPreviewJobs(), events: readPreviewEvents() };
-}
-
-function previewThumbnailForSlug(slug: string) {
-  const title = courseDisplayNameFromSlug(slug);
-  const initials = courseInitials(title);
-  const color = hashColorForSlug(slug);
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180" viewBox="0 0 320 180"><rect width="320" height="180" fill="${color.background}"/><rect x="16" y="16" width="288" height="148" rx="14" fill="${color.panel}" opacity=".9"/><text x="160" y="104" fill="#ebe7de" font-family="Inter,Arial,sans-serif" font-size="48" font-weight="700" text-anchor="middle">${initials}</text></svg>`;
-  return `data:image/svg+xml,${encodeURIComponent(svg)}`;
-}
-
-function hashColorForSlug(slug: string) {
-  const palettes = [
-    { background: "#223843", panel: "#1a4f63" },
-    { background: "#2c3224", panel: "#44613d" },
-    { background: "#332b3c", panel: "#5c426d" },
-    { background: "#3a3026", panel: "#6a523c" }
-  ];
-  const index = [...slug].reduce((sum, char) => sum + char.charCodeAt(0), 0) % palettes.length;
-  return palettes[index];
 }

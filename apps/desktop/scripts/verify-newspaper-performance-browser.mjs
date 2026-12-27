@@ -6,6 +6,29 @@ import { chromium } from "playwright";
 const previewUrl = process.env.LINKVAULT_PREVIEW_URL;
 assert.ok(previewUrl, "Set LINKVAULT_PREVIEW_URL to a built LinkedVault preview.");
 
+// The compact row height varies independently of the viewport. Check the
+// actual visible rows, including partial ones, and reject even one overscan URL.
+async function verifyLibraryThumbnails(libraryCanvas) {
+  const rows = await libraryCanvas.evaluate(list => {
+    const viewport = list.getBoundingClientRect();
+    return [...list.querySelectorAll(".newspaper-library-row")].map(row => {
+      const rect = row.getBoundingClientRect();
+      return {
+        id: row.dataset.jobId,
+        visible: rect.bottom > viewport.top && rect.top < viewport.bottom,
+        images: row.querySelectorAll(".newspaper-preview img[src]").length
+      };
+    });
+  });
+  const visible = rows.filter(row => row.visible);
+  assert.ok(visible.length > 0, "Expected visible Library fixtures");
+  assert.ok(rows.length <= visible.length + 2, "Library overscan exceeds one row per side");
+  for (const row of rows) {
+    assert.equal(row.images, row.visible ? 1 : 0, "Unexpected thumbnail assignment for " + row.id);
+  }
+  return visible.length;
+}
+
 async function verifyReaderToolbar(page) {
   const originalViewport = page.viewportSize();
   const screenshotDirectory = process.env.LINKVAULT_TOOLBAR_SCREENSHOT_DIR;
@@ -275,18 +298,13 @@ try {
     const readyMs = performance.now() - startedAt;
     const mountedRows = await page.locator(".newspaper-library-row").count();
     assert.ok(mountedRows <= 16, `${editionCount}-edition Library mounted ${mountedRows} rows`);
-    const mountedThumbnails = await page.locator(".newspaper-preview img").count();
-    assert.ok(mountedThumbnails > 0, `${editionCount}-edition Library rendered no visible thumbnails`);
-    assert.ok(
-      mountedThumbnails <= 8,
-      `${editionCount}-edition Library assigned image URLs to ${mountedThumbnails} rows`
-    );
+    const libraryCanvas = page.locator('[data-testid="newspaper-library-scroll"]');
+    const mountedThumbnails = await verifyLibraryThumbnails(libraryCanvas);
     const libraryCalls = await page.evaluate(
       () => window.__NEWSPAPER_PERF__.commandCounts.get_newspaper_library_page ?? 0
     );
     assert.ok(libraryCalls <= 2, `${editionCount}-edition initial view made ${libraryCalls} Library page calls`);
 
-    const libraryCanvas = page.locator('[data-testid="newspaper-library-scroll"]');
     let savedLibraryScrollTop = 0;
     if (editionCount === 500) {
       savedLibraryScrollTop = await libraryCanvas.evaluate((element) => {
@@ -295,6 +313,7 @@ try {
       });
       await page.waitForTimeout(120);
       await page.locator(".newspaper-library-row:not(.newspaper-library-row-skeleton)").first().waitFor();
+      await verifyLibraryThumbnails(libraryCanvas);
       assert.ok(savedLibraryScrollTop > 10_000, "Large Library fixture did not reach a deep scroll position");
       await page.getByRole("button", { name: "Open settings" }).click();
       await defaultToneControl.selectOption("dim");

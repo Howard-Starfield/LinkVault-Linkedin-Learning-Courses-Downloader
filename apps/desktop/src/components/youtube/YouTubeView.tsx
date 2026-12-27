@@ -19,6 +19,7 @@ import {
 import {
   cancelYouTubeDownload,
   getYouTubeDownloadState,
+  getYouTubeRunOutcome,
   getYouTubeHelperStatus,
   installMediaToolchain,
   inspectYouTubeTranscripts,
@@ -52,6 +53,7 @@ import {
   type StartYouTubeDownloadRequest,
   type YouTubeDownloadMode,
   type YouTubeError,
+  type YouTubeHistoryCursor,
   type YouTubeHistoryEntry,
   type YouTubeItemState,
   type YouTubePlayerSession,
@@ -60,6 +62,7 @@ import {
   type YouTubeScanItem,
   type YouTubeTranscriptTrack
 } from "../../lib/youtube/types";
+import { useQueueWindow } from "./useQueueWindow";
 import { YouTubeHistoryRow } from "./YouTubeHistoryRow";
 import { YouTubeResumePanel } from "./YouTubeResumePanel";
 import { YouTubePlayerPane } from "./YouTubePlayerPane";
@@ -144,6 +147,7 @@ interface ResultVideo {
 }
 
 interface DownloadGroup {
+  submission?: StartYouTubeDownloadRequest;
   scanPlanId: string;
   occurrenceIds: string[];
 }
@@ -276,6 +280,11 @@ function formatDuration(seconds: number | null): string {
   return `${minutes}:${String(remainder).padStart(2, "0")}`;
 }
 
+function needsPlanRefresh(error: unknown): boolean {
+  const { code } = youtubeErrorFromUnknown(error);
+  return code === "SCAN_PLAN_NOT_FOUND" || code === "SCAN_PLAN_EXPIRED";
+}
+
 function completeLinkFingerprint(links: DetectedYouTubeLink[]): string {
   return links
     .filter((link) => link.complete)
@@ -334,9 +343,11 @@ function formatYouTubeWarning(value: unknown): string {
 
 export function YouTubeView({
   mode = "downloads",
+  onRetainQueue,
   onPlayerOpenChange
 }: {
-  mode?: "downloads" | "history";
+  mode?: "downloads" | "history" | "background";
+  onRetainQueue: (retain: boolean) => void;
   /** Reports whether the in-app player is open so the shell can enter cinema mode. */
   onPlayerOpenChange?: (open: boolean) => void;
 }) {
@@ -458,9 +469,6 @@ export function YouTubeView({
   const [isCancelling, setIsCancelling] = useState(false);
   const [runSnapshot, setRunSnapshot] = useState<YouTubeRunSnapshot | null>(null);
   const [queueSection, setQueueSection] = useState<YouTubeQueueSection>("queue");
-  const [historyEntries, setHistoryEntries] = useState<YouTubeHistoryEntry[]>([]);
-  const [historyLoading, setHistoryLoading] = useState(mode === "history");
-  const [historyError, setHistoryError] = useState<string | null>(null);
   const [player, setPlayer] = useState<YouTubePlayerSession | null>(null);
   const [playerClosedCount, setPlayerClosedCount] = useState(0);
   const sourceInputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -477,11 +485,22 @@ export function YouTubeView({
   const startGroupRef = useRef(startGroup);
   startGroupRef.current = startGroup;
   // Runs a large selection as batches, one after another; see lib/youtube/startFlow.ts.
+  const cancelledHere = useRef<string | null>(null);
+  const [pendingBatchVideos, setPendingBatchVideos] = useState(0);
+  const [queueFailure, setQueueFailure] = useState<{
+    stage: "scan" | "start";
+    message: string;
+    changeFolder?: boolean;
+  } | null>(null);
   const batchesRef = useRef<BatchSequencer<DownloadGroup> | null>(null);
   if (batchesRef.current === null) {
     batchesRef.current = createBatchSequencer<DownloadGroup>({
       start: (group, context) => startGroupRef.current(group, context),
-      notify: (notice) => toast.error(notice.title, { description: notice.description })
+      onPendingChange: setPendingBatchVideos,
+      notify: (notice) => {
+        setQueueFailure({ stage: "start", message: notice.description, changeFolder: notice.changeFolder });
+        toast.warning(notice.title, { description: notice.description });
+      }
     });
   }
   const batches = batchesRef.current;
@@ -490,7 +509,12 @@ export function YouTubeView({
   /** The backend runs one download at a time and refuses discovery meanwhile, so links pasted
    *  during a download wait here and are scanned once it finishes. */
   const downloadBusyRef = useRef(false);
-  const deferredLinksRef = useRef<DetectedYouTubeLink[] | null>(null);
+  const deferredLinksRef = useRef(new Map<string, DetectedYouTubeLink>());
+  const [pendingInput, setPendingInput] = useState(false);
+  const [acceptedRun, setAcceptedRun] = useState<string | null>(null);
+  const previousSources = useRef(new Set<string>());
+  const submittedVideos = useRef(new Set<string>());
+  const [drainingLink, setDrainingLink] = useState(false);
   const [deferredLinkCount, setDeferredLinkCount] = useState(0);
   /** Set once a scan of deferred links finishes; the effect below then starts the download. */
   const [autoStartPending, setAutoStartPending] = useState(false);
@@ -508,7 +532,10 @@ export function YouTubeView({
 
   const syncSearchInputHeight = useCallback((force = false) => {
     const el = sourceInputRef.current;
-    if (!el) return;
+    if (!el) {
+      lastHeightSyncKeyRef.current = null;
+      return;
+    }
     const syncKey = `${sourceNewlineCount}:${sourceIsEmpty ? "empty" : "filled"}`;
     if (!force && lastHeightSyncKeyRef.current === syncKey) return;
     lastHeightSyncKeyRef.current = syncKey;
@@ -522,7 +549,7 @@ export function YouTubeView({
 
   useLayoutEffect(() => {
     syncSearchInputHeight();
-  }, [syncSearchInputHeight]);
+  }, [syncSearchInputHeight, mode]);
 
   useEffect(() => {
     return () => {
@@ -558,37 +585,13 @@ export function YouTubeView({
   }, [nativeRuntime]);
 
   useEffect(() => {
+    if (mode !== "history") {
+      setPlayer(null);
+      return;
+    }
     onPlayerOpenChange?.(player !== null);
-  }, [onPlayerOpenChange, player]);
-
-  useEffect(() => {
-    return () => {
-      onPlayerOpenChange?.(false);
-    };
-  }, [onPlayerOpenChange]);
-
-  useEffect(() => {
-    if (mode !== "history") return;
-    let disposed = false;
-    setHistoryLoading(true);
-    setHistoryError(null);
-    void listYouTubeHistory()
-      .then((entries) => {
-        if (disposed) return;
-        setHistoryEntries(entries);
-      })
-      .catch((error: unknown) => {
-        if (disposed) return;
-        setHistoryError(formatYouTubeInvokeError(error));
-        setHistoryEntries([]);
-      })
-      .finally(() => {
-        if (!disposed) setHistoryLoading(false);
-      });
-    return () => {
-      disposed = true;
-    };
-  }, [mode]);
+    return () => onPlayerOpenChange?.(false);
+  }, [mode, onPlayerOpenChange, player]);
 
   const applyRunSnapshot = useCallback((snapshot: YouTubeRunSnapshot | null, allowRunSwitch = false) => {
     if (!snapshot) return;
@@ -599,14 +602,76 @@ export function YouTubeView({
     latestRunIdRef.current = snapshot.runId;
     latestRevisionRef.current = snapshot.revision;
     setRunSnapshot(snapshot);
+    setAcceptedRun(null);
   }, []);
+
+  const clearWaiting = useCallback(() => {
+    batches.clear();
+    deferredLinksRef.current.clear();
+    if (autoScanTimerRef.current !== null) {
+      window.clearTimeout(autoScanTimerRef.current);
+      autoScanTimerRef.current = null;
+    }
+    setPendingInput(false);
+    setDeferredLinkCount(0);
+    setAutoStartPending(false);
+    setQueueFailure(null);
+  }, [batches]);
+
+  // Local Cancel already dropped everything queued at click time. Keep
+  // links appended while the native process was shutting down.
+  const settleCancellation = useCallback((id: string) => {
+    if (cancelledHere.current !== id && batches.acceptsCancellation(id)) clearWaiting();
+    cancelledHere.current = null;
+  }, [batches, clearWaiting]);
+
+  // Reconcile an accepted start immediately, then only after a quiet interval.
+  // An automatic resume may already have displaced our last live snapshot.
+  useEffect(() => {
+    const id = acceptedRun ?? runSnapshot?.runId;
+    if (!id || (!acceptedRun && isYouTubeRunTerminal(runSnapshot?.state))) return;
+    let disposed = false;
+    let delay = acceptedRun ? 0 : 15000;
+    let timer = window.setTimeout(reconcile, delay);
+    const current = () => !disposed && latestRunIdRef.current === id;
+    async function reconcile() {
+      if (!id || !current()) return;
+      const snapshot = await getYouTubeDownloadState({ runId: id }).catch(() => null);
+      if (!current()) return;
+      if (snapshot?.runId === id && snapshot.revision > latestRevisionRef.current) {
+        applyRunSnapshot(snapshot);
+        return;
+      }
+      if (snapshot?.runId !== id || isYouTubeRunSuspended(snapshot)) {
+        const outcome = await getYouTubeRunOutcome(id).catch(() => null);
+        if (!current()) return;
+        if (outcome) {
+          // Ignore late nonterminal events for this run. A fresh start resets
+          // the revision before asking for its own snapshot.
+          latestRevisionRef.current = Number.MAX_SAFE_INTEGER;
+          setAcceptedRun(null);
+          setRunSnapshot(null);
+          if (outcome === "cancelled") settleCancellation(id);
+          else {
+            if (outcome === "failed") toast.error("Download failed. See YouTube history for details.");
+            void batches.onRunTerminal(id);
+          }
+          return;
+        }
+      }
+      delay = Math.min(Math.max(500, delay * 2), 15000);
+      timer = window.setTimeout(reconcile, delay);
+    }
+    return () => {
+      disposed = true;
+      window.clearTimeout(timer);
+    };
+  }, [acceptedRun, runSnapshot, applyRunSnapshot, batches, settleCancellation]);
 
   useEffect(() => {
     if (!runSnapshot) return;
     const failures = [runSnapshot.error, ...runSnapshot.items.map((item) => item.error)];
     if (!failures.some((failure) => helperRecoveryKind(failure) === "reinstall")) return;
-    // Later queued groups would only start against the same broken helpers.
-    if (isYouTubeRunTerminal(runSnapshot.state)) batches.clear();
     if (helperRecoveryRunRef.current === runSnapshot.runId) return;
     helperRecoveryRunRef.current = runSnapshot.runId; // once per run, not per revision
     // A check already in flight reads the same helper files and will see the same state.
@@ -638,7 +703,7 @@ export function YouTubeView({
         if (disposed) cleanup();
         else unlisten = cleanup;
         const snapshot = await getYouTubeDownloadState({ runId: null });
-        if (!disposed) {
+        if (!disposed && latestRunIdRef.current === null) {
           // The first-load helper check already covers a run that finished before this mount.
           if (snapshot && isYouTubeRunTerminal(snapshot.state)) helperRecoveryRunRef.current = snapshot.runId;
           applyRunSnapshot(snapshot, true);
@@ -695,13 +760,13 @@ export function YouTubeView({
     [runSnapshot]
   );
   const videosWithSection = useMemo(
-    () => videos.map((video) => {
+    () => mode !== "downloads" ? [] : videos.map((video) => {
       const outcome = runItems.get(video.item.occurrenceId);
       const available = video.item.availability === "available";
       const state: YouTubeItemState = outcome?.state ?? (available ? "pending" : "skipped");
       return { video, state, section: queueSectionForItemState(state) };
     }),
-    [videos, runItems]
+    [mode, videos, runItems]
   );
   const scanNotes = useMemo(
     () => scanPlans.flatMap((plan) => {
@@ -721,6 +786,11 @@ export function YouTubeView({
     () => videosWithSection.filter((entry) => entry.section === queueSection),
     [videosWithSection, queueSection]
   );
+  const queueWindow = useQueueWindow(sectionVideos);
+  const planKinds = useMemo(
+    () => new Map(scanPlans.map(plan => [plan.scanPlanId, plan.kind])),
+    [scanPlans]
+  );
   // A run suspended after a failed resumed attempt is waiting for Continue in
   // the interrupted-downloads panel; it is neither running nor finished.
   const activeRun = runSnapshot !== null
@@ -734,14 +804,20 @@ export function YouTubeView({
     && runSnapshot.items.every((item) => item.error === null)
     ? formatYouTubeFailure(runSnapshot.error)
     : null;
-  downloadBusyRef.current = activeRun || isStarting;
+  const downloadBusy = activeRun || isStarting || acceptedRun !== null;
+  const suspended = isYouTubeRunSuspended(runSnapshot);
+  const pendingBatches = pendingBatchVideos > 0;
+  const hasQueue = downloadBusy || autoStartPending || deferredLinkCount > 0
+    || pendingInput || drainingLink || pendingBatches || queueFailure !== null;
+  downloadBusyRef.current = hasQueue;
+  useLayoutEffect(() => onRetainQueue(hasQueue), [hasQueue, onRetainQueue]);
   const canPauseRun = activeRun && runSnapshot?.state === "running";
   const canResumeRun = activeRun && (runSnapshot?.state === "paused" || runSnapshot?.state === "pause_requested");
   const currentProgress = runSnapshot?.progress.fraction === null || runSnapshot?.progress.fraction === undefined
     ? 0
     : Math.max(0, Math.min(1, runSnapshot.progress.fraction)) * 100;
   const multipleResults = videos.length > 1;
-  const showQueueDownloads = queueSection === "queue" && !activeRun;
+  const showQueueDownloads = queueSection === "queue" && !isScanning && (!hasQueue || isStarting);
   const fallbackLanguages = useMemo(
     () => languageOptions
       .map((option) => option.tag)
@@ -788,9 +864,8 @@ export function YouTubeView({
   }, [runSnapshot]);
 
   function resetDetectedResults(): void {
-    deferredLinksRef.current = null;
-    setDeferredLinkCount(0);
-    // Clearing the field mid-download must not wipe the running rows or the batch queue.
+    previousSources.current.clear();
+    // Editing the field never revokes accepted links. Cancel owns the queue.
     if (downloadBusyRef.current) return;
     transcriptInspectionGenerationRef.current += 1;
     scanGenerationRef.current += 1;
@@ -910,13 +985,22 @@ export function YouTubeView({
       toast.error("YouTube helper is not ready", { description: helperError?.message ?? "Native discovery is blocked until helper integrity passes." });
       return;
     }
-    if (downloadBusyRef.current || batches.pendingVideos() > 0) {
-      deferredLinksRef.current = complete;
-      setDeferredLinkCount(complete.length);
+    if (!autoStart && downloadBusyRef.current) {
+      // An edit must not opt in unselected rows from a pre-existing playlist
+      // or other URLs that were already in the field when Download was clicked.
+      // A temporarily malformed URL (e.g. a missing newline) must not
+      // erase the selection boundary when the user corrects it.
+      const previous = previousSources.current;
+      for (const link of complete) {
+        if (previous.has(link.canonicalUrl)) continue;
+        if (link.playlistId && [...previous].some(url => url.startsWith(link.canonicalUrl))) continue;
+        previous.add(link.canonicalUrl);
+        if (link.kind === "video" && link.videoId && submittedVideos.current.has(link.videoId)) continue;
+        deferredLinksRef.current.set(link.canonicalUrl, link);
+      }
+      setDeferredLinkCount(deferredLinksRef.current.size);
       return;
     }
-    deferredLinksRef.current = null;
-    setDeferredLinkCount(0);
     const fingerprint = completeLinkFingerprint(complete);
     lastFingerprintRef.current = fingerprint;
     transcriptInspectionGenerationRef.current += 1;
@@ -936,11 +1020,11 @@ export function YouTubeView({
     try {
       for (const link of complete) {
         const resolvedPlaylistMode = nextPlaylistMode ?? playlistModeRef.current;
-        const nextScan = await scanYouTubeSource({
+        const nextScan = await retryWhileBusy(() => scanYouTubeSource({
           clientOperationId: createClientId("youtube-operation"),
           url: link.canonicalUrl,
           playlistMode: isAmbiguousWatchPlaylist(link.canonicalUrl) ? resolvedPlaylistMode : undefined
-        });
+        }), { isCurrent: () => generation === scanGenerationRef.current && helperViewMountedRef.current });
         if (generation !== scanGenerationRef.current) return;
         transcriptInspectionGenerationRef.current += 1;
         mergedPlans.push(nextScan);
@@ -960,9 +1044,8 @@ export function YouTubeView({
         // A video scan already carries its captions, so this probe answers instantly. Playlist
         // entries carry none: probing a sample would launch yt-dlp per entry and hold the single
         // discovery slot for a minute, so playlists are probed lazily (Language focus, or Download).
-        const captionedVideos = mergedVideos.filter((video) => mergedPlans.some(
-          (plan) => plan.scanPlanId === video.scanPlanId && plan.kind === "video"
-        ));
+        const videoPlans = new Set(mergedPlans.filter(plan => plan.kind === "video").map(plan => plan.scanPlanId));
+        const captionedVideos = mergedVideos.filter(video => videoPlans.has(video.scanPlanId));
         // Probe a bounded sample only — never full-playlist caption inspection after scan.
         if (captionedVideos.length > 0) {
           await refreshDetectedLanguages(captionedVideos, generation, YOUTUBE_LANGUAGE_PROBE_LIMIT);
@@ -971,39 +1054,74 @@ export function YouTubeView({
       if (autoStart && generation === scanGenerationRef.current) setAutoStartPending(true);
     } catch (error) {
       if (generation !== scanGenerationRef.current) return;
-      toast.error("YouTube scan failed", { description: formatYouTubeInvokeError(error) });
+      const message = formatYouTubeInvokeError(error);
+      if (autoStart) setQueueFailure({ stage: "scan", message });
+      toast.error("YouTube scan failed", { description: message });
       recoverFromHelperFailure(error);
     } finally {
       if (generation === scanGenerationRef.current) setIsScanning(false);
     }
   }
 
-  const downloadBusy = activeRun || isStarting;
   useEffect(() => {
-    const waiting = deferredLinksRef.current;
-    if (downloadBusy || !waiting || batches.pendingVideos() > 0) return;
-    void scanCompleteLinks(waiting, undefined, true);
-    // scanCompleteLinks reads current state through refs; only the busy edge matters.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [downloadBusy, deferredLinkCount]);
+    if (!runSnapshot) return;
+    if (!isYouTubeRunTerminal(runSnapshot.state)) return;
+    if (runSnapshot.state === "cancelled") settleCancellation(runSnapshot.runId);
+    for (const item of runSnapshot.items) {
+      if (!["completed", "completed_with_warnings", "skipped_existing"].includes(item.state)) {
+        submittedVideos.current.delete(item.videoId);
+      }
+    }
+  }, [runSnapshot, settleCancellation]);
 
-  // Runs in a later render than the scan, so startGroup sees the freshly scanned plans.
+  // Discover one waiting source at a time. Large pastes cannot evict
+  // each other's plans or spend the entire scan TTL waiting in line.
   useEffect(() => {
-    if (!autoStartPending || isScanning || downloadBusy) return;
+    if (downloadBusy || suspended || queueFailure || isScanning || autoStartPending || drainingLink
+        || batches.pendingVideos() > 0 || !helperReady || isCancelling) return;
+    const next = deferredLinksRef.current.values().next().value;
+    if (!next) return;
+    setDrainingLink(true);
+    void scanCompleteLinks([next], undefined, true).finally(() => {
+      setDrainingLink(false);
+    });
+  }, [downloadBusy, suspended, queueFailure, deferredLinkCount, isScanning, autoStartPending, drainingLink, helperReady, isCancelling, batches]);
+
+  useEffect(() => {
+    if (!autoStartPending || isScanning || downloadBusy || queueFailure) return;
     setAutoStartPending(false);
-    const targets = videos.filter((video) => video.item.availability === "available");
+    // Transfer ownership to the sequencer only after a successful scan.
+    removeWaitingLink();
+    const targets = videos.filter((video) => video.item.availability === "available"
+      && !submittedVideos.current.has(video.item.videoId));
     if (targets.length === 0) {
-      toast.message("Nothing to download", { description: "The waiting link has no downloadable videos." });
+      toast.message("Nothing to download", { description: "No new downloadable videos in the waiting link." });
       return;
     }
-    void startDownloads(targets);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoStartPending, isScanning, downloadBusy]);
+    void startDownloads(targets, true);
+  }, [autoStartPending, isScanning, downloadBusy, queueFailure, videos]);
+
+  function removeWaitingLink() {
+    const url = deferredLinksRef.current.keys().next().value;
+    if (url !== undefined) deferredLinksRef.current.delete(url);
+    setDeferredLinkCount(deferredLinksRef.current.size);
+  }
+
+  function resolveQueueFailure(skip: boolean) {
+    if (!queueFailure || batches.isStarting()) return;
+    setQueueFailure(null);
+    if (queueFailure.stage === "scan") {
+      if (skip) removeWaitingLink();
+      return;
+    }
+    if (skip) void batches.skip();
+    else void batches.retry();
+  }
 
   function requestAutoScan(links: DetectedYouTubeLink[]): void {
     const fingerprint = completeLinkFingerprint(links);
     if (!fingerprint) return;
-    if (fingerprint === lastFingerprintRef.current) return;
+    if (!downloadBusyRef.current && fingerprint === lastFingerprintRef.current) return;
     void scanCompleteLinks(links.filter((link) => link.complete));
   }
 
@@ -1011,8 +1129,10 @@ export function YouTubeView({
     if (autoScanTimerRef.current !== null) {
       window.clearTimeout(autoScanTimerRef.current);
     }
+    setPendingInput(downloadBusyRef.current);
     autoScanTimerRef.current = window.setTimeout(() => {
       autoScanTimerRef.current = null;
+      setPendingInput(false);
       requestAutoScan(links);
     }, YOUTUBE_AUTO_SCAN_DEBOUNCE_MS);
   }
@@ -1057,6 +1177,7 @@ export function YouTubeView({
     if (autoScanTimerRef.current !== null) {
       window.clearTimeout(autoScanTimerRef.current);
       autoScanTimerRef.current = null;
+      setPendingInput(false);
     }
     const links = detectYouTubeLinks(next);
     setSourceUrl(next);
@@ -1068,6 +1189,9 @@ export function YouTubeView({
     }
     const complete = links.find((link) => link.complete) ?? null;
     if (!complete) return;
+    // Replacing the field with one explicit URL may intentionally select a
+    // previously skipped source. Already submitted videos are still filtered.
+    if (replacingAll && links.length === 1) previousSources.current.delete(complete.canonicalUrl);
     requestAutoScan(links);
   }
 
@@ -1078,6 +1202,7 @@ export function YouTubeView({
       if (autoScanTimerRef.current !== null) {
         window.clearTimeout(autoScanTimerRef.current);
         autoScanTimerRef.current = null;
+        setPendingInput(false);
       }
       return;
     }
@@ -1094,6 +1219,7 @@ export function YouTubeView({
       if (autoScanTimerRef.current !== null) {
         window.clearTimeout(autoScanTimerRef.current);
         autoScanTimerRef.current = null;
+        setPendingInput(false);
       }
       void handleScan();
     }
@@ -1141,6 +1267,7 @@ export function YouTubeView({
       return { kind: "ready", response };
     } catch (error) {
       if (!isCurrent()) return { kind: "superseded" };
+      if (needsPlanRefresh(error)) throw error;
       toast.error("Transcript inspection failed", {
         description: describeBusyFailure(error) ?? formatYouTubeInvokeError(error)
       });
@@ -1175,7 +1302,7 @@ export function YouTubeView({
 
   /** Starts one batch.  The reason it did not start is returned so a sequence can report it. */
   async function startGroup(group: DownloadGroup, context: BatchContext): Promise<BatchStartResult> {
-    const scan = scanPlans.find((plan) => plan.scanPlanId === group.scanPlanId) ?? null;
+    const scan = scanPlans.find((plan) => plan.scanPlanId === group.scanPlanId);
     if (!scan || group.occurrenceIds.length === 0) {
       toast.error("Choose at least one public occurrence");
       return { started: false, reason: "no public videos were selected" };
@@ -1194,7 +1321,7 @@ export function YouTubeView({
     setSelectedOccurrenceIds(new Set(group.occurrenceIds));
     setIsStarting(true);
     setStartingOccurrenceIds(new Set(group.occurrenceIds));
-    // A click belongs to the scan it was made on: a rescan or reset, or leaving the view, cancels it.
+    // A click belongs to the scan it was made on, even during navigation.
     const clickScanGeneration = scanGenerationRef.current;
     const clickStillWanted = () => helperViewMountedRef.current && scanGenerationRef.current === clickScanGeneration;
     try {
@@ -1203,33 +1330,37 @@ export function YouTubeView({
         toast.message("Download not started", { description: "Choose a destination folder to start downloading." });
         return { started: false, reason: "no destination folder was chosen" };
       }
-      if (downloadMode !== "video_only") {
-        const inspection = await requestTranscriptInspection(group.scanPlanId, group.occurrenceIds);
-        if (inspection.kind === "superseded") {
-          if (helperViewMountedRef.current) {
-            const notice = supersededClickMessage();
-            toast.message(notice.title, { description: notice.description });
+      const send = (request: StartYouTubeDownloadRequest) => retryWhileBusy(
+        () => startYouTubeDownload(request),
+        { isCurrent: clickStillWanted, onWaiting: () => setWaitingForLookup(true) }
+      );
+      const submit = async (scanPlanId: string) => {
+        if (downloadMode !== "video_only") {
+          const inspection = await requestTranscriptInspection(scanPlanId, group.occurrenceIds);
+          if (inspection.kind === "superseded") {
+            if (helperViewMountedRef.current) {
+              const notice = supersededClickMessage();
+              toast.message(notice.title, { description: notice.description });
+            }
+            return { started: false as const, reason: "the video list changed" };
           }
-          return { started: false, reason: "the video list changed" };
+          // A failed inspection has already told the user why.
+          if (inspection.kind !== "ready") return { started: false as const, reason: "transcript inspection failed" };
+          const inspected = inspection.response;
+          const missingCaptions = inspected.occurrences.some((occurrence) => occurrence.tracks.length === 0);
+          // Once per Download all, not once per batch.
+          if (missingCaptions && downloadMode === "video_and_transcript" && !captionsNoticeShownRef.current) {
+            captionsNoticeShownRef.current = true;
+            toast.message("No captions on YouTube", {
+              description: "This video has no uploader or automatic captions. The download will continue and save the video only."
+            });
+          }
         }
-        // A failed inspection has already told the user why.
-        if (inspection.kind !== "ready") return { started: false, reason: "transcript inspection failed" };
-        const inspected = inspection.response;
-        const missingCaptions = inspected.occurrences.some((occurrence) => occurrence.tracks.length === 0);
-        // Once per Download all, not once per batch.
-        if (missingCaptions && downloadMode === "video_and_transcript" && !captionsNoticeShownRef.current) {
-          captionsNoticeShownRef.current = true;
-          toast.message("No captions on YouTube", {
-            description: "This video has no uploader or automatic captions. The download will continue and save the video only."
-          });
-        }
-      }
-      // One submission id for every attempt: the backend replays an identical resubmission.
-      const clientSubmissionId = createClientId("youtube-submission");
-      const response = await retryWhileBusy(
-        () => startYouTubeDownload({
-          clientSubmissionId,
-          scanPlanId: scan.scanPlanId,
+        // Preserve the exact request across an ambiguous IPC failure. Native
+        // replay is keyed by submission ID AND the request fingerprint.
+        group.submission = {
+          clientSubmissionId: createClientId("youtube-submission"),
+          scanPlanId,
           selectedOccurrenceIds: group.occurrenceIds,
           outputDir: resolvedOutputDir,
           mode: downloadMode,
@@ -1238,16 +1369,41 @@ export function YouTubeView({
           fallbackLanguages,
           allowAutomaticCaptions: true,
           continueWithoutTranscript: true
-        }),
-        { isCurrent: clickStillWanted, onWaiting: () => setWaitingForLookup(true) }
-      );
+        };
+        return send(group.submission);
+      };
+      let response;
+      try {
+        response = await (group.submission ? send(group.submission) : submit(scan.scanPlanId));
+      } catch (error) {
+        if (!needsPlanRefresh(error)) throw error;
+        group.submission = undefined;
+        // Only an explicit eviction/expiry permits a new plan. A transport
+        // failure could hide an already accepted submission.
+        const refreshed = await retryWhileBusy(() => scanYouTubeSource({
+          clientOperationId: createClientId("youtube-operation"),
+          url: scan.canonicalUrl,
+          playlistMode: scan.kind
+        }), { isCurrent: clickStillWanted });
+        const selected = new Map(scan.items.map(item => [item.occurrenceId, item.videoId]));
+        const current = new Map(refreshed.items.filter(item => item.availability === "available")
+          .map(item => [item.occurrenceId, item.videoId]));
+        if (!group.occurrenceIds.every(id => current.has(id) && current.get(id) === selected.get(id))) {
+          throw new Error("The selected videos changed. Scan the links again.");
+        }
+        response = await submit(refreshed.scanPlanId);
+      }
+      if ("started" in response) return response;
+      const selected = new Set(group.occurrenceIds);
+      for (const item of scan.items) {
+        if (selected.has(item.occurrenceId)) submittedVideos.current.add(item.videoId);
+      }
+      setAcceptedRun(response.receipt.runId);
       latestRunIdRef.current = response.receipt.runId;
       latestRevisionRef.current = 0;
       runOutputDirRef.current = resolvedOutputDir;
       setQueueSection("active");
       setRunSnapshot(null);
-      const snapshot = await getYouTubeDownloadState({ runId: response.receipt.runId });
-      applyRunSnapshot(snapshot, true);
       return { started: true, runId: response.receipt.runId };
     } catch (error) {
       if (error instanceof BusyRetryCancelled) {
@@ -1261,7 +1417,11 @@ export function YouTubeView({
       const reason = describeBusyFailure(error) ?? formatYouTubeInvokeError(error);
       toast.error("YouTube download could not start", { description: reason });
       recoverFromHelperFailure(error);
-      return { started: false, reason };
+      // Only this explicit pre-admission rejection allows changing a frozen
+      // request. Transport failures may hide a successful submission.
+      const changeFolder = youtubeErrorFromUnknown(error).code === "OUTPUT_ROOT_INVALID";
+      if (changeFolder) group.submission = undefined;
+      return { started: false, reason, changeFolder };
     } finally {
       setIsStarting(false);
       setStartingOccurrenceIds(NO_OCCURRENCES);
@@ -1269,10 +1429,11 @@ export function YouTubeView({
     }
   }
 
-  async function startDownloads(targets: ResultVideo[]): Promise<void> {
+  async function startDownloads(targets: ResultVideo[], deferred = false): Promise<void> {
     // A repeat click while a start is in flight is ignored: its button already shows the loading
     // state, and a second call would supersede the first one's inspection and drop that click.
     if (batches.isStarting()) return;
+    if (acceptedRun || isScanning || (!deferred && (drainingLink || autoStartPending))) return;
     const planGroups = groupsForVideos(targets);
     if (planGroups.length === 0) {
       toast.error("Choose at least one public occurrence");
@@ -1286,8 +1447,11 @@ export function YouTubeView({
       groups.length
     );
     if (batching) toast.message(batching.title, { description: batching.description });
-    // The first batch starts now; each later one starts when the run before it ends.  A start that
-    // fails clears the rest and says how many videos were left.
+    // Failed starts retain their batch and every successor for explicit retry.
+    if (!deferred) {
+      previousSources.current = new Set(detectedLinks.filter(link => link.complete).map(link => link.canonicalUrl));
+      submittedVideos.current.clear();
+    }
     await batches.begin(groups);
   }
 
@@ -1302,25 +1466,19 @@ export function YouTubeView({
   }
 
   async function handleDownloadOne(video: ResultVideo): Promise<void> {
-    if (batches.isStarting()) return;
-    batches.clear();
     await startDownloads([video]);
   }
 
   async function handleCancel(): Promise<void> {
     if (!runSnapshot || !activeRun) return;
-    // Cancel also drops every batch not yet started.  (A start in flight cannot be cancelled: the
-    // Cancel control exists only once a run does, and a start has no run until it succeeds.)
-    batches.clear();
-    // Cancelling also drops links waiting behind this run, or they would start the moment it ends.
-    deferredLinksRef.current = null;
-    setDeferredLinkCount(0);
-    setAutoStartPending(false);
+    cancelledHere.current = runSnapshot.runId;
+    clearWaiting();
     setIsCancelling(true);
     try {
       const snapshot = await cancelYouTubeDownload({ runId: runSnapshot.runId });
       applyRunSnapshot(snapshot);
     } catch (error) {
+      cancelledHere.current = null;
       toast.error("Could not cancel YouTube run", { description: formatYouTubeInvokeError(error) });
     } finally {
       setIsCancelling(false);
@@ -1407,6 +1565,7 @@ export function YouTubeView({
     return null;
   }
 
+  if (mode === "background") return null;
   if (mode === "history") {
     return (
       <>
@@ -1428,9 +1587,6 @@ export function YouTubeView({
         hidden={player !== null}
         playerClosedCount={playerClosedCount}
         onPlay={setPlayer}
-        entries={historyEntries}
-        loading={historyLoading}
-        error={historyError}
         onOpenFolder={async (entry) => {
           try {
             await openYouTubeDownloadFolder({
@@ -1495,7 +1651,7 @@ export function YouTubeView({
         <div className="youtube-control-cluster youtube-options-row">
           <label className="youtube-cluster-field youtube-option-mode">
             <span>Mode</span>
-            <Select value={downloadMode} onChange={(event) => setDownloadMode(event.target.value as YouTubeDownloadMode)} disabled={activeRun} aria-label="YouTube capture mode">
+            <Select value={downloadMode} onChange={(event) => setDownloadMode(event.target.value as YouTubeDownloadMode)} disabled={hasQueue} aria-label="YouTube capture mode">
               <option value="video_and_transcript">Video + transcript</option>
               <option value="video_only">Video only</option>
               <option value="transcript_only">Transcript only</option>
@@ -1503,7 +1659,7 @@ export function YouTubeView({
           </label>
           <label className="youtube-cluster-field youtube-option-quality">
             <span>Quality</span>
-            <Select value={String(maxHeight ?? "best")} onChange={(event) => setMaxHeight(event.target.value === "best" ? null : Number(event.target.value) as StartYouTubeDownloadRequest["maxHeight"])} disabled={activeRun} aria-label="Maximum video height">
+            <Select value={String(maxHeight ?? "best")} onChange={(event) => setMaxHeight(event.target.value === "best" ? null : Number(event.target.value) as StartYouTubeDownloadRequest["maxHeight"])} disabled={hasQueue} aria-label="Maximum video height">
               <option value="best">Best available</option>
               <option value="2160">2160p</option>
               <option value="1440">1440p</option>
@@ -1518,7 +1674,7 @@ export function YouTubeView({
               value={preferredLanguage ?? ""}
               onChange={(event) => setPreferredLanguage(event.target.value.trim() || null)}
               onFocus={() => ensureLanguageOptionsForSelection()}
-              disabled={activeRun || isDetectingLanguages}
+              disabled={hasQueue || isDetectingLanguages}
               aria-label="Preferred transcript language"
             >
               {languageOptions.map((option) => (
@@ -1532,7 +1688,7 @@ export function YouTubeView({
               type="button"
               className="youtube-folder-field"
               onClick={() => void pickOutputDirectory()}
-              disabled={activeRun}
+              disabled={hasQueue && !queueFailure?.changeFolder}
               aria-label="YouTube output directory"
               title={outputDir || "Choose a folder"}
             >
@@ -1546,7 +1702,7 @@ export function YouTubeView({
               <Select
                 value={playlistMode}
                 onChange={(event) => handlePlaylistModeChange(event.target.value as YouTubePlaylistMode)}
-                disabled={isScanning || activeRun}
+                disabled={isScanning || hasQueue}
                 aria-label="When URL includes a video and playlist"
               >
                 <option value="video">This video only</option>
@@ -1585,9 +1741,26 @@ export function YouTubeView({
             {scanNotes.map((note) => (
               <p key={note.key} className="youtube-scan-note">{note.text}</p>
             ))}
+            {queueFailure ? (
+              <div className="youtube-scan-note">
+                <p>Queue paused. {queueFailure.message}{queueFailure.changeFolder ? " Choose a new Save to folder before retrying." : ""}</p>
+                <Button type="button" size="xs" variant="primary" disabled={!helperReady} onClick={() => resolveQueueFailure(false)}>
+                  Retry
+                </Button>{" "}
+                <Button type="button" size="xs" variant="outline" onClick={() => resolveQueueFailure(true)}>
+                  {queueFailure.stage === "scan" ? "Skip link" : "Skip batch"}
+                </Button>{" "}
+                <Button type="button" size="xs" variant="outline" onClick={clearWaiting}>Clear queue</Button>
+              </div>
+            ) : suspended && hasQueue ? (
+              <div className="youtube-scan-note">
+                Continue the interrupted download to resume this queue.{" "}
+                <Button type="button" size="xs" variant="outline" onClick={clearWaiting}>Clear queue</Button>
+              </div>
+            ) : null}
             {deferredLinkCount > 0 ? (
               <p className="youtube-scan-note">
-                {deferredLinkCount === 1 ? "1 new link is" : `${deferredLinkCount} new links are`} waiting. It will download when the current download finishes (not saved if you close the app).
+                {deferredLinkCount === 1 ? "1 new link is" : `${deferredLinkCount} new links are`} waiting. Keep the app open to download queued links.
               </p>
             ) : null}
           </div>
@@ -1629,8 +1802,14 @@ export function YouTubeView({
             className={`queue-section-panel queue-section-panel-${queueSection}`}
             aria-label={`${queueSection} YouTube downloads`}
           >
-            <ol className="youtube-result-list" aria-label="Scanned YouTube occurrences">
-              {sectionVideos.map(({ video, state }) => {
+            <ol
+              ref={queueWindow.listRef}
+              style={queueWindow.style}
+              className="youtube-result-list"
+              aria-label="Scanned YouTube occurrences"
+            >
+              {queueWindow.rows.map(({ index, style }) => {
+                const { video, state } = sectionVideos[index];
                 const outcome = runItems.get(video.item.occurrenceId);
                 const available = video.item.availability === "available";
                 const availabilityLabel = video.item.availability === "unknown" ? "Unconfirmed" : "Unavailable";
@@ -1651,15 +1830,29 @@ export function YouTubeView({
                   : null;
                 const progressDetail = percent !== null ? youtubeProgressDetail(percent, runBytes) : "";
                 const duration = formatDuration(video.item.durationSeconds);
-                const plan = scanPlans.find((candidate) => candidate.scanPlanId === video.scanPlanId);
-                const kind = plan?.kind === "playlist" ? "playlist" : "video";
+                const kind = planKinds.get(video.scanPlanId) === "playlist" ? "playlist" : "video";
                 const meta = [detectedKindLabel(kind), video.item.channelName, duration].filter(Boolean).join(" · ");
                 const showRowDownload = showQueueDownloads && !multipleResults;
                 const showInlineDownload = showQueueDownloads && multipleResults && available;
                 const showFileAction = queueSection === "completed"
                   && (state === "completed" || state === "completed_with_warnings" || state === "skipped_existing");
                 return (
-                  <li key={video.item.occurrenceId} className="youtube-result-row" data-state={state} data-unavailable={!available || undefined}>
+                  <li
+                    key={video.item.occurrenceId}
+                    className="youtube-result-row"
+                    ref={queueWindow.measure}
+                    style={style}
+                    data-index={index}
+                    aria-posinset={index + 1}
+                    aria-setsize={sectionVideos.length}
+                    onFocus={() => queueWindow.setFocused(video.item.occurrenceId)}
+                    onBlur={event => {
+                      // A blur runs before the next focus. Keep both rows mounted during Tab.
+                      if (!queueWindow.listRef.current?.contains(event.relatedTarget)) queueWindow.setFocused(null);
+                    }}
+                    data-state={state}
+                    data-unavailable={!available || undefined}
+                  >
                     <div className="youtube-result-copy">
                       <strong>{video.item.title}</strong>
                       <span>{meta || video.item.sourceUrl}</span>
@@ -1733,9 +1926,6 @@ export function YouTubeView({
               {queueSection === "queue" && isScanning && videos.length === 0 ? (
                 <YouTubeScanSkeletonRows count={YOUTUBE_SCAN_SKELETON_COUNT} />
               ) : null}
-              {queueSection === "queue" && isScanning && videos.length > 0 ? (
-                <YouTubeScanSkeletonRows count={1} />
-              ) : null}
               {!isScanning && sectionVideos.length === 0 ? (
                 <li className="youtube-result-empty" aria-live="polite">
                   {queueSection === "queue" && videos.length === 0
@@ -1744,6 +1934,11 @@ export function YouTubeView({
                 </li>
               ) : null}
             </ol>
+            {queueSection === "queue" && isScanning && videos.length > 0 ? (
+              <ol className="youtube-result-list" aria-hidden="true">
+                <YouTubeScanSkeletonRows count={1} />
+              </ol>
+            ) : null}
             {isScanning && queueSection === "queue" ? (
               <p className="youtube-scanning" role="status">Finding videos…</p>
             ) : null}
@@ -1789,23 +1984,47 @@ function formatYouTubeHistoryState(state: string): string {
   return state.split("_").join(" ");
 }
 
+const HISTORY_PAGE_SIZE = 50;
+
 function YouTubeHistoryPage({
-  entries,
-  loading,
-  error,
   hidden,
   playerClosedCount,
   onOpenFolder,
   onPlay
 }: {
   hidden: boolean;
-  entries: YouTubeHistoryEntry[];
-  loading: boolean;
-  error: string | null;
   playerClosedCount: number;
   onOpenFolder: (entry: YouTubeHistoryEntry) => void | Promise<void>;
   onPlay: (session: YouTubePlayerSession) => void;
 }) {
+  const [cursors, setCursors] = useState<YouTubeHistoryCursor[]>([]);
+  const [entries, setEntries] = useState<YouTubeHistoryEntry[]>([]);
+  const [hasOlder, setHasOlder] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let disposed = false;
+    setLoading(true);
+    setError(null);
+    setEntries([]);
+    // The extra row is a lookahead. Seek from the last displayed row.
+    void listYouTubeHistory({ limit: HISTORY_PAGE_SIZE + 1, before: cursors[cursors.length - 1] })
+      .then(page => {
+        if (disposed) return;
+        setHasOlder(page.length > HISTORY_PAGE_SIZE);
+        setEntries(page.slice(0, HISTORY_PAGE_SIZE));
+      })
+      .catch((failure: unknown) => {
+        if (!disposed) setError(formatYouTubeInvokeError(failure));
+      })
+      .finally(() => {
+        if (!disposed) setLoading(false);
+      });
+    return () => { disposed = true; };
+  }, [cursors]);
+
+  const last = entries[entries.length - 1];
   return (
     <div
       className="lv-workspace download-history-workspace youtube-history-workspace"
@@ -1815,8 +2034,17 @@ function YouTubeHistoryPage({
         <p className="download-history-count">
           {loading
             ? "Loading history…"
-            : `${entries.length} completed download${entries.length === 1 ? "" : "s"}`}
+            : `Page ${cursors.length + 1} · ${entries.length} download${entries.length === 1 ? "" : "s"}`}
         </p>
+        {(cursors.length > 0 || hasOlder || error) && (
+          <nav aria-label="YouTube history pages">
+            <Button size="xs" variant="ghost" disabled={loading || !cursors.length}
+              onClick={() => setCursors(cursors.slice(0, -1))}>Newer</Button>
+            <Button size="xs" variant="ghost" disabled={loading || !hasOlder || !last}
+              onClick={() => setCursors([...cursors, { createdAt: last.createdAt, runId: last.runId }])}>Older</Button>
+            {error && <Button size="xs" variant="ghost" onClick={() => setCursors([...cursors])}>Retry</Button>}
+          </nav>
+        )}
       </div>
       {error ? (
         <div className="youtube-helper-error" role="alert">{error}</div>

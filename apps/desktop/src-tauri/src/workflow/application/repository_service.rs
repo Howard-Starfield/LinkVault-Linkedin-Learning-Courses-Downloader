@@ -10,7 +10,7 @@ use crate::workflow::domain::types::{
 };
 use crate::workflow::infrastructure::resume_repository::PauseNote;
 use crate::workflow::infrastructure::sqlite_repository::SqliteWorkflowRepository;
-use crate::workflow::ports::repository::WorkflowRepository;
+use crate::workflow::ports::repository::{TransitionEvent, WorkflowRepository};
 
 #[derive(Clone)]
 pub struct WorkflowRepositoryService {
@@ -178,9 +178,11 @@ impl WorkflowRepositoryService {
                             &run_id,
                             to,
                             error_message.as_deref(),
-                            event_type,
-                            &payload_json,
-                            updated_at,
+                            TransitionEvent {
+                                event_type,
+                                payload_json: &payload_json,
+                                updated_at,
+                            },
                         )
                         .map_err(map_domain)
                 },
@@ -212,9 +214,11 @@ impl WorkflowRepositoryService {
                             &step_id,
                             to,
                             error_message.as_deref(),
-                            event_type,
-                            &payload_json,
-                            updated_at,
+                            TransitionEvent {
+                                event_type,
+                                payload_json: &payload_json,
+                                updated_at,
+                            },
                         )
                         .map_err(map_domain)
                 },
@@ -572,6 +576,6 @@ fn map_writer(error: DatabaseWriteError) -> WorkflowError {
 
 fn map_domain(error: WorkflowError) -> DatabaseWriteError {
     DatabaseWriteError::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(
-        std::io::Error::new(std::io::ErrorKind::Other, error.to_string()),
+        std::io::Error::other(error.to_string()),
     )))
 }

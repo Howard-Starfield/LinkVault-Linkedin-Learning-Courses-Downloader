@@ -214,7 +214,7 @@ pub fn firefox_cookie_database_paths(
         .filter(|path| path.is_dir() && path.join("cookies.sqlite").exists())
         .collect::<Vec<_>>();
 
-    profile_dirs.sort_by(modified_desc);
+    profile_dirs.sort_by(|a, b| modified_desc(a, b));
 
     Ok(profile_dirs
         .into_iter()
@@ -436,7 +436,7 @@ fn windows_unprotect_data(protected_value: &[u8]) -> Option<Vec<u8>> {
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{CryptUnprotectData, CRYPT_INTEGER_BLOB};
 
-    let mut input = CRYPT_INTEGER_BLOB {
+    let input = CRYPT_INTEGER_BLOB {
         cbData: protected_value.len().try_into().ok()?,
         pbData: protected_value.as_ptr() as *mut u8,
     };
@@ -444,7 +444,7 @@ fn windows_unprotect_data(protected_value: &[u8]) -> Option<Vec<u8>> {
 
     let ok = unsafe {
         CryptUnprotectData(
-            &mut input,
+            &input,
             ptr::null_mut(),
             ptr::null(),
             ptr::null(),
@@ -467,7 +467,7 @@ fn windows_unprotect_data(protected_value: &[u8]) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn modified_desc(a: &PathBuf, b: &PathBuf) -> std::cmp::Ordering {
+fn modified_desc(a: &Path, b: &Path) -> std::cmp::Ordering {
     let a_modified = a.metadata().and_then(|metadata| metadata.modified()).ok();
     let b_modified = b.metadata().and_then(|metadata| metadata.modified()).ok();
     b_modified.cmp(&a_modified)

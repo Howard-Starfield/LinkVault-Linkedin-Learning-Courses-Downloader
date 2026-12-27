@@ -40,6 +40,7 @@
 }
 
 :root {
+  --download-width: 900px;
   --app-bg: #171717;
   --sidebar-bg: #171717;
   --workspace-bg: #1b1b1b;
@@ -601,10 +602,20 @@ textarea {
 }
 
 .lv-brand-logo {
+  display: flex;
+  align-items: center;
+  gap: 9px;
   margin-top: 0;
   width: 100%;
   max-width: var(--brand-logo-max-width);
   overflow: hidden;
+}
+
+.lv-archive-mark {
+  flex: 0 0 26px;
+  width: 26px;
+  height: 26px;
+  color: var(--accent);
 }
 
 .lv-brand-wordmark {
@@ -724,6 +735,11 @@ textarea {
   border-radius: 999px;
   background: var(--accent);
   content: "";
+}
+
+.lv-nav-row.active > svg {
+  color: var(--accent);
+  opacity: 1;
 }
 
 .lv-nav-row.disabled {
@@ -940,14 +956,14 @@ textarea {
 
 .youtube-search-stage {
  display: grid;
- width: min(100%, 760px);
+ width: min(100%, var(--download-width));
  min-width: 0;
  gap: 12px;
  margin: 12px auto 8px;
 }
 
 .youtube-view[data-has-results="true"] .youtube-search-stage {
- width: min(100%, 760px);
+ width: min(100%, var(--download-width));
  margin: 0 auto 4px;
 }
 
@@ -1051,7 +1067,7 @@ textarea {
 
 .download-history-workspace {
  display: grid;
- width: min(100%, 760px);
+ width: min(100%, var(--download-width));
  min-width: 0;
  margin-inline: auto;
  align-content: start;
@@ -1548,7 +1564,7 @@ textarea {
 
 /* YouTube history keeps provider aliases that map onto shared download-history chrome. */
 .youtube-history-workspace {
- width: min(100%, 760px);
+ width: min(100%, var(--download-width));
 }
 
 .youtube-history-header {
@@ -1806,8 +1822,8 @@ textarea {
 }
 
 .youtube-cluster-field > span {
- color: var(--text-soft);
- font-size: 10px;
+ color: var(--text-muted);
+ font-size: 12px;
  font-weight: 650;
  letter-spacing: 0.02em;
 }
@@ -2581,7 +2597,7 @@ textarea {
 .coursera-downloads-workspace {
   --coursera-control-height: 36px;
   display: grid;
-  width: min(100%, 760px);
+  width: min(100%, var(--download-width));
   min-width: 0;
   margin-inline: auto;
   gap: 18px;
@@ -2645,8 +2661,8 @@ textarea {
 }
 
 .coursera-cluster-field > span {
-  color: var(--text-soft);
-  font-size: 10px;
+  color: var(--text-muted);
+  font-size: 12px;
   font-weight: 650;
   letter-spacing: 0.02em;
 }
@@ -2965,7 +2981,7 @@ textarea {
 .linkedin-downloads-workspace {
   --linkedin-control-height: 36px;
   display: grid;
-  width: min(100%, 760px);
+  width: min(100%, var(--download-width));
   min-width: 0;
   margin-inline: auto;
   gap: 18px;
@@ -3025,8 +3041,8 @@ textarea {
 }
 
 .linkedin-cluster-field > span {
-  color: var(--text-soft);
-  font-size: 10px;
+  color: var(--text-muted);
+  font-size: 12px;
   font-weight: 650;
   letter-spacing: 0.02em;
 }
@@ -3299,6 +3315,29 @@ textarea {
   border-radius: 10px;
 }
 
+.lv-setup-prompt {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  margin-block: 8px;
+  padding: 20px;
+  border: 1px solid var(--border-soft);
+  border-inline-start: 3px solid var(--accent);
+  border-radius: 10px;
+  background: var(--panel-raised);
+  color: var(--text-main);
+  font-size: 15px;
+}
+
+.lv-setup-prompt p {
+  margin: 5px 0 0;
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
 .linkedin-queue-panel .queue-table-row {
   margin: 0 0 4px;
   border: 1px solid transparent;
@@ -3347,6 +3386,10 @@ textarea {
   gap: 10px;
 }
 
+
+.download-toggles label {
+  font-size: 12px;
+}
 
 .download-toggles {
   display: flex;

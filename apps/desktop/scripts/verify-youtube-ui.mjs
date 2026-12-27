@@ -40,10 +40,8 @@ includes(app, '"youtube-history"', "AppView does not include the YouTube history
 includes(app, 'aria-label="Open YouTube archive"', "YouTube navigation item is not discoverable");
 includes(app, "Download video", "YouTube nav is missing Download video child");
 includes(app, "Downloaded history", "YouTube nav is missing Downloaded history child");
-includes(app, 'activeView === "youtube" ? (', "YouTube route is not mounted in the main view switch");
-includes(app, 'activeView === "youtube-history" ? (', "YouTube history route is not mounted in the main view switch");
-includes(app, "<YouTubeView />", "YouTube route does not render YouTubeView");
-includes(app, '<YouTubeView mode="history" onPlayerOpenChange={setLinkedinCinema} />', "YouTube history route does not render history mode with the cinema hook");
+includes(app, "onRetainQueue={setRetainYouTubeQueue}", "YouTube queue is not retained across routes");
+includes(app, "onPlayerOpenChange={setLinkedinCinema}", "History player cinema hook missing");
 includes(app, "isYouTubeExpanded", "YouTube nav expand/collapse state is missing");
 includes(styles, '.lv-content[data-active-view="youtube-history"]', "YouTube history content scroll rule is missing");
 
@@ -91,7 +89,7 @@ matches(ipc, /invoke<YouTubePlaybackProgress>\("save_youtube_playback_progress"/
 matches(ipc, /return \{ status: "ready", code: null, message: "" \}/, "Browser preview does not remain helper-ready");
 matches(ipc, /listen<YouTubeProgressEvent>\(/, "Run-change listener is not typed");
 matches(view, /subscribeYouTubeRunChanged/, "YouTube view does not subscribe to run events");
-matches(view, /export function YouTubeView\(\{\s*mode = "downloads",\s*onPlayerOpenChange\s*\}/, "YouTubeView does not accept downloads/history mode and the player cinema hook");
+matches(view, /export function YouTubeView\(\{\s*mode = "downloads",\s*onRetainQueue,\s*onPlayerOpenChange\s*\}/, "YouTubeView does not accept downloads/history mode and the player cinema hook");
 matches(view, /mode === "history"/, "YouTube history mode mount is missing");
 matches(view, /listYouTubeHistory/, "YouTube history mode does not load durable history");
 matches(view, /Paste a URL to scan/, "Empty queue copy is missing");
@@ -132,7 +130,7 @@ matches(view, /snapshot\.revision <= latestRevisionRef\.current/, "Run reconcili
 matches(view, /currentRunId !== null && !sameRun && !allowRunSwitch/, "Run reconciliation accepts an event-driven snapshot from a different run");
 matches(view, /currentRunId !== null && currentRunId !== event\.runId/, "Run events are not scoped to the accepted run");
 matches(view, /applyRunSnapshot\(snapshot, true\)/, "Authoritative reconciliation cannot explicitly switch runs");
-matches(view, /latestRunIdRef\.current = response\.receipt\.runId[\s\S]*?getYouTubeDownloadState\(\{ runId: response\.receipt\.runId \}\)/, "Start does not claim successor-run events before state reconciliation");
+matches(view, /setAcceptedRun\(response\.receipt\.runId\);\s*latestRunIdRef\.current = response\.receipt\.runId/, "Start must claim the accepted run before reconciliation");
 
 // Typed source/reel selection is occurrence-based, including playlist duplicates.
 for (const type of [
@@ -208,9 +206,7 @@ matches(view, /Choose destination folder/, "Destination-folder gate does not exp
 matches(view, /onPointerDown=\{handleSourcePointerDown\}/, "URL field does not intercept clicks when no destination folder is set");
 matches(view, /ensureDestinationFolder/, "URL interactions do not check for a destination folder");
 assert.doesNotMatch(view, /aria-label="Public YouTube URL"[\s\S]{0,200}disabled=\{activeRun\}/, "URL field is disabled during a download, so a new link cannot be pasted");
-matches(view, /downloadBusyRef\.current \|\| batches\.pendingVideos\(\) > 0\) \{\s*deferredLinksRef\.current = complete/, "Links pasted during a download are not deferred until it finishes");
-matches(view, /batches\.clear\(\);\s*\/\/[^\n]*\n\s*deferredLinksRef\.current = null;[\s\S]*?setIsCancelling\(true\)/, "Cancel does not drop links waiting behind the run");
-matches(view, /scanCompleteLinks\(waiting, undefined, true\)[\s\S]*?startDownloads\(targets\)/, "Deferred links are not downloaded after their scan");
+// The production-bundle browser test covers waiting, navigation, and cancellation.
 matches(view, /if \(downloadBusyRef\.current\) return;\s*transcriptInspectionGenerationRef/, "Clearing the URL field mid-download can wipe the running rows");
 matches(styles, /\.youtube-folder-gate-actions/, "Destination-folder gate dialog styles are missing");
 
@@ -304,12 +300,12 @@ matches(view, /if \(!isCurrent\(\)\) return \{ kind: "superseded" \}/, "A supers
 // A Download click is never dropped silently: repeats are ignored while the row shows loading,
 // a busy lookup is waited for, and every non-starting outcome tells the user.
 matches(view, /async function startDownloads\([^)]*\): Promise<void> \{\s*[^]*?if \(batches\.isStarting\(\)\) return;[^]*?await batches\.begin\(groups\)/, "A repeat click can still reach the batch queue while a start is in flight");
-matches(view, /async function handleDownloadOne\([^)]*\): Promise<void> \{\s*if \(batches\.isStarting\(\)\) return;\s*batches\.clear\(\);/, "A repeat row click can clear the queue of the start already in flight");
+matches(view, /async function handleDownloadOne\([^)]*\): Promise<void> \{\s*await startDownloads\(\[video\]\);/, "Row actions must go through the guarded batch start without first clearing the queue");
 assert.doesNotMatch(view, /downloadQueueRef/, "Batch sequencing must live in the tested sequencer, not in a view ref");
 matches(view, /createBatchSequencer<DownloadGroup>\(/, "The view does not use the batch sequencer");
 matches(view, /batches\.onRunTerminal\(runSnapshot\.runId\)/, "A finished run does not start the next batch");
 matches(view, /\[runSnapshot, isStarting, batches\]/, "A run that ended during its own start would strand the queue");
-matches(view, /handleCancel\(\)[^]*?batches\.clear\(\)/, "Cancel does not drop the batches that were not started");
+matches(view, /handleCancel\(\)[^]*?clearWaiting\(\)/, "Cancel does not clear the pending queue");
 matches(view, /captionsNoticeShownRef/, "The no-captions notice can repeat for every batch");
 matches(view, /loading=\{startingOccurrenceIds\.has\(video\.item\.occurrenceId\)\}/, "Row Download buttons do not show a per-row loading state");
 assert.equal((view.match(/loading=\{startingOccurrenceIds\.has\(video\.item\.occurrenceId\)\}/g) ?? []).length, 2, "Both the single-result and the inline Download buttons need the loading state");

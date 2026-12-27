@@ -78,6 +78,16 @@ pub fn merge_linkedin_jobs(workflow: Vec<JobRecord>, legacy: Vec<JobRecord>) -> 
     merged
 }
 
+fn run_state_to_linkedin_status(state: RunState) -> &'static str {
+    match state {
+        RunState::Queued | RunState::Paused | RunState::RetryWait => "queued",
+        RunState::Running | RunState::Cancelling => "active",
+        RunState::Succeeded | RunState::SucceededWithWarnings => "completed",
+        RunState::Failed => "failed",
+        RunState::Cancelled => "cancelled",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,15 +169,5 @@ mod tests {
         assert_eq!(merged[0].id, "job-1");
         assert_eq!(merged[0].course_slug, "foo");
         assert_eq!(merged[1].id, "job-legacy");
-    }
-}
-
-fn run_state_to_linkedin_status(state: RunState) -> &'static str {
-    match state {
-        RunState::Queued | RunState::Paused | RunState::RetryWait => "queued",
-        RunState::Running | RunState::Cancelling => "active",
-        RunState::Succeeded | RunState::SucceededWithWarnings => "completed",
-        RunState::Failed => "failed",
-        RunState::Cancelled => "cancelled",
     }
 }

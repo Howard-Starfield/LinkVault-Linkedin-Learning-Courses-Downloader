@@ -219,11 +219,11 @@ pub fn to_source_pixels(
     if crop
         .x
         .checked_add(crop.width)
-        .map_or(true, |right| right > source_width)
+        .is_none_or(|right| right > source_width)
         || crop
             .y
             .checked_add(crop.height)
-            .map_or(true, |bottom| bottom > source_height)
+            .is_none_or(|bottom| bottom > source_height)
     {
         return Err(ClippingError::new(ClippingErrorCode::InvalidCropRect));
     }

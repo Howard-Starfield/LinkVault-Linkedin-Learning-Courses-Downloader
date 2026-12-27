@@ -52,7 +52,7 @@ export function splitIntoRuns<Group extends { occurrenceIds: readonly string[] }
 export type BatchStartResult =
   | { started: true; runId: string }
   /** `reason` is a short human reason, or null when the start already explained itself. */
-  | { started: false; reason: string | null };
+  | { started: false; reason: string | null; changeFolder?: boolean };
 
 export interface BatchContext {
   /** 1-based number of the batch being started. */
@@ -62,8 +62,9 @@ export interface BatchContext {
 
 export interface BatchSequencerPorts<Group> {
   start(group: Group, context: BatchContext): Promise<BatchStartResult>;
-  /** Tells the user that the remaining batches were not started. */
-  notify(notice: { title: string; description: string }): void;
+  onPendingChange?(count: number): void;
+  /** Tells the user why the queue is paused. */
+  notify(notice: { title: string; description: string; changeFolder?: boolean }): void;
 }
 
 export interface BatchSequencer<Group> {
@@ -71,8 +72,13 @@ export interface BatchSequencer<Group> {
   begin(groups: readonly Group[]): Promise<void>;
   /** The run `runId` reached a terminal state; starts the next batch if this sequencer awaits that run. */
   onRunTerminal(runId: string): Promise<void>;
-  /** Drops every batch not yet started (cancel, helper reinstall, a rescan). */
+  /** A failed start keeps its place until the user retries or skips it. */
+  retry(): Promise<void>;
+  skip(): Promise<void>;
+  /** Drops every batch not yet started (cancel or a deliberate reset). */
   clear(): void;
+  /** Does this cancellation apply to the current queue? */
+  acceptsCancellation(runId: string): boolean;
   isStarting(): boolean;
   pendingVideos(): number;
 }
@@ -80,7 +86,7 @@ export interface BatchSequencer<Group> {
 /**
  * Runs download batches one after another.  Each batch's start is injected, so the sequencing is
  * independent of the view: the next batch starts only after the run it awaits ends, a failed start
- * stops the sequence and says how many videos were left, `clear` empties the queue at any time, and
+ * pauses the sequence with all its remaining work, `clear` empties the queue at any time, and
  * a run can never advance the queue twice.
  */
 export function createBatchSequencer<Group extends { occurrenceIds: readonly string[] }>(
@@ -90,6 +96,7 @@ export function createBatchSequencer<Group extends { occurrenceIds: readonly str
   let totalBatches = 0;
   let batchNumber = 0;
   let starting = false;
+  let stalled = false;
   /** The run whose end starts the next batch. */
   let awaitedRunId: string | null = null;
   /** Bumped by `clear` and `begin` so an in-flight start cannot revive a cleared queue. */
@@ -99,6 +106,7 @@ export function createBatchSequencer<Group extends { occurrenceIds: readonly str
 
   async function launch(group: Group): Promise<void> {
     starting = true;
+    ports.onPendingChange?.(pendingVideos());
     awaitedRunId = null;
     batchNumber += 1;
     const launchEpoch = epoch;
@@ -116,20 +124,30 @@ export function createBatchSequencer<Group extends { occurrenceIds: readonly str
       awaitedRunId = result.runId;
       return;
     }
-    const remaining = pendingVideos();
-    pending = [];
-    if (remaining > 0) {
-      const why = result.reason ? `: ${result.reason}` : "";
-      ports.notify({
-        title: "Remaining batches not started",
-        description: `Batch ${number} of ${totalBatches} couldn't start${why}. ${COUNT_FORMAT.format(remaining)} videos were not queued.`
-      });
-    }
+    pending.unshift(group);
+    ports.onPendingChange?.(pendingVideos());
+    stalled = true;
+    const why = result.reason ? ": " + result.reason : "";
+    ports.notify({
+      title: "YouTube queue paused",
+      changeFolder: result.changeFolder,
+      description: "Batch " + number + " of " + totalBatches + " couldn't start" + why
+    });
+  }
+
+  async function resume(skip: boolean) {
+    if (starting || !stalled) return;
+    stalled = false;
+    if (skip) pending.shift();
+    else batchNumber -= 1;
+    const next = pending.shift();
+    if (next) await launch(next);
+    else ports.onPendingChange?.(0);
   }
 
   return {
     async begin(groups) {
-      if (starting) return;
+      if (starting || stalled || pending.length > 0) return;
       const [first, ...rest] = groups;
       if (!first) return;
       epoch += 1;
@@ -145,11 +163,19 @@ export function createBatchSequencer<Group extends { occurrenceIds: readonly str
       if (next === undefined) return;
       await launch(next);
     },
+    retry: () => resume(false),
+    skip: () => resume(true),
     clear() {
+      stalled = false;
       epoch += 1;
       pending = [];
+      ports.onPendingChange?.(0);
       awaitedRunId = null;
     },
+    // A run observed on mount can have deferred links without a local
+    // batch. Once a new start owns the queue, ignore the older run.
+    acceptsCancellation: runId => !starting && !stalled
+      && (awaitedRunId === null || awaitedRunId === runId),
     isStarting: () => starting,
     pendingVideos
   };

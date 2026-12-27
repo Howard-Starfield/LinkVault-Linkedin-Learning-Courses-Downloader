@@ -39,7 +39,9 @@ use crate::app::managed_process::{helper_identity, TransientWorkItem};
 use crate::app::safe_output_filesystem::resume::{
     resumable_staging_name, ORPHAN_MIN_AGE, STAGING_DIR_NAME,
 };
-use crate::app::safe_output_filesystem::{validate_output_root, ValidatedOutputRoot};
+use crate::app::safe_output_filesystem::{
+    validate_output_root, validate_output_root_for_read, StableIdentity, ValidatedOutputRoot,
+};
 use crate::providers::youtube::commands::{helper_status_response, opaque_id};
 use crate::providers::youtube::error::YouTubeError;
 use crate::providers::youtube::helper::helper_kind;
@@ -52,7 +54,7 @@ use crate::workflow::domain::state::RunState;
 use crate::workflow::domain::types::RunRecord;
 use crate::workflow::WorkflowRuntime;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -307,29 +309,59 @@ pub fn present_staging_bytes(root: &Path, occurrence_id: &str, fingerprint: &str
         .fold(0u64, u64::saturating_add)
 }
 
-/// Staging directory names that non-terminal runs still reference, grouped by
-/// normalized output root.
-pub fn referenced_staging_names(runs: &[RunRecord]) -> BTreeMap<String, HashSet<String>> {
-    let mut referenced: BTreeMap<String, HashSet<String>> = BTreeMap::new();
-    for run in runs.iter().filter(|run| !run.state.is_terminal()) {
-        let entry = referenced.entry(normalize_root(&run.output_root)).or_default();
-        if let Ok(request) = serde_json::from_str::<YoutubeDurableRequest>(&run.request_json) {
+/// The same directory can have multiple spellings (notably Windows 8.3
+/// aliases). A text key is only a cache for once-per-path validation.
+#[derive(Default)]
+struct StagingOwners {
+    names: HashMap<StableIdentity, HashSet<String>>,
+    unknown: HashSet<StableIdentity>,
+    // Offline drives may alias an accessible root. Protect their item names
+    // everywhere until their identity can be established.
+    unresolved: HashSet<String>,
+}
+
+fn output_identity(path: &str) -> Option<StableIdentity> {
+    validate_output_root_for_read(Path::new(path)).ok()?.directory_identity().ok()
+}
+
+impl StagingOwners {
+    fn collect<'a>(runs: impl Iterator<Item = &'a RunRecord>) -> Option<Self> {
+        let mut owners = Self::default();
+        let mut identities = HashMap::new();
+        for run in runs.filter(|run| !run.state.is_terminal()) {
+            let identity = *identities
+                .entry(run.output_root.as_str())
+                .or_insert_with(|| output_identity(&run.output_root));
+            let request = serde_json::from_str::<YoutubeDurableRequest>(&run.request_json)
+                .ok()
+                .filter(|request| !request.work_items.is_empty());
+            let Some(request) = request else {
+                // An unreadable owner with no resolvable root blocks this sweep.
+                owners.unknown.insert(identity?);
+                continue;
+            };
+            let names = match identity {
+                Some(key) => owners.names.entry(key).or_default(),
+                None => &mut owners.unresolved,
+            };
             for item in &request.work_items {
-                entry.insert(resumable_staging_name(
+                names.insert(resumable_staging_name(
                     &item.occurrence_id,
                     &item.artifact_fingerprint,
                 ));
             }
         }
+        Some(owners)
     }
-    referenced
-}
 
-pub fn normalize_root(root: &str) -> String {
-    root.trim()
-        .trim_end_matches(['\\', '/'])
-        .replace('/', "\\")
-        .to_lowercase()
+    fn protected(&mut self, key: StableIdentity) -> Option<&HashSet<String>> {
+        if self.unknown.contains(&key) {
+            return None;
+        }
+        let names = self.names.entry(key).or_default();
+        names.extend(self.unresolved.iter().cloned());
+        Some(names)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -835,22 +867,16 @@ pub fn discard_paused_run_staging(run: &RunRecord, shared: &HashSet<String>) {
     discard_run_staging(&root, &request.work_items, shared);
 }
 
-/// Staging directory names, under `root`, that unfinished runs other than
-/// `run_id` still reference.
+/// A failed read must never grant permission to discard partial downloads.
 pub fn staging_shared_with_others(
     runtime: &WorkflowRuntime,
     run_id: &str,
     root: &str,
-) -> HashSet<String> {
-    let others = runtime
-        .list_youtube_nonterminal_runs()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|other| other.id != run_id)
-        .collect::<Vec<_>>();
-    referenced_staging_names(&others)
-        .remove(&normalize_root(root))
-        .unwrap_or_default()
+) -> Option<HashSet<String>> {
+    let key = output_identity(root)?;
+    let runs = runtime.list_youtube_nonterminal_runs().ok()?;
+    let mut owners = StagingOwners::collect(runs.iter().filter(|run| run.id != run_id))?;
+    owners.protected(key).cloned()
 }
 
 /// Startup sweep of abandoned staging under every known output root.
@@ -867,46 +893,49 @@ pub fn sweep_orphans_at(
 ) -> usize {
     // References come from every unfinished run, not from the bounded
     // history list: an old paused run must keep its partial files.
+    let admissions = runtime.youtube_admissions();
     let Ok(unfinished) = runtime.list_youtube_nonterminal_runs() else {
         return 0;
     };
     let history = runtime.list_youtube_runs(1000).unwrap_or_default();
-    let referenced = referenced_staging_names(&unfinished);
-    let mut roots: BTreeMap<String, String> = BTreeMap::new();
-    for root in unfinished
-        .iter()
-        .chain(history.iter())
-        .map(|run| run.output_root.as_str())
-        .chain(extra_roots.iter().map(String::as_str))
-    {
-        if !root.trim().is_empty() {
-            roots
-                .entry(normalize_root(root))
-                .or_insert_with(|| root.trim().to_string());
+    let Some(mut referenced) = StagingOwners::collect(unfinished.iter()) else {
+        return 0;
+    };
+    let mut roots: BTreeMap<&str, Vec<&RunRecord>> = BTreeMap::new();
+    for run in unfinished.iter().chain(history.iter()) {
+        let cancelled = roots.entry(&run.output_root).or_default();
+        if run.state == RunState::Cancelled {
+            cancelled.push(run);
         }
     }
-    // A cancelled run's partial files are garbage whatever their age (the
-    // cancel may have been cut short by a restart).
-    // Never one that an unfinished run references: names are deterministic,
-    // so an old cancelled run and a newer paused run can share a directory.
-    for run in history
-        .iter()
-        .filter(|run| run.state == RunState::Cancelled)
-    {
-        let keep = referenced
-            .get(&normalize_root(&run.output_root))
-            .cloned()
-            .unwrap_or_default();
-        discard_paused_run_staging(run, &keep);
+    for path in extra_roots {
+        roots.entry(path).or_default();
     }
     let mut removed = 0;
-    for (key, root_path) in roots {
-        let Ok(root) = validate_output_root(Path::new(&root_path)) else {
+    let mut swept = HashSet::new();
+    for (path, cancelled) in roots {
+        let Ok(root) = validate_output_root(Path::new(path)) else {
             continue;
         };
-        let keep = referenced.get(&key).cloned().unwrap_or_default();
-        if let Ok(report) = root.sweep_orphan_staging(&keep, now, ORPHAN_MIN_AGE) {
-            removed += report.removed.len();
+        let Ok(key) = root.directory_identity() else { continue };
+        let Some(keep) = referenced.protected(key) else { continue };
+        // Reuse the guarded root whose identity we just checked. Cancelled
+        // records may exist under several aliases even if we sweep only once.
+        for run in cancelled {
+            let Ok(request) = serde_json::from_str::<YoutubeDurableRequest>(&run.request_json) else {
+                continue;
+            };
+            let Some(_guard) = runtime.guard_youtube_cleanup(admissions) else {
+                return removed;
+            };
+            discard_run_staging(&root, &request.work_items, keep);
+        }
+        if swept.insert(key) {
+            if let Ok(report) = root.sweep_orphan_staging(keep, now, ORPHAN_MIN_AGE, || {
+                runtime.guard_youtube_cleanup(admissions)
+            }) {
+                removed += report.removed.len();
+            }
         }
     }
     removed
