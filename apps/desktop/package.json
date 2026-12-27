@@ -58,8 +58,8 @@
   "dependencies": {
     "@tabler/icons-react": "^3.24.0",
     "@tanstack/react-virtual": "^3.14.8",
-    "@tauri-apps/api": "^2.0.0",
-    "@tauri-apps/plugin-dialog": "2.7.1",
+    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/plugin-dialog": "2.9.0",
     "@tauri-apps/plugin-opener": "2.5.0",
     "@tiptap/core": "3.31.4",
     "@tiptap/extension-list": "3.31.4",
@@ -74,7 +74,7 @@
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.0.0",
-    "@tauri-apps/cli": "^2.0.0",
+    "@tauri-apps/cli": "^2.13.1",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "^6.0.2",

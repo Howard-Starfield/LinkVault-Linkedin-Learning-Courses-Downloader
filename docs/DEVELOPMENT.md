@@ -5,7 +5,7 @@
 ## Requirements
 
 - Node.js with npm (Node 20.19+ or 22.12+ recommended)
-- Rust toolchain (MSRV **1.89.0**)
+- Rust toolchain (MSRV **1.94.1**)
 - Microsoft C++ Build Tools or Visual Studio Build Tools
 - Microsoft WebView2 Runtime
 
@@ -23,6 +23,7 @@
 | [docs/architecture/README.md](architecture/README.md) | Architecture source of truth (ADRs, ownership, layout) |
 | [CONTRIBUTING.md](../CONTRIBUTING.md) | Setup, verify commands, PR expectations |
 | [SECURITY.md](../SECURITY.md) | Vulnerability reporting and supported versions |
+| [YouTube history and captions](performance/youtube-history-and-captions.md) | Dependency decisions, schema 14 rollback and paired benchmarks |
 | [CHANGELOG.md](../CHANGELOG.md) | Release notes |
 | [AGENTS.md](../AGENTS.md) | Contributor and coding-agent invariants |
 | [CODE_OF_CONDUCT.md](../CODE_OF_CONDUCT.md) | Community standards |
