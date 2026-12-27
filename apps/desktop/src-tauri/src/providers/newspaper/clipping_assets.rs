@@ -124,7 +124,7 @@ impl ClippingAssetLayout {
         clipping_id: &str,
     ) -> Result<String, ClippingError> {
         if !validate_clipping_id(clipping_id)
-            || chrono::NaiveDate::parse_from_str(publication_date, "%Y-%m-%d").is_err()
+            || jiff::civil::Date::strptime("%Y-%m-%d", publication_date).is_err()
         {
             return Err(ClippingError::new(ClippingErrorCode::AssetPathInvalid));
         }

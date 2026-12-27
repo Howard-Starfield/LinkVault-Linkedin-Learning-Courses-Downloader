@@ -1,4 +1,4 @@
-use chrono::NaiveDate;
+use jiff::{civil::Date, ToSpan};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -37,12 +37,12 @@ impl PublicationSchedule {
         }
     }
 
-    pub fn accepts(self, date: NaiveDate) -> bool {
-        use chrono::{Datelike, Weekday};
+    pub fn accepts(self, date: Date) -> bool {
+        use jiff::civil::Weekday;
 
         match self {
             Self::Daily | Self::AdHoc => true,
-            Self::WeeklySunday => date.weekday() == Weekday::Sun,
+            Self::WeeklySunday => date.weekday() == Weekday::Sunday,
         }
     }
 }
@@ -56,7 +56,7 @@ pub struct NewspaperEdition {
     pub kind: EditionKind,
     pub schedule: PublicationSchedule,
     pub source_url: String,
-    pub publication_date: Option<NaiveDate>,
+    pub publication_date: Option<Date>,
     pub discovered: bool,
 }
 
@@ -96,6 +96,8 @@ pub const fn default_schedule_date_mode() -> DateMode {
 pub enum DateExpansionError {
     #[error("end date is required for a custom range")]
     MissingEndDate,
+    #[error("date is outside the supported range")]
+    OutOfRange,
     #[error("end date must not precede start date")]
     ReversedRange,
     #[error("custom date range must not exceed 31 days")]
@@ -104,28 +106,28 @@ pub enum DateExpansionError {
 
 pub fn expand_dates(
     mode: DateMode,
-    start: NaiveDate,
-    end: Option<NaiveDate>,
-) -> Result<Vec<NaiveDate>, DateExpansionError> {
+    start: Date,
+    end: Option<Date>,
+) -> Result<Vec<Date>, DateExpansionError> {
     let end = match mode {
         DateMode::Single | DateMode::Last7Days => start,
         DateMode::Custom => end.ok_or(DateExpansionError::MissingEndDate)?,
     };
     let start = match mode {
-        DateMode::Last7Days => start - chrono::Duration::days(6),
+        DateMode::Last7Days => start.checked_sub(6.days()).map_err(|_| DateExpansionError::OutOfRange)?,
         _ => start,
     };
 
     if end < start {
         return Err(DateExpansionError::ReversedRange);
     }
-    let day_count = (end - start).num_days() + 1;
+    let day_count = start.duration_until(end).as_secs() / 86_400 + 1;
     if matches!(mode, DateMode::Custom) && day_count > 31 {
         return Err(DateExpansionError::RangeTooLong);
     }
 
     Ok((0..day_count)
-        .map(|offset| start + chrono::Duration::days(offset))
+        .map(|offset| start + offset.days())
         .collect())
 }
 
@@ -420,8 +422,20 @@ pub enum RecoverSnapshotRootStatus {
 mod tests {
     use super::*;
 
-    fn date(value: &str) -> NaiveDate {
-        NaiveDate::parse_from_str(value, "%Y-%m-%d").unwrap()
+    fn date(value: &str) -> Date {
+        Date::strptime("%Y-%m-%d", value).unwrap()
+    }
+
+    #[test]
+    fn publication_dates_round_trip_and_reject_out_of_range_windows() {
+        let leap = date("2024-02-29");
+        assert_eq!(serde_json::to_string(&leap).unwrap(), r#""2024-02-29""#);
+        assert_eq!(serde_json::from_str::<Date>(r#""2024-02-29""#).unwrap(), leap);
+        assert!(Date::strptime("%Y-%m-%d", "2025-02-29").is_err());
+        assert_eq!(
+            expand_dates(DateMode::Last7Days, Date::MIN, None),
+            Err(DateExpansionError::OutOfRange)
+        );
     }
 
     #[test]

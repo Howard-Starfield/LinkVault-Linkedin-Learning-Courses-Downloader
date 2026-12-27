@@ -3837,7 +3837,7 @@ mod tests {
     #[test]
     fn immediate_queue_processing_leaves_future_scheduled_jobs_untouched() {
         let (_dir, runtime, connection) = workflow_harness();
-        let created_at = chrono::Utc::now().timestamp();
+        let created_at = jiff::Timestamp::now().as_second();
         let scheduled_response = queue_download_jobs(
             &runtime,
             &connection,

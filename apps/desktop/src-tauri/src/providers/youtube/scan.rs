@@ -8,7 +8,7 @@ use crate::providers::youtube::models::{
 use crate::providers::youtube::transcript_inspection::{
     into_plan_inspection, tracks_from_scan_metadata, TranscriptInspectionResult,
 };
-use chrono::{Duration as ChronoDuration, Utc};
+use jiff::Timestamp;
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -46,7 +46,7 @@ impl YouTubeScanPlan {
     pub fn extend_expiry(&mut self, now: Instant) {
         self.expires_at = now + PLAN_TTL;
         self.response.expires_at =
-            (Utc::now() + ChronoDuration::seconds(PLAN_TTL.as_secs() as i64)).to_rfc3339();
+            (Timestamp::now() + PLAN_TTL).to_string();
     }
 
     /// Whether the scan is recent enough to start a download without
@@ -399,7 +399,7 @@ pub(crate) fn parse_scan_plan(
     let scan_plan_id = opaque_id("plan");
     let response = ScanYouTubeSourceResponse {
         scan_plan_id,
-        expires_at: (Utc::now() + ChronoDuration::seconds(PLAN_TTL.as_secs() as i64)).to_rfc3339(),
+        expires_at: (Timestamp::now() + PLAN_TTL).to_string(),
         kind: source.kind.clone(),
         title,
         source_id: source

@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use chrono::{NaiveDate, Utc};
+use jiff::{civil::Date, Timestamp};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::{
@@ -148,7 +148,7 @@ fn create_with_origin(
         ));
     }
 
-    let now = Utc::now().timestamp();
+    let now = Timestamp::now().as_second();
     let batch_id = naming::unique_id("newspaper-batch");
     let scheduled = request.scheduled_at.filter(|timestamp| *timestamp > now);
     let batch_status = if scheduled.is_some() {
@@ -214,7 +214,7 @@ fn create_with_origin(
             .publication_date
             .map(|value| value.to_string())
             .unwrap_or_default();
-        let valid_dates: Vec<NaiveDate> = if edition.kind == EditionKind::Special {
+        let valid_dates: Vec<Date> = if edition.kind == EditionKind::Special {
             edition.publication_date.into_iter().collect()
         } else {
             dates
@@ -224,7 +224,7 @@ fn create_with_origin(
                 .collect()
         };
         for date in valid_dates {
-            let date_string = date.format("%Y-%m-%d").to_string();
+            let date_string = date.to_string();
             let job_id = naming::unique_id("newspaper-job");
             let output_dir = Path::new(&request.destination)
                 .join(naming::sanitize_segment(&format!(
@@ -504,7 +504,7 @@ pub(super) fn pause(writer: &DatabaseWriter, batch_id: &str, paused: bool) -> Re
                     params![
                         batch_id,
                         if paused { "paused" } else { "queued" },
-                        Utc::now().timestamp()
+                        Timestamp::now().as_second()
                     ],
                 )?;
                 Ok(())
@@ -516,7 +516,7 @@ pub(super) fn pause(writer: &DatabaseWriter, batch_id: &str, paused: bool) -> Re
 pub(super) fn cancel(writer: &DatabaseWriter, batch_id: &str) -> Result<(), String> {
     let batch_id = batch_id.to_string();
     writer.execute(DatabaseWriteContext { operation: "cancel_newspaper_batch", provider: DatabaseProvider::Newspaper, workflow_id: Some(batch_id.clone()) }, move |connection| {
-        let now = Utc::now().timestamp();
+        let now = Timestamp::now().as_second();
         let tx = connection.transaction()?;
         tx.execute("UPDATE newspaper_batches SET status = 'cancelled', updated_at = ?2 WHERE id = ?1", params![batch_id, now])?;
         tx.execute("UPDATE newspaper_jobs SET status = 'cancelled', updated_at = ?2 WHERE batch_id = ?1 AND status IN ('queued', 'active', 'optimizing')", params![batch_id, now])?;
@@ -544,8 +544,8 @@ pub(super) fn validate_request(request: &CreateNewspaperBatchRequest) -> Result<
     Ok(())
 }
 
-pub(super) fn parse_date(value: &str) -> Result<NaiveDate, String> {
-    NaiveDate::parse_from_str(value, "%Y-%m-%d")
+pub(super) fn parse_date(value: &str) -> Result<Date, String> {
+    Date::strptime("%Y-%m-%d", value)
         .map_err(|_| format!("Invalid publication date: {value}"))
 }
 
@@ -583,7 +583,7 @@ pub(super) fn finish_if_terminal(connection: &Connection, batch_id: &str) -> Res
             params![
                 batch_id,
                 if warnings > 0 { "completed_with_warnings" } else { "completed" },
-                Utc::now().timestamp()
+                Timestamp::now().as_second()
             ],
         ).map_err(|error| error.to_string())?;
     }

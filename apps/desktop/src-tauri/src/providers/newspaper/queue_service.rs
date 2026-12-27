@@ -8,7 +8,7 @@ use std::{
     },
 };
 
-use chrono::{Local, NaiveDate, Utc};
+use jiff::{civil::Date, Timestamp, Zoned};
 use rusqlite::{params, Connection, OptionalExtension};
 use tauri::Manager;
 use url::Url;
@@ -70,7 +70,7 @@ pub(super) async fn process_queue(
             .await?;
             break;
         };
-        if scheduled_at.is_some_and(|scheduled| scheduled < Utc::now().timestamp()) {
+        if scheduled_at.is_some_and(|scheduled| scheduled < Timestamp::now().as_second()) {
             let db_path = db_path.to_path_buf();
             let batch_id = job.batch_id.clone();
             let job_id = job.id.clone();
@@ -83,7 +83,7 @@ pub(super) async fn process_queue(
                      (batch_id, job_id, event_type, message, created_at)
                      VALUES (?1, ?2, 'overdue_start',
                              'Scheduled batch started after its requested time.', ?3)",
-                        params![batch_id, job_id, Utc::now().timestamp()],
+                        params![batch_id, job_id, Timestamp::now().as_second()],
                     )
                     .map_err(|error| error.to_string())?;
                 Ok(())
@@ -148,7 +148,7 @@ pub(crate) async fn process_job(
     mut job: NewspaperJob,
     cancelled: &Arc<AtomicBool>,
 ) -> Result<NewspaperJob, String> {
-    let now = Utc::now().timestamp();
+    let now = Timestamp::now().as_second();
     let activated = {
         let writer = writer.clone();
         let job_id = job.id.clone();
@@ -351,7 +351,7 @@ fn upsert_job_pages(
     transaction
         .execute(
             "UPDATE newspaper_jobs SET page_count = ?2, updated_at = ?3 WHERE id = ?1",
-            params![job.id, pages.len() as i64, Utc::now().timestamp()],
+            params![job.id, pages.len() as i64, Timestamp::now().as_second()],
         )
         .map_err(|error| error.to_string())?;
     for page in pages {
@@ -381,7 +381,7 @@ fn upsert_job_pages(
                     page.name,
                     source_url.as_str(),
                     destination.to_string_lossy(),
-                    Utc::now().timestamp(),
+                    Timestamp::now().as_second(),
                 ],
             )
             .map_err(|error| error.to_string())?;
@@ -439,7 +439,7 @@ fn persist_page_download(
                         downloaded.checksum_sha256,
                         downloaded.width,
                         downloaded.height,
-                        Utc::now().timestamp(),
+                        Timestamp::now().as_second(),
                     ],
                 )
                 .map_err(|error| error.to_string())?;
@@ -458,7 +458,7 @@ fn persist_page_download(
                         job.id,
                         page.pageno,
                         error.to_string(),
-                        Utc::now().timestamp()
+                        Timestamp::now().as_second()
                     ],
                 )
                 .map_err(|sql_error| sql_error.to_string())?;
@@ -470,7 +470,7 @@ fn persist_page_download(
 
 fn finalize_processed_job(db_path: &Path, mut job: NewspaperJob) -> Result<NewspaperJob, String> {
     let connection = crate::cache::open_runtime(db_path).map_err(|error| error.to_string())?;
-    let completion = storage::finalize_job(&connection, &job.id, Utc::now().timestamp())
+    let completion = storage::finalize_job(&connection, &job.id, Timestamp::now().as_second())
         .map_err(|error| error.to_string())?;
     job.status = completion.status;
     job.page_count = completion.page_count as u32;
@@ -483,7 +483,7 @@ fn finalize_processed_job(db_path: &Path, mut job: NewspaperJob) -> Result<Newsp
 pub(super) fn next_due_job(
     connection: &Connection,
 ) -> Result<Option<(NewspaperJob, u32, Option<i64>)>, String> {
-    let now = Utc::now().timestamp();
+    let now = Timestamp::now().as_second();
     connection
         .query_row(
             "SELECT j.id, j.batch_id, j.edition_code, e.name_zh, j.publication_date,
@@ -518,7 +518,7 @@ pub(super) fn update_job_terminal(
     warning: Option<&str>,
 ) -> Result<(), String> {
     let connection = crate::cache::open_runtime(db_path).map_err(|error| error.to_string())?;
-    let now = Utc::now().timestamp();
+    let now = Timestamp::now().as_second();
     let completed_at = if matches!(status, "completed" | "partial") {
         Some(now)
     } else {
@@ -585,7 +585,7 @@ fn interrupted_state_on_connection(
         } else {
             ("pending", "queued")
         };
-    let now = Utc::now().timestamp();
+    let now = Timestamp::now().as_second();
     connection.execute(
         "UPDATE newspaper_pages
              SET status = ?2, error = NULL, updated_at = ?3
@@ -600,8 +600,8 @@ fn interrupted_state_on_connection(
 }
 
 pub(super) fn publication_is_today_or_future(publication_date: &str) -> bool {
-    NaiveDate::parse_from_str(publication_date, "%Y-%m-%d")
-        .map(|date| date >= Local::now().date_naive())
+    Date::strptime("%Y-%m-%d", publication_date)
+        .map(|date| date >= Zoned::now().date())
         .unwrap_or(false)
 }
 
@@ -612,7 +612,7 @@ pub(super) fn schedule_release_retry(
 ) -> Result<(), String> {
     const RETRY_SECONDS: i64 = 30 * 60;
     let connection = crate::cache::open_runtime(db_path).map_err(|error| error.to_string())?;
-    let now = Utc::now().timestamp();
+    let now = Timestamp::now().as_second();
     let retry_at = now + RETRY_SECONDS;
     let warning = format!("{reason} Retrying automatically in 30 minutes.");
     connection
@@ -713,14 +713,14 @@ pub(super) fn refresh_job_progress(connection: &Connection, job_id: &str) -> Res
                  ), 0),
                  updated_at = ?2
              WHERE id = ?1",
-            params![job_id, Utc::now().timestamp()],
+            params![job_id, Timestamp::now().as_second()],
         )
         .map_err(|error| error.to_string())?;
     Ok(())
 }
 
 pub(super) fn mark_retry_waiting_batches_scheduled(connection: &Connection) -> Result<(), String> {
-    let now = Utc::now().timestamp();
+    let now = Timestamp::now().as_second();
     connection
         .execute(
             "UPDATE newspaper_batches

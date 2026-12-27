@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use chrono::{NaiveDate, Utc};
+use jiff::{civil::Date, Timestamp};
 use rusqlite::{params, Connection};
 
 use super::models::{EditionKind, NewspaperEdition, PublicationSchedule};
@@ -53,7 +53,7 @@ pub(super) async fn refresh(db_path: &Path) -> Result<Vec<NewspaperEdition>, Str
                     edition.name_zh,
                     edition.name_en,
                     edition.source_url,
-                    Utc::now().timestamp()
+                    Timestamp::now().as_second()
                 ],
             )
             .map_err(|error| error.to_string())?;
@@ -96,7 +96,7 @@ pub(super) fn list_with_connection(
                 },
                 source_url: row.get(5)?,
                 publication_date: publication_date
-                    .and_then(|value| NaiveDate::parse_from_str(&value, "%Y-%m-%d").ok()),
+                    .and_then(|value| Date::strptime("%Y-%m-%d", &value).ok()),
                 discovered: row.get(7)?,
             })
         })

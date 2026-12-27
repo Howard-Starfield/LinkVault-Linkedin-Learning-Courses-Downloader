@@ -129,7 +129,7 @@ impl ResumeLedger for WorkflowRuntime {
             run_id.to_string(),
             item_key.to_string(),
             bytes,
-            chrono::Utc::now().timestamp(),
+            jiff::Timestamp::now().as_second(),
         );
     }
 }

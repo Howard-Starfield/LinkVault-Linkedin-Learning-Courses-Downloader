@@ -7,7 +7,7 @@ use std::{
     },
 };
 
-use chrono::Utc;
+use jiff::Timestamp;
 use image::GenericImageView;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
@@ -392,7 +392,7 @@ fn generate_thumbnail(
             THUMBNAIL_WIDTH,
             THUMBNAIL_HEIGHT,
             encoded.len() as u64,
-            Utc::now().timestamp(),
+            Timestamp::now().as_second(),
         ],
     ) {
         let _ = std::fs::remove_file(&final_path);
