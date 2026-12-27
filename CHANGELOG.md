@@ -4,6 +4,8 @@
 
 ### YouTube
 
+- Quitting during a resumable download keeps completed videos and partial files. After restarting, choose **Continue** if the download is waiting for you.
+- Fixed cases where starting a batch twice could create duplicate downloads, a failed start could appear active, or a cancelled batch could stay queued.
 - Paste more links while a download runs. LinkedVault processes them in order, even if you switch tabs. Keep the app open until the queue finishes. **Cancel** stops the active download and clears the links waiting behind it.
 - If a scan or download fails to start, retry it, skip the link or batch, or clear the queue. If LinkedVault loses the confirmation, **Retry** checks for the existing download before starting another.
 - Videos can download even when captions are unavailable. LinkedVault checks up to two videos for captions at a time and reuses completed checks when you retry the same scan.
@@ -12,6 +14,7 @@
 
 ### Desktop and updates
 
+- You can quit LinkedVault while a LinkedIn Learning download is active or paused. After restarting, open **Failed** and choose **Retry** for the interrupted course. Closing the window to the tray keeps the download paused.
 - When you’re signed out of LinkedIn Learning, the empty queue links directly to the setup guide.
 - Provider screens load on demand, and the World Journal library loads thumbnails only for visible rows.
 - If the clocks skip a scheduled World Journal download time, the download runs at the first valid minute afterward. If the time occurs twice, the schedule runs only on the first occurrence.

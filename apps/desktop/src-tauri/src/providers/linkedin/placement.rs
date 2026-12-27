@@ -505,14 +505,14 @@ mod tests {
                 assert_eq!(path_slug.as_str(), "zeta-cert");
                 assert_eq!(layout_name.as_str(), "Zeta Certificate");
             }
-            other => panic!("expected first-path certificate home, got {other:?}"),
+            _ => panic!("expected first-path certificate home"),
         }
         match certificate_home(&batch, "only-a") {
             CourseHome::Certificate {
                 path: Some(path_slug),
                 ..
             } => assert_eq!(path_slug.as_str(), "alpha-cert"),
-            other => panic!("expected alpha home, got {other:?}"),
+            _ => panic!("expected alpha home"),
         }
         assert_eq!(batch.homes.len(), 3);
     }
@@ -552,7 +552,7 @@ mod tests {
                 assert_eq!(path_slug.as_str(), "second-cert");
                 assert_eq!(layout_name.as_str(), "Second Certificate");
             }
-            other => panic!("expected new member under second path, got {other:?}"),
+            _ => panic!("expected new member under second path"),
         }
     }
 
@@ -693,7 +693,7 @@ mod tests {
             CourseHome::Certificate { layout_name, .. } => {
                 assert_eq!(layout_name.as_str(), "Original Certificate");
             }
-            other => panic!("expected frozen layout name, got {other:?}"),
+            _ => panic!("expected frozen layout name"),
         }
     }
 }
