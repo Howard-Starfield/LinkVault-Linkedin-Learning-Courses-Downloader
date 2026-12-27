@@ -1,19 +1,31 @@
 # Changelog
 
-## Unreleased
+## 0.2.31 - Unreleased
 
-### 0.2.31 candidate
+### YouTube
 
-- YouTube downloads can proceed without captions when none are available. Links pasted during a download stay in the queue.
-- Windows helper tools can run in writable folders that grant Modify access without granting permission to delete arbitrary children. This fixes a misleading “application data directory is not writable” error on some secondary drives.
-- Download history opens faster, particularly on later pages. Uncached caption checks can run two at a time. Cancelling stops both helpers, and retries reuse completed checks.
-- The LinkedIn empty queue now links to the setup guide. Provider screens load on demand, and the newspaper reader keeps fewer off-screen images in memory.
-- Newspaper schedules skip missing minutes when clocks move forward and use the first occurrence of a repeated hour.
-- Updated the Windows runtime and tightened file handling. A failed update installation can be retried.
+- Paste more links while a download runs. LinkedVault processes them in order, even if you switch tabs. Keep the app open until the queue finishes. **Cancel** stops the active download and clears the links waiting behind it.
+- If a scan or download fails to start, retry it, skip the link or batch, or clear the queue. If LinkedVault loses the confirmation, **Retry** checks for the existing download before starting another.
+- Videos can download even when captions are unavailable. LinkedVault checks up to two videos for captions at a time and reuses completed checks when you retry the same scan.
+- Large playlists render fewer rows at once, and download history opens faster when you browse older entries.
+- Cleanup leaves partial files in place if LinkedVault cannot confirm which download owns them.
 
-**Database compatibility.** The first launch upgrades the library from schema 13 to 14 and creates a pre-migration backup in `LinkVaultData`. Older versions cannot open schema 14. To roll back, close LinkedVault, preserve the entire current data folder, and restore the pre-migration database in a clean data folder with the previous version. Changes since the backup will be absent from the restored library.
+### Desktop and updates
 
-See the [code signing policy](CODE_SIGNING.md) and [privacy policy](PRIVACY.md).
+- When you’re signed out of LinkedIn Learning, the empty queue links directly to the setup guide.
+- Provider screens load on demand, and the World Journal library loads thumbnails only for visible rows.
+- If the clocks skip a scheduled World Journal download time, the download runs at the first valid minute afterward. If the time occurs twice, the schedule runs only on the first occurrence.
+- Fixed a misleading “application data directory is not writable” error on some Windows drives. YouTube helpers now work with standard **Modify** permissions.
+- You can retry a failed update installation without checking for updates again. The release workflow now verifies that the uploaded installer matches the Windows build and has a valid updater signature.
+- Building LinkedVault from source now requires Rust 1.94.0 or later.
+
+### Upgrading from 0.2.30
+
+On first launch, LinkedVault backs up your database in `LinkVaultData` before upgrading it from schema 13 to 14. Version 0.2.30 cannot open the upgraded database.
+
+**To roll back**, close LinkedVault and keep a copy of the entire `LinkVaultData` folder. Copy the matching `linkvault.sqlite3.pre-migration-v13-to-v14-*.bak` backup into a clean `LinkVaultData` folder and rename the copy to `linkvault.sqlite3` before starting 0.2.30. Changes made after the backup won’t appear in the restored library.
+
+[Code signing policy](CODE_SIGNING.md) · [Privacy policy](PRIVACY.md)
 
 ## 0.2.30 - 2026-10-13
 
