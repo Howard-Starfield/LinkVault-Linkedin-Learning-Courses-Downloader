@@ -5,6 +5,7 @@
 ### 0.2.31 candidate
 
 - YouTube downloads can proceed without captions when none are available. Links pasted during a download stay in the queue.
+- Windows helper tools can run in writable folders that grant Modify access without granting permission to delete arbitrary children. This fixes a misleading “application data directory is not writable” error on some secondary drives.
 - Download history opens faster, particularly on later pages. Uncached caption checks can run two at a time. Cancelling stops both helpers, and retries reuse completed checks.
 - The LinkedIn empty queue now links to the setup guide. Provider screens load on demand, and the newspaper reader keeps fewer off-screen images in memory.
 - Newspaper schedules skip missing minutes when clocks move forward and use the first occurrence of a repeated hour.
