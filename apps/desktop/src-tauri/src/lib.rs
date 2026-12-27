@@ -305,7 +305,6 @@ pub fn run() {
 
                 let _tray = tauri::tray::TrayIconBuilder::with_id("linkvault-main-tray")
                     .icon(taskbar_icon)
-                    .icon_as_template(false)
                     .tooltip("LinkedVault")
                     .menu(&tray_menu)
                     .show_menu_on_left_click(false)

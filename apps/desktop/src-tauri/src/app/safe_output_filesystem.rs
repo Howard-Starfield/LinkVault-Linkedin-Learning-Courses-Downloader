@@ -14,9 +14,7 @@ use std::sync::{
 };
 #[cfg(windows)]
 use std::thread;
-#[cfg(windows)]
-use std::time::Duration;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 pub mod resume;
@@ -3329,9 +3327,16 @@ mod tests {
         fs::create_dir(attempt.path().join("nested")).unwrap();
         let outside = temp.path().join("outside.txt");
         fs::write(&outside, b"keep").unwrap();
+        let error = root.discard_attempt_lease(attempt).unwrap_err();
+        #[cfg(windows)]
         assert!(matches!(
-            root.discard_attempt_lease(attempt),
-            Err(SafeOutputError::OutputAttemptCleanupPermanentUnproven { .. })
+            error,
+            SafeOutputError::OutputAttemptCleanupPermanentUnproven { .. }
+        ));
+        #[cfg(not(windows))]
+        assert!(matches!(
+            error,
+            SafeOutputError::UnsafeDescendant { path } if path == attempt_path.join("nested")
         ));
         assert!(attempt_path.exists());
         assert_eq!(fs::read(outside).unwrap(), b"keep");
