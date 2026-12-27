@@ -2236,6 +2236,11 @@ export default function App() {
         </div>
         <div className="lv-sidebar-brand border-b border-sidebar-border">
           <div className="lv-brand-logo" aria-label="LinkedVault">
+            <svg className="lv-archive-mark" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+              <path d="M3 6h5v17H3zM10 3h5v20h-5z" fill="currentColor" />
+              <path d="M17 7l5-1 4 16-5 1z" fill="currentColor" opacity=".72" />
+              <path d="M4 17h3m4-9h3m6 5 3-.8" stroke="var(--sidebar-bg)" strokeWidth="1.6" />
+            </svg>
             <span className="lv-brand-wordmark">LinkedVault</span>
           </div>
           <h1 className="sr-only">LinkedVault</h1>
@@ -2884,7 +2889,10 @@ export default function App() {
                   parsedRefs={queueSection === "queue" ? parsedPaste.refs : []}
                   hasPersistedJobs={queuedJobs.length > 0}
                   emptyTitle={queueSection === "queue" ? "No active downloads" : `No ${queueSection} downloads`}
-                  emptyDescription=""
+                  emptyDescription={queueSection === "completed" ? "Finished courses appear here. Open Download history to browse your archive." :
+                    queueSection === "failed" ? "If a download fails, you can retry it here." :
+                    queueSection === "active" ? "Start a queued course to see its progress here." : undefined}
+                  onOpenGuide={queueSection === "queue" && !hasLinkedInSession && queuedJobs.length === 0 ? () => setIsTokenGuideOpen(true) : undefined}
                   hideColumnHeader
                   onRetry={retryDownloadJob}
                   onCopyUrl={copyQueuedCourseUrl}
@@ -3663,6 +3671,7 @@ function DownloadQueueTable({
   hasPersistedJobs,
   emptyTitle = "No active downloads",
   emptyDescription,
+  onOpenGuide,
   hideColumnHeader = false,
   onRetry,
   onCopyUrl,
@@ -3680,6 +3689,7 @@ function DownloadQueueTable({
   hasPersistedJobs: boolean;
   emptyTitle?: string;
   emptyDescription?: string;
+  onOpenGuide?: () => void;
   hideColumnHeader?: boolean;
   onRetry: (job: QueuedDownloadJob) => void | Promise<void>;
   onCopyUrl: (job: QueuedDownloadJob) => void | Promise<void>;
@@ -3746,6 +3756,17 @@ function DownloadQueueTable({
         parsedRefs.map((learningRef, index) => (
           <ValidatedQueueRow key={`${learningRef.kind}-${index}`} learningRef={learningRef} />
         ))
+      ) : onOpenGuide ? (
+        <div className="lv-setup-prompt">
+          <div>
+            <strong>Set up LinkedIn Learning</strong>
+            <p>Connect your session, paste a course link and choose where to save it.</p>
+          </div>
+          <Button type="button" variant="outline" onClick={onOpenGuide}>
+            <CircleHelp aria-hidden="true" className="h-4 w-4" />
+            Open setup guide
+          </Button>
+        </div>
       ) : (
         <EmptyRow
           title={emptyTitle}
