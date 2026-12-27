@@ -899,7 +899,9 @@ fn fail_interrupted_job(
     timestamp: i64,
     message: &str,
 ) -> CacheResult<()> {
-    let tx = connection.unchecked_transaction()?;
+    // Acquire the write lock before reading the job. A deferred read-to-write
+    // upgrade can return SQLITE_BUSY immediately instead of waiting for the writer.
+    let tx = rusqlite::Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
     transition_job_status(&tx, job_id, "failed", timestamp, Some(message))?;
     tx.execute(
         "UPDATE artifacts SET status = 'failed', updated_at = ?2
@@ -2512,12 +2514,10 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn interruption_rolls_back_job_and_event_if_artifact_update_fails() {
-        let connection = initialized_connection();
-        insert_job(&connection, &sample_job("job", "active", 100)).unwrap();
+    fn insert_interrupted_job_fixture(connection: &Connection) {
+        insert_job(connection, &sample_job("job", "active", 100)).unwrap();
         upsert_artifact(
-            &connection,
+            connection,
             &ArtifactRecord {
                 id: "video".to_string(),
                 job_id: "job".to_string(),
@@ -2530,6 +2530,44 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    #[test]
+    fn persistence_gate_interruption_waits_for_a_concurrent_write() {
+        let directory = tempdir().unwrap();
+        let db_path = directory.path().join("linkvault.sqlite3");
+        let (mut connection, _) = initialize_database(&db_path).unwrap();
+        insert_interrupted_job_fixture(&connection);
+        let writer = DatabaseWriter::start(db_path, DatabaseDiagnostics::default()).unwrap();
+        let lock = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        std::thread::scope(|scope| {
+            let (started, ready) = std::sync::mpsc::channel();
+            let worker = scope.spawn(move || {
+                started.send(()).unwrap();
+                let result =
+                    record_interrupted_job(&writer, "job".into(), 200, "interrupted".into());
+                writer.shutdown().unwrap();
+                result
+            });
+            ready.recv_timeout(Duration::from_secs(3)).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            lock.commit().unwrap();
+            worker.join().unwrap().unwrap();
+        });
+        assert_eq!(
+            get_job(&connection, "job").unwrap().unwrap().status,
+            "failed"
+        );
+        let artifacts = list_artifacts_for_job(&connection, "job").unwrap();
+        assert_eq!(artifacts[0].status, "failed");
+    }
+
+    #[test]
+    fn interruption_rolls_back_job_and_event_if_artifact_update_fails() {
+        let connection = initialized_connection();
+        insert_interrupted_job_fixture(&connection);
         connection
             .execute_batch(
                 "CREATE TEMP TRIGGER fail_artifact BEFORE UPDATE ON artifacts
