@@ -17,11 +17,14 @@ function summarize(scenario, samples) {
 async function prepare(page, token, reason = "close") {
   return page.evaluate(async ({ requestToken, requestReason }) => {
     const started = performance.now();
-    await window.__CLIPPING_NOTE_EXIT_BRIDGE__.emitPrepare({
+    const pending = window.__CLIPPING_NOTE_EXIT_BRIDGE__.emitPrepare({
       token: requestToken,
       reason: requestReason,
       deadlineMs: 15_000
     });
+    // Keep the simulated write in flight until preparation has actually begun.
+    window.__CLIPPING_LIBRARY_TEST__.releaseUpdate?.();
+    await pending;
     const resolution = window.__CLIPPING_NOTE_EXIT_BRIDGE__.resolutions.find(
       (entry) => entry.token === requestToken
     );
@@ -65,13 +68,20 @@ export async function measureClippingNoteDurabilityBrowser(page, title) {
     await title.fill(`Exit dirty latency ${index}`);
   }));
   token += SAMPLE_COUNT;
-  await page.evaluate(() => { window.__CLIPPING_LIBRARY_TEST__.updateDelayMs = 120; });
+  await page.evaluate(() => {
+    window.__CLIPPING_LIBRARY_TEST__.holdUpdate = true;
+    window.__CLIPPING_LIBRARY_TEST__.updateDelayMs = 120;
+  });
   exitLatency.push(await measureExitScenario(page, title, "in-flight", token, async (index) => {
     await title.fill(`Exit in-flight latency ${index}`);
+    await page.waitForFunction(() => typeof window.__CLIPPING_LIBRARY_TEST__.releaseUpdate === "function");
     await page.getByText("Saving…", { exact: true }).waitFor();
   }));
   token += SAMPLE_COUNT;
-  await page.evaluate(() => { window.__CLIPPING_LIBRARY_TEST__.updateDelayMs = 30; });
+  await page.evaluate(() => {
+    window.__CLIPPING_LIBRARY_TEST__.holdUpdate = false;
+    window.__CLIPPING_LIBRARY_TEST__.updateDelayMs = 30;
+  });
   exitLatency.push(await measureExitScenario(page, title, "checkpoint-fallback", token, async (index) => {
     await page.evaluate(() => { window.__CLIPPING_LIBRARY_TEST__.failNext = true; });
     await title.fill(`Exit checkpoint fallback ${index}`);

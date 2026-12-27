@@ -290,12 +290,15 @@ export function NewspaperReader({
 
   useEffect(() => {
     if (loading || pages.length === 0 || initialScrollDoneRef.current) return;
-    initialScrollDoneRef.current = true;
-    requestAnimationFrame(() => virtualizer.scrollToIndex(activeIndexRef.current, {
-      align: "start",
-      behavior: "auto"
-    }));
-  }, [loading, pages.length, virtualizer]);
+    // Keep viewport callbacks gated until we actually scroll. A resize before
+    // the first frame otherwise overwrites the manifest target with page one.
+    const targetIndex = activeIndexRef.current;
+    const frame = requestAnimationFrame(() => {
+      virtualizer.scrollToIndex(targetIndex, { align: "start", behavior: "auto" });
+      initialScrollDoneRef.current = true;
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [loading, pages, virtualizer]);
 
   const flushProgress = useCallback(async () => {
     if (progressTimerRef.current !== null) {

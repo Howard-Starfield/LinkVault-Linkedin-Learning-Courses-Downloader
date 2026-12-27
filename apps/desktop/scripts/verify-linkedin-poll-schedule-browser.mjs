@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
+import { preview } from "vite";
 
-const previewUrl = process.env.LINKVAULT_PREVIEW_URL;
-assert.ok(previewUrl, "Set LINKVAULT_PREVIEW_URL to a running LinkedVault preview.");
-const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL || "chrome", headless: true });
+const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL || "msedge", headless: true });
+let server;
 try {
+  if (!process.env.LINKVAULT_PREVIEW_URL) {
+    server = await preview({ preview: { host: "127.0.0.1", port: 0 } });
+  }
+  const previewUrl = process.env.LINKVAULT_PREVIEW_URL || server.resolvedUrls.local[0] + "?preview=queue";
   for (const scenario of ["idle", "pending-later", "paused"]) {
     const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
     await page.route("**/*", (route) => {
@@ -34,7 +38,9 @@ try {
       window.__pollTimers = new Map();
       window.setTimeout = (callback, delay, ...args) => {
         const id = originalSet(callback, delay, ...args);
-        if (String(callback).includes("tick")) window.__pollTimers.set(id, delay);
+        // Our fixtures schedule 1 minute, 30 minutes or an hour. Production
+        // builds minify function names, so observe long deadlines directly.
+        if (delay >= 15_000) window.__pollTimers.set(id, delay);
         return id;
       };
       window.clearTimeout = (id) => {
@@ -73,5 +79,6 @@ try {
   }
 } finally {
   await browser.close();
+  await server?.close();
 }
 console.log("Mounted LinkedIn schedule checks passed with synthetic preview jobs; no native download was performed.");
