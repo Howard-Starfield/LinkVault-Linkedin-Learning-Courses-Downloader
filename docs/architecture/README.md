@@ -35,6 +35,7 @@ apps/desktop/src-tauri/src/
     linkedin/             LinkedIn-specific discovery and artifact behavior
     coursera/             Coursera-specific discovery and artifact behavior
     newspaper/            Newspaper-specific catalog, download and reader behavior
+    youtube/              Public video discovery, captions, downloads and playback
   lib.rs                  Composition root only
   main.rs                 Executable entry point only
 ```
