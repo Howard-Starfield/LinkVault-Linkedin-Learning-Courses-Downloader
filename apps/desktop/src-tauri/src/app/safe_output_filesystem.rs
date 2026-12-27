@@ -14,17 +14,18 @@ use std::sync::{
 };
 #[cfg(windows)]
 use std::thread;
-#[cfg(windows)]
-use std::time::Duration;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 pub mod resume;
 
 const MAX_SUPPORTED_PATH_UTF16: usize = 240;
 const MAX_HELPER_STAGING_DIR_UTF16: usize = 192;
+#[cfg(windows)]
 const MAX_HELPER_TEMP_ROOT_UTF16: usize = MAX_SUPPORTED_PATH_UTF16 - 1 - "roaming-app-data".len();
+#[cfg(windows)]
 const HELPER_TEMP_PARENT_NAME: &str = "youtube-helper";
+#[cfg(windows)]
 const HELPER_TEMP_PREFIX: &str = "run-";
 #[cfg(windows)]
 const HELPER_TEMP_IO_ATTEMPTS: u32 = 8;
@@ -34,13 +35,19 @@ const HELPER_TEMP_RETRY_DELAY: Duration = Duration::from_millis(20);
 const HELPER_TEMP_ABSENCE_ATTEMPTS: u32 = 20;
 #[cfg(windows)]
 const HELPER_TEMP_ABSENCE_RETRY_DELAY: Duration = Duration::from_millis(50);
+#[cfg(windows)]
 const MAX_HELPER_CLEANUP_DEPTH: usize = 8;
+#[cfg(windows)]
 const MAX_HELPER_CLEANUP_NODES: usize = 4096;
+#[cfg(windows)]
 const MAX_HELPER_CLEANUP_NAME_UTF16: usize = 240;
+#[cfg(windows)]
 const CREATION_FAULT_NONE: u8 = 0;
+#[cfg(windows)]
 const CREATION_FAULT_BEFORE_ROOT: u8 = 1;
-#[cfg(any(test, feature = "youtube-process-test"))]
+#[cfg(all(windows, any(test, feature = "youtube-process-test")))]
 const CREATION_FAULT_AFTER_ROOT: u8 = 2;
+#[cfg(windows)]
 const HELPER_TEMP_CHILDREN: [(&str, HelperTempDirectory); 5] = [
     ("cache", HelperTempDirectory::Cache),
     ("deno", HelperTempDirectory::Deno),
@@ -118,6 +125,7 @@ struct DirectoryLease {
 /// The fixed helper-visible directory names.  Provider and renderer code never
 /// supplies any of these paths; the managed-process port selects an enum
 /// value and receives a path owned by [`HelperTempCapability`].
+#[cfg(windows)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum HelperTempDirectory {
     Cache,
@@ -133,6 +141,7 @@ pub(crate) enum HelperTempDirectory {
 /// handles and the stable identities observed at admission.  The capability
 /// is intentionally not `Clone`: one owner must perform the final bounded
 /// cleanup and report any cleanup uncertainty to the managed-process caller.
+#[cfg(windows)]
 #[derive(Debug)]
 pub(crate) struct HelperTempCapability {
     parent: ValidatedOutputRoot,
@@ -698,13 +707,13 @@ impl ValidatedOutputRoot {
     }
 }
 
+#[cfg(windows)]
 impl HelperTempCapability {
     /// Create one unpredictable, exclusive helper workspace beneath the
     /// application-managed data directory.  The data directory and fixed
     /// parent are validated before the random launch directory is created;
     /// all launch directories are opened with no-follow semantics before this
     /// capability is returned.
-    #[cfg(windows)]
     pub(crate) fn create() -> Result<Self, SafeOutputError> {
         Self::create_recoverable().map_err(HelperTempCreateError::into_safe_output_error)
     }
@@ -712,7 +721,6 @@ impl HelperTempCapability {
     /// Create a helper capability while preserving an identity-held cleanup
     /// verifier if post-admission cleanup cannot be proven.  Runtime callers
     /// that can quarantine and retry cleanup should use this form.
-    #[cfg(windows)]
     pub(crate) fn create_recoverable() -> Result<Self, HelperTempCreateError> {
         let data_dir = crate::app::storage::resolve_data_dir().map_err(|_| {
             HelperTempCreateError::Admission(helper_temp_failure(
@@ -764,12 +772,10 @@ impl HelperTempCapability {
         .map_err(HelperTempCreateError::into_safe_output_error)
     }
 
-    #[cfg(windows)]
     fn create_in_recoverable(data_dir: &Path) -> Result<Self, HelperTempCreateError> {
         Self::create_in_recoverable_with_creation_fault(data_dir, CREATION_FAULT_NONE)
     }
 
-    #[cfg(windows)]
     fn create_in_recoverable_with_creation_fault(
         data_dir: &Path,
         creation_fault: u8,
@@ -918,13 +924,6 @@ impl HelperTempCapability {
         }
     }
 
-    #[cfg(not(windows))]
-    pub(crate) fn create() -> Result<Self, SafeOutputError> {
-        Err(helper_temp_failure(
-            "validated helper temporary workspaces are unsupported on this platform",
-        ))
-    }
-
     pub(crate) fn root_path(&self) -> &Path {
         &self.root.path
     }
@@ -956,7 +955,6 @@ impl HelperTempCapability {
     /// Transfer this capability into identity-held cleanup state.  Callers
     /// that must retain cleanup authority after a failed attempt should keep
     /// the returned object and retry [`HelperTempCleanupRecovery::verify_cleanup`].
-    #[cfg(windows)]
     pub(crate) fn cleanup_recovery(self) -> HelperTempCleanupRecovery {
         let HelperTempCapability {
             parent,
@@ -996,21 +994,13 @@ impl HelperTempCapability {
     /// attempted.  No recursive standard-library removal is used here: each
     /// regular leaf and directory is opened no-follow and marked for deletion
     /// through its handle.
-    #[cfg(windows)]
     pub(crate) fn cleanup(self) -> Result<(), SafeOutputError> {
         let mut recovery = self.cleanup_recovery();
         recovery.verify_cleanup()
     }
-
-    #[cfg(not(windows))]
-    pub(crate) fn cleanup(self) -> Result<(), SafeOutputError> {
-        let _ = self;
-        Err(helper_temp_failure(
-            "validated helper temporary workspaces are unsupported on this platform",
-        ))
-    }
 }
 
+#[cfg(windows)]
 fn helper_temp_failure(reason: &str) -> SafeOutputError {
     SafeOutputError::HelperTemp {
         reason: reason.to_string(),
@@ -1206,14 +1196,6 @@ fn ensure_same_volume(
             "helper directory volume differs from the application volume",
         ));
     }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn ensure_same_volume(
-    _left: &DirectoryLease,
-    _right: &DirectoryLease,
-) -> Result<(), SafeOutputError> {
     Ok(())
 }
 
@@ -2415,7 +2397,7 @@ pub fn verify_open_file(
             path: canonical_root.to_path_buf(),
         });
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         let real = handle_final_path(file)?;
         if !real.starts_with(canonical_root) {
@@ -2423,6 +2405,14 @@ pub fn verify_open_file(
         }
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn handle_final_path(file: &File) -> std::io::Result<PathBuf> {
+    use std::os::fd::AsRawFd;
+    // Resolve the held descriptor, including any linked ancestors. If procfs
+    // is unavailable, do not serve a file whose location cannot be verified.
+    fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
 #[cfg(windows)]
@@ -2829,10 +2819,10 @@ fn stable_identity(file: &File) -> std::io::Result<StableIdentity> {
     {
         use std::os::unix::fs::MetadataExt;
         let metadata = file.metadata()?;
-        return Ok(StableIdentity {
+        Ok(StableIdentity {
             device: metadata.dev(),
             inode: metadata.ino(),
-        });
+        })
     }
     #[cfg(not(any(windows, unix)))]
     {
@@ -3072,6 +3062,24 @@ mod tests {
 
     use super::*;
     use tempfile::tempdir;
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn open_file_verification_checks_the_handle_not_just_the_size() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("library");
+        fs::create_dir(&root).unwrap();
+        let inside = root.join("clip");
+        let outside = dir.path().join("clip");
+        fs::write(&inside, b"data").unwrap();
+        fs::write(&outside, b"data").unwrap();
+        let canonical = root.canonicalize().unwrap();
+        verify_open_file(&File::open(inside).unwrap(), 4, &canonical).unwrap();
+        assert!(matches!(
+            verify_open_file(&File::open(outside).unwrap(), 4, &canonical),
+            Err(SafeOutputError::EscapedRoot)
+        ));
+    }
 
     #[test]
     fn validates_root_and_confines_children() {
@@ -3329,9 +3337,16 @@ mod tests {
         fs::create_dir(attempt.path().join("nested")).unwrap();
         let outside = temp.path().join("outside.txt");
         fs::write(&outside, b"keep").unwrap();
+        let error = root.discard_attempt_lease(attempt).unwrap_err();
+        #[cfg(windows)]
         assert!(matches!(
-            root.discard_attempt_lease(attempt),
-            Err(SafeOutputError::OutputAttemptCleanupPermanentUnproven { .. })
+            error,
+            SafeOutputError::OutputAttemptCleanupPermanentUnproven { .. }
+        ));
+        #[cfg(not(windows))]
+        assert!(matches!(
+            error,
+            SafeOutputError::UnsafeDescendant { path } if path == attempt_path.join("nested")
         ));
         assert!(attempt_path.exists());
         assert_eq!(fs::read(outside).unwrap(), b"keep");

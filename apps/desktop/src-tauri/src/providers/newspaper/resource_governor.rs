@@ -212,6 +212,11 @@ struct SystemSample {
     available_memory: Option<u64>,
 }
 
+// Only the Windows sampler reads CPU counters.
+#[cfg(not(windows))]
+type CpuTimes = std::convert::Infallible;
+
+#[cfg(windows)]
 #[derive(Clone, Copy)]
 struct CpuTimes {
     idle: u64,
