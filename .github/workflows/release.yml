@@ -170,8 +170,14 @@ jobs:
             $asset = @($release.assets | Where-Object { $_.name -ceq $file -and $_.size -gt 0 -and $_.state -eq 'uploaded' })
             if ($asset.Count -ne 1) { throw "Missing or invalid release asset $file" }
           }
-          gh release download $env:GITHUB_REF_NAME --dir $env:RUNNER_TEMP --pattern latest.json --pattern "$name.sig"
+          gh release download $env:GITHUB_REF_NAME --dir $env:RUNNER_TEMP --pattern latest.json --pattern "$name.sig" --pattern "$name"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           node apps/desktop/scripts/verify-updater-manifest.mjs $env:RUNNER_TEMP
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:LINKVAULT_SMOKE_INSTALLER = Join-Path $env:RUNNER_TEMP $name
+          if (Test-Path Env:LINKVAULT_SMOKE_PUBLIC_KEY) { throw "Unexpected rehearsal key" }
+          $built = Join-Path "apps/desktop/src-tauri/target/release/bundle/nsis" $name
+          if ((Get-FileHash $built).Hash -ne (Get-FileHash $env:LINKVAULT_SMOKE_INSTALLER).Hash) { throw "Draft installer differs from this build" }
+          cargo test --locked --release --manifest-path apps/desktop/src-tauri/Cargo.toml --test installer_signature -- --ignored
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           gh api --method PATCH $uri -F draft=false --silent

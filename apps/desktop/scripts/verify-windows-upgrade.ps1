@@ -30,10 +30,11 @@ if ($LASTEXITCODE) { throw 'Could not generate temporary updater key.' }
 $env:LINKVAULT_SMOKE_PUBLIC_KEY = (Get-Content -LiteralPath "$key.pub" -Raw).Trim()
 $env:TAURI_SIGNING_PRIVATE_KEY = $key
 $package = Get-Content -LiteralPath 'package.json' -Raw | ConvertFrom-Json
-$parts = [version]($package.version.Split('-')[0])
-$version = "$($parts.Major).$($parts.Minor).$($parts.Build + 1)"
+$version = $package.version
+if ([version]($version.Split('-')[0]) -le [version]'0.2.30') {
+    throw 'The candidate must be newer than the published upgrade fixture.'
+}
 @{
-    version = $version
     plugins = @{ updater = @{ pubkey = $env:LINKVAULT_SMOKE_PUBLIC_KEY } }
 } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $config -Encoding utf8
 npm run tauri -- build --ci --bundles nsis --config $config
@@ -41,7 +42,7 @@ if ($LASTEXITCODE) { throw 'Test NSIS build failed.' }
 Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY, Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD
 Remove-Item -LiteralPath $key
 $env:LINKVAULT_SMOKE_INSTALLER = (Resolve-Path "src-tauri/target/release/bundle/nsis/LinkedVault_${version}_x64-setup.exe").Path
-cargo test --release --manifest-path src-tauri/Cargo.toml --test installer_signature -- --ignored
+cargo test --locked --release --manifest-path src-tauri/Cargo.toml --test installer_signature -- --ignored
 if ($LASTEXITCODE) { throw 'Updater signature verification failed.' }
 
 function Install-SmokeCandidate([string]$file, [string]$switches) {
@@ -85,7 +86,7 @@ $marker = Join-Path $data 'upgrade-sentinel.txt'
 Set-Content -LiteralPath $marker -Value 'preserve this user file'
 Install-SmokeCandidate $env:LINKVAULT_SMOKE_INSTALLER '/S /UPDATE'
 # Cargo can rebuild the loose executable when compiling the signature test.
-# The signed installer must replace the baseline with the unique smoke version.
+# Check the installed product against the exact candidate version.
 $installedVersion = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
 if ($installedVersion -cne $version) {
     throw "Expected installed product version $version, got $installedVersion."
