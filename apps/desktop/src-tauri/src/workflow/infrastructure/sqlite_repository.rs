@@ -11,6 +11,18 @@ use crate::workflow::domain::types::{
 };
 use crate::workflow::ports::repository::{TransitionEvent, WorkflowRepository};
 
+// Keep the predicate identical to the v14 partial index. Separate statements
+// let SQLite seek to a cursor instead of evaluating a nullable OR on every key.
+const TERMINAL_FIRST: &str = "SELECT rowid FROM workflow_runs
+    WHERE workflow_type = ?1
+      AND state IN ('succeeded','succeeded_with_warnings','failed','cancelled')
+    ORDER BY created_at DESC, id DESC LIMIT ?2";
+const TERMINAL_BEFORE: &str = "SELECT rowid FROM workflow_runs
+    WHERE workflow_type = ?1
+      AND state IN ('succeeded','succeeded_with_warnings','failed','cancelled')
+      AND (created_at, id) < (?3, ?4)
+    ORDER BY created_at DESC, id DESC LIMIT ?2";
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SqliteWorkflowRepository;
 
@@ -24,13 +36,11 @@ impl SqliteWorkflowRepository {
         limit: i64,
         project: impl Fn(&RunRecord) -> T,
     ) -> Result<Vec<T>, WorkflowError> {
-        let mut keys = connection.prepare(
-            "SELECT rowid FROM workflow_runs
-             WHERE workflow_type = ?1
-               AND state IN ('succeeded','succeeded_with_warnings','failed','cancelled')
-               AND (?2 IS NULL OR (created_at, id) < (?2, ?3))
-             ORDER BY created_at DESC, id DESC LIMIT ?4",
-        )?;
+        let mut keys = connection.prepare(if before.is_some() {
+            TERMINAL_BEFORE
+        } else {
+            TERMINAL_FIRST
+        })?;
         let mut lookup = connection.prepare(
             "SELECT id, workflow_type, provider, state, legacy_origin, legacy_id,
                     request_json, output_root, error_message, created_at, updated_at, completed_at
@@ -38,12 +48,12 @@ impl SqliteWorkflowRepository {
         )?;
         // Keep the key cursor open for a single SQLite read snapshot. A join
         // with a second ORDER BY would spool the page's large JSON bodies.
-        let mut rows = keys.query(params![
-            workflow_type.as_str(),
-            before.map(|cursor| cursor.0),
-            before.map(|cursor| cursor.1),
-            limit
-        ])?;
+        let mut rows = match before {
+            Some((created_at, id)) => {
+                keys.query(params![workflow_type.as_str(), limit, created_at, id])?
+            }
+            None => keys.query(params![workflow_type.as_str(), limit])?,
+        };
         let mut page = Vec::new();
         while let Some(key) = rows.next()? {
             let run = lookup.query_row([key.get::<_, i64>(0)?], map_run)?;
@@ -799,6 +809,96 @@ fn map_step(row: &rusqlite::Row<'_>) -> rusqlite::Result<StepRecord> {
 mod tests {
     use super::*;
     use crate::app::database::initialize_database;
+
+    #[test]
+    fn terminal_pages_use_the_partial_index_and_seek_without_sorting() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::app::database::initialize(&db).unwrap();
+        for sql in [TERMINAL_FIRST, TERMINAL_BEFORE] {
+            let mut explain = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let plan = explain
+                .query_map(
+                    rusqlite::params_from_iter(vec![0; explain.parameter_count()]),
+                    |row| row.get::<_, String>(3),
+                )
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+                .join(" ");
+            assert!(
+                plan.contains("idx_workflow_runs_terminal_history"),
+                "{plan}"
+            );
+            assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+            if sql == TERMINAL_BEFORE {
+                assert!(
+                    plan.contains("created_at"),
+                    "cursor must be a search bound: {plan}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "paired key selection benchmark, no timing assertions"]
+    fn youtube_paired_history_keys() {
+        use std::time::Instant;
+
+        // #55 SQL, including its nullable cursor, against the v13 indexes.
+        const OLD: &str = "SELECT rowid FROM workflow_runs
+             WHERE workflow_type = ?1
+               AND state IN ('succeeded','succeeded_with_warnings','failed','cancelled')
+               AND (?2 IS NULL OR (created_at, id) < (?2, ?3))
+             ORDER BY created_at DESC, id DESC LIMIT ?4";
+        let db = Connection::open_in_memory().unwrap();
+        crate::app::database::initialize(&db).unwrap();
+        db.execute_batch(
+            "DROP INDEX idx_workflow_runs_terminal_history;
+             WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i < 50000)
+             INSERT INTO workflow_runs
+               (id, workflow_type, provider, state, request_json, output_root, created_at, updated_at)
+             SELECT printf('run-%05d',i), iif(i%5=0,'other','youtube_download'), 'youtube',
+                    iif(i%7=0,'running','succeeded'), '{}', 'out', i/10, i/10 FROM seq;",
+        ).unwrap();
+        let measure = |old: bool, cursor: Option<i64>| {
+            let mut stmt = db
+                .prepare(if old {
+                    OLD
+                } else if cursor.is_some() {
+                    TERMINAL_BEFORE
+                } else {
+                    TERMINAL_FIRST
+                })
+                .unwrap();
+            let mut samples = Vec::new();
+            let mut page = Vec::new();
+            for _ in 0..12 {
+                let start = Instant::now();
+                let mut rows = match (old, cursor) {
+                    (true, _) => stmt.query(params!["youtube_download", cursor, "run-05005", 100]),
+                    (false, Some(time)) => {
+                        stmt.query(params!["youtube_download", 100, time, "run-05005"])
+                    }
+                    (false, None) => stmt.query(params!["youtube_download", 100]),
+                }
+                .unwrap();
+                page.clear();
+                while let Some(row) = rows.next().unwrap() {
+                    page.push(row.get::<_, i64>(0).unwrap());
+                }
+                samples.push(start.elapsed().as_nanos());
+                assert_eq!(page.len(), 100);
+            }
+            samples.remove(0);
+            samples.sort_unstable();
+            println!("old={old} cursor={cursor:?} median_ns={}", samples[5]);
+            page
+        };
+        let cursors = [None, Some(500)];
+        let baseline = cursors.map(|cursor| measure(true, cursor));
+        crate::app::database_migrations::install_query_indexes(&db).unwrap();
+        assert_eq!(baseline, cursors.map(|cursor| measure(false, cursor)));
+    }
 
     #[test]
     fn caller_transaction_rolls_back_workflow_and_planning_watermark_together() {
