@@ -274,9 +274,22 @@ pub(super) fn materialize_due_at(
     db_path: &Path,
     now: i64,
 ) -> Result<usize, String> {
+    materialize_in_zone(writer, db_path, now, schedule_zone()?)
+}
+
+fn schedule_zone() -> Result<TimeZone, String> {
+    TimeZone::try_system().map_err(|_| "Could not determine the local newspaper time zone.".into())
+}
+
+fn materialize_in_zone(
+    writer: &DatabaseWriter,
+    db_path: &Path,
+    now: i64,
+    zone: TimeZone,
+) -> Result<usize, String> {
     let local = Timestamp::from_second(now)
         .map_err(|_| "Invalid newspaper schedule timestamp.".to_string())?
-        .to_zoned(TimeZone::system());
+        .to_zoned(zone);
     let today = local.date();
     let first = today
         .checked_sub(6.days())
@@ -298,7 +311,11 @@ pub(super) fn materialize_due_at(
         let last = if schedule.enabled {
             let cron = Time::strptime("%H:%M", &schedule.cron_time)
                 .map_err(|_| "Invalid persisted newspaper schedule time.".to_string())?;
-            if local.time() >= cron {
+            // A repeated hour must not move an already-due checkpoint back
+            // to yesterday. Use the same instant as the supervisor's wakeup.
+            if schedule_instant(local.time_zone(), today.to_datetime(cron))
+                .is_some_and(|due| due <= now)
+            {
                 today
             } else {
                 today
@@ -584,7 +601,7 @@ pub(super) fn next_due_at(db_path: &Path, now: i64) -> Result<Option<i64>, Strin
     let connection = crate::cache::open_runtime(db_path).map_err(|error| error.to_string())?;
     let local = Timestamp::from_second(now)
         .map_err(|_| "Invalid newspaper schedule timestamp.".to_string())?
-        .to_zoned(TimeZone::system());
+        .to_zoned(schedule_zone()?);
     let mut next = None;
     for schedule in list(&connection)?
         .into_iter()

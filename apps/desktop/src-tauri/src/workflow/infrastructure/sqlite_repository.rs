@@ -14,6 +14,19 @@ use crate::workflow::ports::repository::{TransitionEvent, WorkflowRepository};
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SqliteWorkflowRepository;
 
+// Separate statements let SQLite seek straight to a deep cursor instead of
+// testing a nullable cursor against every newer key. Keep the predicate in
+// sync with the partial index in workflow_history_v14.
+const FIRST_TERMINAL_KEYS: &str = "SELECT rowid FROM workflow_runs
+    WHERE workflow_type = ?1
+      AND state IN ('succeeded','succeeded_with_warnings','failed','cancelled')
+    ORDER BY created_at DESC, id DESC LIMIT ?2";
+const NEXT_TERMINAL_KEYS: &str = "SELECT rowid FROM workflow_runs
+    WHERE workflow_type = ?1
+      AND state IN ('succeeded','succeeded_with_warnings','failed','cancelled')
+      AND (created_at, id) < (?3, ?4)
+    ORDER BY created_at DESC, id DESC LIMIT ?2";
+
 impl SqliteWorkflowRepository {
     /// Seek through finished runs without sorting large request bodies or
     /// retaining a page of them. The caller projects each row on its reader.
@@ -24,13 +37,11 @@ impl SqliteWorkflowRepository {
         limit: i64,
         project: impl Fn(&RunRecord) -> T,
     ) -> Result<Vec<T>, WorkflowError> {
-        let mut keys = connection.prepare(
-            "SELECT rowid FROM workflow_runs
-             WHERE workflow_type = ?1
-               AND state IN ('succeeded','succeeded_with_warnings','failed','cancelled')
-               AND (?2 IS NULL OR (created_at, id) < (?2, ?3))
-             ORDER BY created_at DESC, id DESC LIMIT ?4",
-        )?;
+        let mut keys = connection.prepare(if before.is_some() {
+            NEXT_TERMINAL_KEYS
+        } else {
+            FIRST_TERMINAL_KEYS
+        })?;
         let mut lookup = connection.prepare(
             "SELECT id, workflow_type, provider, state, legacy_origin, legacy_id,
                     request_json, output_root, error_message, created_at, updated_at, completed_at
@@ -38,12 +49,12 @@ impl SqliteWorkflowRepository {
         )?;
         // Keep the key cursor open for a single SQLite read snapshot. A join
         // with a second ORDER BY would spool the page's large JSON bodies.
-        let mut rows = keys.query(params![
-            workflow_type.as_str(),
-            before.map(|cursor| cursor.0),
-            before.map(|cursor| cursor.1),
-            limit
-        ])?;
+        let mut rows = match before {
+            Some((created_at, id)) => {
+                keys.query(params![workflow_type.as_str(), limit, created_at, id])?
+            }
+            None => keys.query(params![workflow_type.as_str(), limit])?,
+        };
         let mut page = Vec::new();
         while let Some(key) = rows.next()? {
             let run = lookup.query_row([key.get::<_, i64>(0)?], map_run)?;
@@ -799,6 +810,89 @@ fn map_step(row: &rusqlite::Row<'_>) -> rusqlite::Result<StepRecord> {
 mod tests {
     use super::*;
     use crate::app::database::initialize_database;
+
+    fn history_keys_fixture() -> (tempfile::TempDir, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _) = initialize_database(&dir.path().join("keys.db")).unwrap();
+        db.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000)
+             INSERT INTO workflow_runs
+                (id, workflow_type, provider, state, request_json, output_root, created_at, updated_at)
+             SELECT printf('id-%05d',i), 'test', 'test', 'failed', '{}', '', i, i FROM n",
+        ).unwrap();
+        (dir, db)
+    }
+
+    #[test]
+    #[ignore = "paired deep cursor timing fixture"]
+    fn youtube_perf_deep_history_keys() {
+        let (_dir, db) = history_keys_fixture();
+        let measure = |sql: &str, legacy: bool| {
+            let mut query = db.prepare(sql).unwrap();
+            let mut times = Vec::new();
+            let mut ids = Vec::new();
+            for _ in 0..12 {
+                let start = std::time::Instant::now();
+                let mut rows = if legacy {
+                    query.query(params!["test", 101, "id-00101", 10]).unwrap()
+                } else {
+                    query.query(params!["test", 10, 101, "id-00101"]).unwrap()
+                };
+                ids.clear();
+                while let Some(row) = rows.next().unwrap() {
+                    ids.push(row.get::<_, i64>(0).unwrap());
+                }
+                times.push(start.elapsed().as_nanos());
+            }
+            times.remove(0);
+            times.sort_unstable();
+            (times[5], ids)
+        };
+        db.execute_batch("DROP INDEX idx_workflow_terminal_history")
+            .unwrap();
+        let (before, old_ids) = measure(
+            "SELECT rowid FROM workflow_runs WHERE workflow_type = ?1
+               AND state IN ('succeeded','succeeded_with_warnings','failed','cancelled')
+               AND (?2 IS NULL OR (created_at, id) < (?2, ?3))
+             ORDER BY created_at DESC, id DESC LIMIT ?4",
+            true,
+        );
+        crate::app::database_migrations::install_query_indexes(&db).unwrap();
+        let (after, ids) = measure(NEXT_TERMINAL_KEYS, false);
+        assert_eq!(ids.len(), 10);
+        assert_eq!(old_ids, ids);
+        println!("PAIRED deep history 10 keys after 9900 of 10000 median_ns before={before} after={after}");
+    }
+
+    #[test]
+    fn terminal_history_seeks_deep_pages_without_a_sort_or_prefix_scan() {
+        use rusqlite::StatementStatus;
+        let (_dir, db) = history_keys_fixture();
+        for sql in [FIRST_TERMINAL_KEYS, NEXT_TERMINAL_KEYS] {
+            let mut query = db.prepare(sql).unwrap();
+            let mut rows = if sql == FIRST_TERMINAL_KEYS {
+                query.query(params!["test", 10]).unwrap()
+            } else {
+                query.query(params!["test", 10, 101, "id-00101"]).unwrap()
+            };
+            let expected_first = if sql == FIRST_TERMINAL_KEYS {
+                10000
+            } else {
+                100
+            };
+            for offset in 0..10 {
+                assert_eq!(
+                    rows.next().unwrap().unwrap().get::<_, i32>(0).unwrap(),
+                    expected_first - offset
+                );
+            }
+            assert!(rows.next().unwrap().is_none());
+            drop(rows);
+            assert_eq!(query.get_status(StatementStatus::Sort), 0);
+            assert_eq!(query.get_status(StatementStatus::FullscanStep), 0);
+            assert!(query.get_status(StatementStatus::VmStep) < 1000);
+        }
+    }
 
     #[test]
     fn caller_transaction_rolls_back_workflow_and_planning_watermark_together() {

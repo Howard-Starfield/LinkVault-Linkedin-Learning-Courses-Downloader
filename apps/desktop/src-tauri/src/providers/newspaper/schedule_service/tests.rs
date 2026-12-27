@@ -108,6 +108,28 @@ fn daily_schedule_skips_gap_minutes_and_picks_first_fold() {
 }
 
 #[test]
+fn repeated_hour_keeps_removed_jobs_out_of_the_queue() {
+    let fixture = Fixture::new();
+    fixture.connection().execute(
+        "UPDATE newspaper_schedules SET cron_time = '01:30'", [],
+    ).unwrap();
+    let zone = TimeZone::get("America/New_York").unwrap();
+    let reconcile_at = |now: &str| {
+        materialize_in_zone(
+            &fixture.writer,
+            &fixture.db_path,
+            now.parse::<Timestamp>().unwrap().as_second(),
+            zone.clone(),
+        ).unwrap()
+    };
+    assert_eq!(reconcile_at("2026-11-01T05:30:00Z"), 7);
+    fixture.connection().execute("DELETE FROM workflow_runs", []).unwrap();
+    assert_eq!(reconcile_at("2026-11-01T06:00:00Z"), 0);
+    assert_eq!(reconcile_at("2026-11-01T06:30:00Z"), 0);
+    assert_eq!(fixture.count("workflow_runs"), 0);
+}
+
+#[test]
 fn seven_day_reconciliation_respects_today_cron_and_preserves_atomic_payloads() {
     let fixture = Fixture::new();
     assert_eq!(
