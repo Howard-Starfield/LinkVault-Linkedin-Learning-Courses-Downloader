@@ -2526,11 +2526,10 @@ fn revalidate_directory_lease(lease: &DirectoryLease) -> Result<(), SafeOutputEr
 
 #[cfg(windows)]
 const FILE_ADD_SUBDIRECTORY_ACCESS: u32 = 0x0004;
-#[cfg(windows)]
-const FILE_DELETE_CHILD_ACCESS: u32 = 0x0040;
 
-/// Access mask requested for a directory guard. Read-only guards (no delete,
-/// no add-child) request only list/read-attributes access.
+/// Standard Windows Modify permissions allow creating subdirectories and
+/// deleting owned entries, but need not include FILE_DELETE_CHILD. Cleanup
+/// requests DELETE on each verified handle, never blanket child deletion.
 #[cfg(windows)]
 fn directory_guard_access(delete_access: bool, add_child_access: bool) -> u32 {
     use windows_sys::Win32::Storage::FileSystem::{
@@ -2540,7 +2539,7 @@ fn directory_guard_access(delete_access: bool, add_child_access: bool) -> u32 {
         | FILE_READ_ATTRIBUTES
         | if delete_access { DELETE } else { 0 }
         | if add_child_access {
-            FILE_ADD_SUBDIRECTORY_ACCESS | FILE_DELETE_CHILD_ACCESS
+            FILE_ADD_SUBDIRECTORY_ACCESS
         } else {
             0
         }
@@ -3034,7 +3033,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn read_only_directory_guards_request_no_write_access() {
-        let write_bits = FILE_ADD_SUBDIRECTORY_ACCESS | FILE_DELETE_CHILD_ACCESS;
+        use windows_sys::Win32::Storage::FileSystem::FILE_DELETE_CHILD;
+        let write_bits = FILE_ADD_SUBDIRECTORY_ACCESS | FILE_DELETE_CHILD;
         assert_eq!(directory_guard_access(false, false) & write_bits, 0);
         assert_eq!(
             directory_guard_access(false, false) & 0x0001_0000,
@@ -3043,8 +3043,8 @@ mod tests {
         );
         assert_eq!(
             directory_guard_access(false, true) & write_bits,
-            write_bits,
-            "the writable root guard still requests add-child access"
+            FILE_ADD_SUBDIRECTORY_ACCESS,
+            "the writable root only needs add-child access"
         );
     }
 
@@ -3062,6 +3062,16 @@ mod tests {
 
     use super::*;
     use tempfile::tempdir;
+
+    #[cfg(windows)]
+    #[test]
+    fn helper_guards_delete_by_verified_handle_without_delete_child_permission() {
+        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_DELETE_CHILD};
+        let access = directory_guard_access(true, true);
+        assert_eq!(access & FILE_DELETE_CHILD, 0);
+        assert_eq!(access & DELETE, DELETE);
+        assert_eq!(access & FILE_ADD_SUBDIRECTORY_ACCESS, FILE_ADD_SUBDIRECTORY_ACCESS);
+    }
 
     #[cfg(any(windows, target_os = "linux"))]
     #[test]
