@@ -358,10 +358,11 @@ fn inspect_youtube_transcripts_blocking(
 }
 
 /// Launches the helper for one occurrence that has no stored inspection.
-type InspectionLauncher<'a> = &'a dyn Fn(
+type InspectionLauncher<'a> = &'a (dyn Fn(
     &PlannedYouTubeItem,
     &DiscoveryOperation,
-) -> Result<TranscriptInspectionResult, YouTubeInternalError>;
+) -> Result<TranscriptInspectionResult, YouTubeInternalError>
+         + Sync);
 
 /// Answers from the plan's stored inspection data (filled at scan time for a
 /// video, or by an earlier inspection) and launches the helper only for
@@ -399,51 +400,129 @@ fn inspect_youtube_transcripts_with(
         }
         targets.push((index, stored_inspection(item, &plan.source_snapshot_digest)));
     }
-    let guard = if targets.iter().any(|(_, stored)| stored.is_none()) {
-        Some(
-            live.begin_discovery(request.client_operation_id.clone())
-                .map_err(YouTubeError::from)?,
-        )
-    } else {
-        None
-    };
-    let mut occurrences: Vec<YouTubeTranscriptOccurrence> = Vec::with_capacity(targets.len());
-    for (index, stored) in targets {
-        let item = &plan.items[index];
-        let inspected = match (stored, guard.as_ref()) {
-            (Some(stored), _) => stored,
-            (None, Some(guard)) => {
-                if guard.operation.cancellation_requested() {
-                    return Err(YouTubeError::new(
-                        "DISCOVERY_CANCELLED",
-                        "transcript inspection was cancelled",
-                    ));
-                }
-                let inspected = launch(item, &guard.operation).map_err(YouTubeError::from)?;
-                // Commit each success before the next fallible launch. Never hold
-                // the cache lock while the helper runs or while copying tracks.
-                let inspection = into_plan_inspection(
-                    inspected.clone(),
-                    &plan.source_snapshot_digest,
-                    &item.public.metadata_digest,
-                );
-                state
-                    .plans
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .apply_transcript_inspection(&request.scan_plan_id, index, inspection)
-                    .map_err(YouTubeError::from)?;
-                inspected
-            }
-            (None, None) => return Err(runtime_state_unavailable()),
+    let misses = targets
+        .iter()
+        .filter(|(_, stored)| stored.is_none())
+        .count();
+    if misses > 0 {
+        let guard = live
+            .begin_discovery(request.client_operation_id)
+            .map_err(YouTubeError::from)?;
+        let operation = &guard.operation;
+        let inspect = |index: usize| {
+            let item = &plan.items[index];
+            let inspected = launch(item, operation).map_err(YouTubeError::from)?;
+            // Each completed lookup survives a later failure. Keep the lock
+            // out of helper execution, parsing and track copying.
+            let inspection = into_plan_inspection(
+                inspected.clone(),
+                &plan.source_snapshot_digest,
+                &item.public.metadata_digest,
+            );
+            state
+                .plans
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .apply_transcript_inspection(&request.scan_plan_id, index, inspection)
+                .map_err(YouTubeError::from)?;
+            Ok(inspected)
         };
-        occurrences.push(YouTubeTranscriptOccurrence {
-            occurrence_id: inspected.occurrence_id,
-            video_id: inspected.video_id,
-            tracks: inspected.tracks,
-        });
+        // Reserve capacity through the scoped joins. No permit waiters are
+        // created for the remaining targets, even on large playlists.
+        let _primary = live.try_caption_permit()?;
+        let second = if misses > 1 {
+            live.try_caption_permit().ok()
+        } else {
+            None
+        };
+        fill_inspections(&mut targets, operation, inspect, second.is_some())?;
     }
+
+    let occurrences = targets
+        .into_iter()
+        .map(|(_, result)| {
+            let inspected = result.ok_or_else(runtime_state_unavailable)?;
+            Ok(YouTubeTranscriptOccurrence {
+                occurrence_id: inspected.occurrence_id,
+                video_id: inspected.video_id,
+                tracks: inspected.tracks,
+            })
+        })
+        .collect::<Result<_, YouTubeError>>()?;
     Ok(InspectYouTubeTranscriptsResponse { occurrences })
+}
+
+/// One blocking caller plus at most one scoped worker, sharing a single
+/// discovery slot and cancellation flag. Each helper can capture 64 MiB.
+/// The mutex hands out disjoint response slots in request order. A failure
+/// stops admission while the other in-flight lookup finishes and caches.
+fn fill_inspections(
+    targets: &mut [(usize, Option<TranscriptInspectionResult>)],
+    operation: &DiscoveryOperation,
+    inspect: impl Fn(usize) -> Result<TranscriptInspectionResult, YouTubeError> + Sync,
+    parallel: bool,
+) -> Result<(), YouTubeError> {
+    let missing = targets
+        .iter_mut()
+        .enumerate()
+        .filter(|(_, (_, slot))| slot.is_none());
+    struct Batch<I> {
+        missing: I,
+        failure: Option<(usize, YouTubeError)>,
+    }
+    let pending = Mutex::new(Batch {
+        missing,
+        failure: None,
+    });
+    let worker = || loop {
+        let (position, (index, slot)) = {
+            let mut batch = pending.lock().unwrap_or_else(|p| p.into_inner());
+            if batch.failure.is_some() || operation.cancellation_requested() {
+                return;
+            }
+            let Some(next) = batch.missing.next() else {
+                return;
+            };
+            next
+        };
+        match inspect(*index) {
+            Ok(result) => *slot = Some(result),
+            Err(error) => {
+                let mut batch = pending.lock().unwrap_or_else(|p| p.into_inner());
+                if batch
+                    .failure
+                    .as_ref()
+                    .is_none_or(|(earlier, _)| position < *earlier)
+                {
+                    batch.failure = Some((position, error));
+                }
+                return;
+            }
+        }
+    };
+    if parallel {
+        std::thread::scope(|scope| {
+            // If thread creation fails the caller can drain the batch alone.
+            let _worker = std::thread::Builder::new().spawn_scoped(scope, worker);
+            worker();
+        });
+    } else {
+        worker();
+    }
+    if operation.cancellation_requested() {
+        return Err(YouTubeError::new(
+            "DISCOVERY_CANCELLED",
+            "transcript inspection was cancelled",
+        ));
+    }
+    match pending
+        .into_inner()
+        .unwrap_or_else(|p| p.into_inner())
+        .failure
+    {
+        Some((_, error)) => Err(error),
+        None => Ok(()),
+    }
 }
 
 #[tauri::command]
@@ -1662,7 +1741,7 @@ mod tests {
         use crate::providers::youtube::models::{YouTubeTranscriptSource, YouTubeTranscriptTrack};
         use crate::providers::youtube::scan::{parse_scan_plan, validate_url};
         use crate::providers::youtube::transcript_inspection::parse_transcript_tracks;
-        use std::cell::Cell;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         const VIDEO: &str = r#"{"id":"abc123_XY","title":"Video","availability":"public","subtitles":{"en":[{"ext":"vtt","name":"English"}]},"automatic_captions":{"de":[{"ext":"vtt"}]}}"#;
         const FLAT_PLAYLIST: &str = r#"{"id":"PL_12345","title":"List","entries":[{"id":"abc123_XY","title":"A","availability":"public"},{"id":"def456_ZZ","title":"B","availability":"public"}]}"#;
@@ -1670,7 +1749,11 @@ mod tests {
         fn store_with(url: &str, payload: &str) -> (YouTubePlanStore, YouTubeScanPlan) {
             let plan = parse_scan_plan(validate_url(url, None).unwrap(), payload).unwrap();
             let store = YouTubePlanStore::default();
-            store.plans.lock().unwrap().insert(plan.clone(), Instant::now(), &|_| false);
+            store
+                .plans
+                .lock()
+                .unwrap()
+                .insert(plan.clone(), Instant::now(), &|_| false);
             (store, plan)
         }
 
@@ -1703,18 +1786,18 @@ mod tests {
             let _busy = live
                 .begin_discovery("busy-operation-01".to_string())
                 .unwrap();
-            let launches = Cell::new(0);
+            let launches = AtomicUsize::new(0);
             let response = inspect_youtube_transcripts_with(
                 &live,
                 &store,
                 request(&plan, "inspect-operation-01"),
                 &|_, _| {
-                    launches.set(launches.get() + 1);
+                    launches.fetch_add(1, Ordering::SeqCst);
                     Err(YouTubeInternalError::Helper("must not launch".to_string()))
                 },
             )
             .unwrap();
-            assert_eq!(launches.get(), 0);
+            assert_eq!(launches.load(Ordering::SeqCst), 0);
             assert_eq!(response.occurrences.len(), 1);
             // Identical to what a dedicated inspection computes from the same JSON.
             let occurrence_id = &plan.items[0].public.occurrence_id;
@@ -1745,29 +1828,201 @@ mod tests {
                 .is_ok());
         }
 
-        #[test]
-        fn youtube_perf_caption_retry() {
-            let entries: Vec<_> = (0..100)
+        fn flat_playlist(count: usize) -> (YouTubePlanStore, YouTubeScanPlan) {
+            let entries: Vec<_> = (0..count)
                 .map(|i| serde_json::json!({"id": format!("vid{i:08}"), "title": "Clip", "availability": "public"}))
                 .collect();
             let payload =
                 serde_json::json!({"id": "PL_12345", "title": "List", "entries": entries});
-            let (store, plan) = store_with(
+            store_with(
                 "https://www.youtube.com/playlist?list=PL_12345",
                 &payload.to_string(),
-            );
+            )
+        }
+
+        fn fake_result(item: &PlannedYouTubeItem) -> TranscriptInspectionResult {
+            TranscriptInspectionResult {
+                occurrence_id: item.public.occurrence_id.clone(),
+                video_id: item.public.video_id.clone(),
+                tracks: fake_tracks(&item.public.occurrence_id),
+            }
+        }
+
+        #[test]
+        fn concurrent_misses_keep_request_order_and_share_the_discovery_slot() {
+            let (store, plan) = flat_playlist(8);
             let live = YouTubeLiveHandle::default();
-            let launches = Cell::new(0);
+            let mut req = request(&plan, "inspect-overlap");
+            req.occurrence_ids.reverse();
+            let expected = req.occurrence_ids.clone();
+            let active = AtomicUsize::new(0);
+            let peak = AtomicUsize::new(0);
+            let (send, receive) = std::sync::mpsc::channel();
+            let receive = Mutex::new(receive);
+            let response = inspect_youtube_transcripts_with(&live, &store, req, &|item, _| {
+                peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                // Hold the first lookup until the second has returned and
+                // another slot has been claimed. A sequential loop times out.
+                if item.public.occurrence_id == expected[0] {
+                    receive
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                    assert!(live.begin_discovery("busy-overlap".into()).is_err());
+                    assert!(live.try_caption_permit().is_err());
+                } else if item.public.occurrence_id == expected[2] {
+                    send.send(()).unwrap();
+                }
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(fake_result(item))
+            })
+            .unwrap();
+            assert_eq!(peak.load(Ordering::SeqCst), 2);
+            assert_eq!(active.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                response
+                    .occurrences
+                    .iter()
+                    .map(|r| &r.occurrence_id)
+                    .collect::<Vec<_>>(),
+                expected.iter().collect::<Vec<_>>()
+            );
+            assert!(live.begin_discovery("after-overlap".into()).is_ok());
+        }
+
+        #[test]
+        fn concurrent_failures_stop_new_lookups_and_report_the_first_requested_error() {
+            let (store, plan) = flat_playlist(8);
+            let live = YouTubeLiveHandle::default();
+            let calls = AtomicUsize::new(0);
+            let mut req = request(&plan, "inspect-two-errors");
+            req.occurrence_ids.reverse();
+            let first = req.occurrence_ids[0].clone();
+            let (send, receive) = std::sync::mpsc::channel();
+            let receive = Mutex::new(receive);
+            let error = inspect_youtube_transcripts_with(&live, &store, req, &|item, _| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if item.public.occurrence_id == first {
+                    receive
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                    Err(YouTubeInternalError::HelperTemp("first".into()))
+                } else {
+                    send.send(()).unwrap();
+                    Err(YouTubeInternalError::Helper("second".into()))
+                }
+            })
+            .unwrap_err();
+            assert_eq!(error.code, "HELPER_TEMP_ROOT_INVALID");
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+        }
+
+        #[test]
+        fn cancel_stops_pending_lookups_and_drains_both_workers() {
+            let (store, plan) = flat_playlist(8);
+            let live = YouTubeLiveHandle::default();
+            let calls = AtomicUsize::new(0);
+            let (send, receive) = std::sync::mpsc::channel();
+            let receive = Mutex::new(receive);
+            let err = inspect_youtube_transcripts_with(
+                &live,
+                &store,
+                request(&plan, "cancel-in-flight"),
+                &|item, operation| {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        receive
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(std::time::Duration::from_secs(5))
+                            .unwrap();
+                        assert!(operation.cancellation_requested());
+                        Err(YouTubeInternalError::InvalidRequest("cancelled".into()))
+                    } else {
+                        live.cancel_discovery("cancel-in-flight").unwrap();
+                        send.send(()).unwrap();
+                        Ok(fake_result(item))
+                    }
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "DISCOVERY_CANCELLED");
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            {
+                let _first = live.try_caption_permit().unwrap();
+                let _second = live.try_caption_permit().unwrap();
+                assert!(live.try_caption_permit().is_err());
+            }
+            let retry = inspect_youtube_transcripts_with(
+                &live,
+                &store,
+                request(&plan, "retry-after-cancel"),
+                &|item, _| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(fake_result(item))
+                },
+            )
+            .unwrap();
+            assert_eq!(retry.occurrences.len(), 8);
+            assert_eq!(calls.load(Ordering::SeqCst), 9);
+        }
+
+        #[test]
+        #[ignore = "paired synthetic helper latency benchmark"]
+        fn youtube_paired_transcript_misses() {
+            let mut samples = [Vec::new(), Vec::new()];
+            for round in 0..8 {
+                for parallel in [round % 2 == 0, round % 2 != 0] {
+                    let (store, plan) = flat_playlist(20);
+                    let live = YouTubeLiveHandle::default();
+                    let calls = AtomicUsize::new(0);
+                    // Reserve one of the two runtime permits to reproduce
+                    // sequential lookup through the same command path.
+                    let _reserved = (!parallel).then(|| live.try_caption_permit().unwrap());
+                    let req = request(&plan, "bench-cold");
+                    let start = Instant::now();
+                    let cold = inspect_youtube_transcripts_with(&live, &store, req, &|item, _| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        Ok(fake_result(item))
+                    })
+                    .unwrap();
+                    let elapsed = start.elapsed().as_micros();
+                    if round != 0 {
+                        samples[usize::from(parallel)].push(elapsed);
+                    }
+                    assert_eq!(calls.load(Ordering::SeqCst), 20);
+                    let warm = inspect_youtube_transcripts_with(
+                        &live,
+                        &store,
+                        request(&plan, "bench-replay"),
+                        &|_, _| panic!("cache miss on replay"),
+                    )
+                    .unwrap();
+                    assert_eq!(cold.occurrences, warm.occurrences);
+                }
+            }
+            for (parallel, mut times) in samples.into_iter().enumerate() {
+                times.sort_unstable();
+                println!(
+                    "parallel={parallel} median_us={} samples={times:?}",
+                    times[3]
+                );
+            }
+        }
+
+        #[test]
+        fn youtube_perf_caption_retry() {
+            let (store, plan) = flat_playlist(100);
+            let live = YouTubeLiveHandle::default();
+            let launches = AtomicUsize::new(0);
             let launcher = |item: &PlannedYouTubeItem, _: &DiscoveryOperation| {
-                launches.set(launches.get() + 1);
-                if launches.get() == 90 {
+                if launches.fetch_add(1, Ordering::SeqCst) == 89 {
                     return Err(YouTubeInternalError::Helper("transient failure".into()));
                 }
-                Ok(TranscriptInspectionResult {
-                    occurrence_id: item.public.occurrence_id.clone(),
-                    video_id: item.public.video_id.clone(),
-                    tracks: fake_tracks(&item.public.occurrence_id),
-                })
+                Ok(fake_result(item))
             };
             let inspect = |operation| {
                 inspect_youtube_transcripts_with(
@@ -1787,10 +2042,10 @@ mod tests {
                 inspect("retry-attempt-03").unwrap().occurrences,
                 retry.occurrences
             );
-            assert_eq!(launches.get(), 101);
+            assert_eq!(launches.load(Ordering::SeqCst), 101);
             println!(
                 "caption launches with failure at 90 of 100, retry, replay = {}",
-                launches.get()
+                launches.load(Ordering::SeqCst)
             );
         }
 
@@ -1801,23 +2056,20 @@ mod tests {
                 FLAT_PLAYLIST,
             );
             let live = YouTubeLiveHandle::default();
-            let launches = Cell::new(0);
+            let launches = AtomicUsize::new(0);
             let launcher = |item: &PlannedYouTubeItem, operation: &DiscoveryOperation| {
-                launches.set(launches.get() + 1);
-                if launches.get() == 1 {
+                if launches.fetch_add(1, Ordering::SeqCst) == 0 {
                     operation.request_cancel();
                 }
-                Ok(TranscriptInspectionResult {
-                    occurrence_id: item.public.occurrence_id.clone(),
-                    video_id: item.public.video_id.clone(),
-                    tracks: fake_tracks(&item.public.occurrence_id),
-                })
+                Ok(fake_result(item))
             };
+            // With one permit the first completion must prevent the next launch.
+            let _reserved = live.try_caption_permit().unwrap();
             let mut req = request(&plan, "inspect-cancel");
             req.occurrence_ids.reverse();
             let err = inspect_youtube_transcripts_with(&live, &store, req, &launcher).unwrap_err();
             assert_eq!(err.code, "DISCOVERY_CANCELLED");
-            assert_eq!(launches.get(), 1);
+            assert_eq!(launches.load(Ordering::SeqCst), 1);
             let result = inspect_youtube_transcripts_with(
                 &live,
                 &store,
@@ -1825,7 +2077,7 @@ mod tests {
                 &launcher,
             )
             .unwrap();
-            assert_eq!(launches.get(), 2);
+            assert_eq!(launches.load(Ordering::SeqCst), 2);
             assert_eq!(result.occurrences.len(), 2);
             for (answer, item) in result.occurrences.iter().zip(&plan.items) {
                 assert_eq!(answer.occurrence_id, item.public.occurrence_id);
@@ -1840,14 +2092,10 @@ mod tests {
                 FLAT_PLAYLIST,
             );
             let live = YouTubeLiveHandle::default();
-            let launches = Cell::new(0);
+            let launches = AtomicUsize::new(0);
             let launcher = |item: &PlannedYouTubeItem, _: &DiscoveryOperation| {
-                launches.set(launches.get() + 1);
-                Ok(TranscriptInspectionResult {
-                    occurrence_id: item.public.occurrence_id.clone(),
-                    video_id: item.public.video_id.clone(),
-                    tracks: fake_tracks(&item.public.occurrence_id),
-                })
+                launches.fetch_add(1, Ordering::SeqCst);
+                Ok(fake_result(item))
             };
             let first = inspect_youtube_transcripts_with(
                 &live,
@@ -1856,7 +2104,7 @@ mod tests {
                 &launcher,
             )
             .unwrap();
-            assert_eq!(launches.get(), 2);
+            assert_eq!(launches.load(Ordering::SeqCst), 2);
             assert_eq!(first.occurrences.len(), 2);
             assert_eq!(first.occurrences[0].tracks[0].language_tag, "it");
 
@@ -1868,7 +2116,7 @@ mod tests {
                 &launcher,
             )
             .unwrap();
-            assert_eq!(launches.get(), 2);
+            assert_eq!(launches.load(Ordering::SeqCst), 2);
             assert_eq!(second.occurrences, first.occurrences);
         }
 
@@ -1882,19 +2130,19 @@ mod tests {
             let _busy = live
                 .begin_discovery("busy-operation-05".to_string())
                 .unwrap();
-            let launches = Cell::new(0);
+            let launches = AtomicUsize::new(0);
             let error = inspect_youtube_transcripts_with(
                 &live,
                 &store,
                 request(&plan, "inspect-operation-05"),
                 &|_, _| {
-                    launches.set(launches.get() + 1);
+                    launches.fetch_add(1, Ordering::SeqCst);
                     Err(YouTubeInternalError::Helper("must not launch".to_string()))
                 },
             )
             .unwrap_err();
             assert_eq!(error.code, "RUNTIME_BUSY");
-            assert_eq!(launches.get(), 0);
+            assert_eq!(launches.load(Ordering::SeqCst), 0);
         }
 
         #[test]
@@ -1924,13 +2172,13 @@ mod tests {
                     ),
                 )
                 .unwrap();
-            let launched = std::cell::RefCell::new(Vec::new());
+            let launched = Mutex::new(Vec::new());
             let response = inspect_youtube_transcripts_with(
                 &live,
                 &store,
                 request(&plan, "inspect-operation-06"),
                 &|item, _| {
-                    launched.borrow_mut().push(item.public.video_id.clone());
+                    launched.lock().unwrap().push(item.public.video_id.clone());
                     Ok(TranscriptInspectionResult {
                         occurrence_id: item.public.occurrence_id.clone(),
                         video_id: item.public.video_id.clone(),
@@ -1939,7 +2187,7 @@ mod tests {
                 },
             )
             .unwrap();
-            assert_eq!(*launched.borrow(), vec!["def456_ZZ".to_string()]);
+            assert_eq!(*launched.lock().unwrap(), vec!["def456_ZZ".to_string()]);
             assert_eq!(response.occurrences.len(), 2);
             assert_eq!(response.occurrences[0].tracks.len(), 1);
             assert!(response.occurrences[1].tracks.is_empty());

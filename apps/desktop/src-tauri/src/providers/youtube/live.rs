@@ -66,6 +66,8 @@ struct ActiveDownload {
 pub struct YouTubeLiveHandle {
     used_operations: Mutex<HashSet<String>>,
     discovery: Mutex<Option<DiscoverySlot>>,
+    // Shared across all caption requests on the application runtime.
+    caption_permits: tokio::sync::Semaphore,
     active: Mutex<Option<ActiveDownload>>,
     most_recent: Mutex<Option<TransientRunSnapshot>>,
     sink: Mutex<Option<EventSink>>,
@@ -83,6 +85,7 @@ impl Default for YouTubeLiveHandle {
         Self {
             used_operations: Mutex::new(HashSet::new()),
             discovery: Mutex::new(None),
+            caption_permits: tokio::sync::Semaphore::new(2),
             active: Mutex::new(None),
             most_recent: Mutex::new(None),
             sink: Mutex::new(None),
@@ -190,6 +193,14 @@ impl YouTubeLiveHandle {
             },
         );
         Ok(())
+    }
+
+    pub(super) fn try_caption_permit(
+        &self,
+    ) -> Result<tokio::sync::SemaphorePermit<'_>, TransientRuntimeError> {
+        self.caption_permits
+            .try_acquire()
+            .map_err(|_| TransientRuntimeError::Busy)
     }
 
     /// Takes the single discovery slot (scan, transcript inspection, or a
