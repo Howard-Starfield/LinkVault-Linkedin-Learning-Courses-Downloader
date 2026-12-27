@@ -8,6 +8,7 @@
 
 mod control;
 pub use control::*;
+#[cfg(any(windows, test))]
 mod stdout_lines;
 
 #[cfg(windows)]
@@ -22,10 +23,8 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
 #[cfg(windows)]
-use std::sync::Mutex;
+use std::sync::{atomic::AtomicBool, Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
 
@@ -55,6 +54,7 @@ pub enum ManagedProcessContext<'a> {
     Discovery(&'a DiscoveryOperation),
 }
 
+#[cfg(windows)]
 impl ManagedProcessContext<'_> {
     fn control(&self) -> Option<&TransientRunControl> {
         match self {
@@ -519,8 +519,11 @@ pub fn run_test_in_parent(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TestFaultSelection {
     None,
+    #[cfg(any(windows, feature = "youtube-process-test"))]
     BeforeJobAssignment,
+    #[cfg(any(windows, feature = "youtube-process-test"))]
     ReaderStartup,
+    #[cfg(any(windows, feature = "youtube-process-test"))]
     Resume,
     #[cfg(feature = "youtube-process-test")]
     CreationAfterRoot,
@@ -1231,12 +1234,14 @@ fn digest_reader(file: &mut File) -> std::io::Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+#[cfg(windows)]
 fn read_bounded<R: Read>(reader: R, limit: usize) -> std::io::Result<(Vec<u8>, bool)> {
     read_bounded_with(reader, limit, &mut |_| {})
 }
 
-/// [`read_bounded`] that also shows every chunk it reads, including those past
+/// Like `read_bounded`, but shows every chunk it reads, including those past
 /// `limit`, to `on_chunk` before the cap is applied.
+#[cfg(any(windows, test))]
 fn read_bounded_with<R: Read>(
     mut reader: R,
     limit: usize,

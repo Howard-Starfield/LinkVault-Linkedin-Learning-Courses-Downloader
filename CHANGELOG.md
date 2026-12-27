@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### 0.2.31 candidate
+
+- YouTube downloads can proceed without captions when none are available. Links pasted during a download stay in the queue.
+- Windows helper tools can run in writable folders that grant Modify access without granting permission to delete arbitrary children. This fixes a misleading “application data directory is not writable” error on some secondary drives.
+- Download history opens faster, particularly on later pages. Uncached caption checks can run two at a time. Cancelling stops both helpers, and retries reuse completed checks.
+- The LinkedIn empty queue now links to the setup guide. Provider screens load on demand, and the newspaper reader keeps fewer off-screen images in memory.
+- Newspaper schedules skip missing minutes when clocks move forward and use the first occurrence of a repeated hour.
+- Updated the Windows runtime and tightened file handling. A failed update installation can be retried.
+
+**Database compatibility.** The first launch upgrades the library from schema 13 to 14 and creates a pre-migration backup in `LinkVaultData`. Older versions cannot open schema 14. To roll back, close LinkedVault, preserve the entire current data folder, and restore the pre-migration database in a clean data folder with the previous version. Changes since the backup will be absent from the restored library.
+
+See the [code signing policy](CODE_SIGNING.md) and [privacy policy](PRIVACY.md).
+
 ## 0.2.30 - 2026-10-13
 
 - **Videos with huge caption lists download again.** Caption info up to 64 MiB is accepted (one video printed 11 MB across 182 auto-caption languages), so starts no longer fail with `transcript inspection output exceeded the safety limit`. Oversized lists are trimmed while always keeping uploader captions, English and the original language.

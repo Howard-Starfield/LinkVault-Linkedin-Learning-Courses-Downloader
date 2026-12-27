@@ -380,7 +380,7 @@ impl TransientRunControl {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(crate) fn take_cleanup_verifier(&self) -> Option<Arc<dyn TransientCleanupVerifier>> {
         self.cleanup_verifiers
             .lock()
