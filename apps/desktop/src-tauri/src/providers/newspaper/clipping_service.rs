@@ -4477,7 +4477,10 @@ mod tests {
 
     #[test]
     fn persistence_gate_production_cleanup_is_delayed_and_detached_from_application_setup() {
-        let setup = include_str!("../../lib.rs");
+        let entry = include_str!("../../lib.rs");
+        assert!(entry.contains("app::startup::initialize_services(app)?"));
+        assert!(!entry.contains("run_deferred_cleanup"));
+        let setup = include_str!("../../app/startup.rs");
         let startup = include_str!("clipping_startup.rs");
         assert!(setup.contains("recover_and_schedule_reconciliation"));
         assert!(!setup.contains("run_deferred_cleanup"));

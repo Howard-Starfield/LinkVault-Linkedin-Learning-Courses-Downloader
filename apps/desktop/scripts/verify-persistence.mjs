@@ -188,11 +188,16 @@ const libSource = await readFile(
   path.join(rustSourceDirectory, "lib.rs"),
   "utf8",
 );
-if (!libSource.includes("initialize_database_with_diagnostics(&db_path")) {
+const startupSource = await readFile(
+  path.join(rustSourceDirectory, "app/startup.rs"),
+  "utf8",
+);
+if (!libSource.includes("app::startup::initialize_services(app)?") ||
+    !startupSource.includes("initialize_database_with_diagnostics(&db_path")) {
   fail("Tauri startup does not own explicit database initialization");
 }
 if (
-  !libSource.includes("DatabaseWriter::start") ||
+  !startupSource.includes("DatabaseWriter::start") ||
   !libSource.includes(".shutdown()")
 ) {
   fail("Tauri lifecycle does not start and drain the shared database writer");
