@@ -147,7 +147,9 @@ Open **Settings** at the bottom of the sidebar. Review the default folder and br
 
 LinkedVault stores its library and notes locally. Windows protects the saved LinkedIn session. The app checks GitHub for updates on launch and contacts providers and their delivery services for online content and scheduled work. Keep your session data and archive backups private.
 
-Respect copyright, provider terms, access controls and rate limits. LinkedVault is independent of the listed providers. To uninstall, back up your library, quit the app and choose **Settings → Apps → Installed apps → LinkedVault → Uninstall** in Windows. Check your chosen download folders separately.
+Only save material you have permission to keep. Account access alone does not grant permission to copy or redistribute content. Respect copyright, provider terms, access controls and rate limits. LinkedVault is independent of the listed providers.
+
+To uninstall, back up your library, quit the app and choose **Settings → Apps → Installed apps → LinkedVault → Uninstall** in Windows. Check your chosen download folders separately.
 
 ## Help and development
 
@@ -157,8 +159,9 @@ For bug reports include the app version, provider and steps to reproduce the pro
 
 ## License
 
-LinkedVault's original code is licensed under the MIT License. See
-[`LICENSE`](LICENSE) for the full text. Third-party dependencies retain their
+The [MIT License](LICENSE) covers LinkedVault's original code. It grants no
+rights to third-party content, services, trademarks or APIs.
+Third-party dependencies retain their
 own licenses; see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and the
 committed npm and Cargo lockfiles for dependency-specific information.
 Copyright (c) 2026 Howard Deng.
