@@ -8,7 +8,7 @@ use std::{
     },
 };
 
-use jiff::{civil::Date, Timestamp, Zoned};
+use jiff::{civil::Date, tz::TimeZone, Timestamp};
 use rusqlite::{params, Connection, OptionalExtension};
 use tauri::Manager;
 use url::Url;
@@ -172,9 +172,8 @@ pub(crate) async fn process_job(
         Ok(value) => value,
         Err(FetchError::Unavailable) => {
             let db_path = db_path.to_path_buf();
-            let retry_release = publication_is_today_or_future(&job.publication_date);
             return run_blocking(move || {
-                if retry_release {
+                if publication_is_today_or_future(&job.publication_date) {
                     schedule_release_retry(
                         &db_path,
                         &mut job,
@@ -198,18 +197,17 @@ pub(crate) async fn process_job(
         }
         Err(error) => {
             let db_path = db_path.to_path_buf();
-            let retry_release = publication_is_today_or_future(&job.publication_date)
-                && matches!(
-                    &error,
-                    FetchError::Manifest(
-                        manifest::ManifestError::InvalidContentType
-                            | manifest::ManifestError::HtmlBody
-                            | manifest::ManifestError::Empty
-                    )
-                );
+            let retry_release = matches!(
+                &error,
+                FetchError::Manifest(
+                    manifest::ManifestError::InvalidContentType
+                        | manifest::ManifestError::HtmlBody
+                        | manifest::ManifestError::Empty
+                )
+            );
             let error_message = error.to_string();
             return run_blocking(move || {
-                if retry_release {
+                if retry_release && publication_is_today_or_future(&job.publication_date) {
                     schedule_release_retry(
                         &db_path,
                         &mut job,
@@ -600,9 +598,14 @@ fn interrupted_state_on_connection(
 }
 
 pub(super) fn publication_is_today_or_future(publication_date: &str) -> bool {
-    Date::strptime("%Y-%m-%d", publication_date)
-        .map(|date| date >= Zoned::now().date())
-        .unwrap_or(false)
+    let Ok(date) = Date::strptime("%Y-%m-%d", publication_date) else {
+        return false;
+    };
+    // If the OS has no usable zone, defer rather than permanently marking
+    // a potentially unreleased edition unavailable based on UTC.
+    TimeZone::try_system()
+        .map(|zone| date >= zone.to_datetime(Timestamp::now()).date())
+        .unwrap_or(true)
 }
 
 pub(super) fn schedule_release_retry(

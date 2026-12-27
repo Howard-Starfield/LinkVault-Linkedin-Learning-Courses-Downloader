@@ -11,6 +11,10 @@ pub struct YouTubeError {
 }
 
 impl YouTubeError {
+    pub(crate) fn inspection_cancelled() -> Self {
+        Self::new("DISCOVERY_CANCELLED", "transcript inspection was cancelled")
+    }
+
     pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             code: code.into(),

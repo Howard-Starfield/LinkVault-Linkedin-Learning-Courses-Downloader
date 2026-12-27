@@ -87,6 +87,8 @@ zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls"] }
 
 [dev-dependencies]
+# Reuse the updater's verifier to check disposable CI installer signatures.
+minisign-verify = "0.3.2"
 wiremock = "0.6"
 
 [profile.release]
