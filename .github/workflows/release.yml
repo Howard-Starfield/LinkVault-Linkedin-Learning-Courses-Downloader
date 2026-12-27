@@ -10,9 +10,29 @@ permissions:
   contents: read
 
 jobs:
+  scope:
+    name: Check PR scope and attribution
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.scope.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: node --test .github/scripts/check-pr.test.cjs
+      - id: scope
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: node .github/scripts/check-pr.cjs --pr "$BASE_SHA" "$HEAD_SHA"
+
   msrv:
     name: Check minimum Rust version
-    if: github.event_name == 'pull_request'
+    needs: scope
+    if: github.event_name == 'pull_request' && needs.scope.outputs.docs_only != 'true'
     runs-on: windows-latest
     timeout-minutes: 45
     env:
@@ -34,6 +54,8 @@ jobs:
 
   verify:
     name: Verify Windows candidate
+    needs: scope
+    if: github.event_name == 'push' || needs.scope.outputs.docs_only != 'true'
     runs-on: windows-latest
     timeout-minutes: 90
     env:
@@ -90,7 +112,8 @@ jobs:
 
   upgrade:
     name: Rehearse Windows upgrade with disposable keys
-    if: github.event_name == 'pull_request'
+    needs: scope
+    if: github.event_name == 'pull_request' && needs.scope.outputs.docs_only != 'true'
     runs-on: windows-latest
     timeout-minutes: 90
     env:
