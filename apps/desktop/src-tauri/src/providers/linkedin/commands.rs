@@ -7,7 +7,7 @@ use super::path_library::{
 };
 use super::placement::OutputRoot;
 use crate::app::database_writer::DatabaseWriter;
-use crate::artifact_downloader::{ArtifactHttpClient, CancellationFlag};
+use crate::artifact_downloader::{ArtifactHttpClient, CancellationFlag, DownloadCancellation};
 use crate::auth::{
     select_first_valid_browser_token, validate_li_at_with_client, BrowserSource,
     ReqwestLinkedInHomeClient, ValidatedLinkedInSession,
@@ -39,18 +39,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
-};
+use std::sync::{atomic::Ordering, Arc, Mutex};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub struct LinkVaultState {
     db_path: PathBuf,
     token_path: PathBuf,
-    download_cancellation: Arc<AtomicBool>,
-    download_paused: Arc<AtomicBool>,
+    download: DownloadCancellation,
     session_token: Arc<Mutex<Option<String>>>,
 }
 
@@ -59,24 +55,21 @@ impl LinkVaultState {
     pub fn new(db_path: PathBuf) -> Self {
         Self::with_shared_flags(
             db_path,
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
+            DownloadCancellation::default(),
             Arc::new(Mutex::new(None)),
         )
     }
 
-    pub fn with_shared_flags(
+    pub(crate) fn with_shared_flags(
         db_path: PathBuf,
-        download_cancellation: Arc<AtomicBool>,
-        download_paused: Arc<AtomicBool>,
+        download: DownloadCancellation,
         session_token: Arc<Mutex<Option<String>>>,
     ) -> Self {
         let token_path = db_path.with_file_name("linkvault.li_at.dpapi");
         Self {
             db_path,
             token_path,
-            download_cancellation,
-            download_paused,
+            download,
             session_token,
         }
     }
@@ -86,28 +79,25 @@ impl LinkVaultState {
     }
 
     fn reset_download_cancellation(&self) -> DownloadCancellation {
-        self.download_cancellation.store(false, Ordering::SeqCst);
-        self.download_paused.store(false, Ordering::SeqCst);
+        self.download.cancelled.store(false, Ordering::SeqCst);
+        self.download.paused.store(false, Ordering::SeqCst);
         self.download_cancellation()
     }
 
     fn request_download_cancellation(&self) {
-        self.download_cancellation.store(true, Ordering::SeqCst);
+        self.download.cancelled.store(true, Ordering::SeqCst);
     }
 
     fn download_cancellation(&self) -> DownloadCancellation {
-        DownloadCancellation {
-            cancelled: Arc::clone(&self.download_cancellation),
-            paused: Arc::clone(&self.download_paused),
-        }
+        self.download.clone()
     }
 
     fn set_download_paused(&self, paused: bool) {
-        self.download_paused.store(paused, Ordering::SeqCst);
+        self.download.paused.store(paused, Ordering::SeqCst);
     }
 
     fn is_download_paused(&self) -> bool {
-        self.download_paused.load(Ordering::SeqCst)
+        self.download.paused.load(Ordering::SeqCst)
     }
 
     fn session_token_slot(&self) -> Arc<Mutex<Option<String>>> {
@@ -120,7 +110,7 @@ impl LinkVaultState {
 
     #[cfg(test)]
     fn is_download_cancellation_requested(&self) -> bool {
-        self.download_cancellation.load(Ordering::SeqCst)
+        self.download.cancelled.load(Ordering::SeqCst)
     }
 
     #[cfg(test)]
@@ -134,8 +124,7 @@ impl LinkVaultState {
         LinkedInCommandHandles {
             db_path: self.db_path.clone(),
             token_path: self.token_path.clone(),
-            download_cancellation: Arc::clone(&self.download_cancellation),
-            download_paused: Arc::clone(&self.download_paused),
+            download: self.download.clone(),
         }
     }
 }
@@ -154,8 +143,7 @@ impl LinkVaultState {
 struct LinkedInCommandHandles {
     db_path: PathBuf,
     token_path: PathBuf,
-    download_cancellation: Arc<AtomicBool>,
-    download_paused: Arc<AtomicBool>,
+    download: DownloadCancellation,
 }
 
 impl LinkedInCommandHandles {
@@ -168,20 +156,20 @@ impl LinkedInCommandHandles {
     }
 
     fn is_download_paused(&self) -> bool {
-        self.download_paused.load(Ordering::SeqCst)
+        self.download.paused.load(Ordering::SeqCst)
     }
 
     fn set_download_paused(&self, paused: bool) {
-        self.download_paused.store(paused, Ordering::SeqCst);
+        self.download.paused.store(paused, Ordering::SeqCst);
     }
 
     fn request_download_cancellation(&self) {
-        self.download_cancellation.store(true, Ordering::SeqCst);
+        self.download.cancelled.store(true, Ordering::SeqCst);
     }
 
     fn reset_download_cancellation(&self) {
-        self.download_cancellation.store(false, Ordering::SeqCst);
-        self.download_paused.store(false, Ordering::SeqCst);
+        self.download.cancelled.store(false, Ordering::SeqCst);
+        self.download.paused.store(false, Ordering::SeqCst);
     }
 
     fn history_file_path(&self) -> PathBuf {
@@ -205,28 +193,12 @@ impl LinkedInCommandHandles {
     /// can prove the handle and the state observe the same atomic.
     #[cfg(test)]
     fn cancellation_requested(&self) -> bool {
-        self.download_cancellation.load(Ordering::SeqCst)
+        self.download.cancelled.load(Ordering::SeqCst)
     }
 
     #[cfg(test)]
     fn token_path(&self) -> &Path {
         &self.token_path
-    }
-}
-
-#[derive(Clone)]
-struct DownloadCancellation {
-    cancelled: Arc<AtomicBool>,
-    paused: Arc<AtomicBool>,
-}
-
-impl CancellationFlag for DownloadCancellation {
-    fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
-    }
-
-    fn is_paused(&self) -> bool {
-        self.paused.load(Ordering::SeqCst)
     }
 }
 
@@ -1169,7 +1141,7 @@ pub async fn process_next_queued_download_with_saved_token(
     })
     .await
     .map_err(|error| error.to_string())??;
-    if drained.processed {
+    if drained.processed || cancellation.is_shutting_down() {
         return Ok(drain_outcome_to_process_response(drained));
     }
     let token_and_session = tauri::async_runtime::spawn_blocking(move || {
@@ -1222,12 +1194,15 @@ pub async fn process_queued_download_batch_with_saved_token(
             cancelled_artifacts: 0,
         };
         loop {
-            if cancellation.is_cancelled() {
+            if cancellation.is_cancelled() || cancellation.is_shutting_down() {
                 return Ok(combined);
             }
             let outcome = runtime
                 .drain_type("linkedin_download")
                 .map_err(|error| error.to_string())?;
+            if cancellation.is_shutting_down() {
+                return Ok(combined);
+            }
             if !outcome.processed {
                 break;
             }
@@ -1311,7 +1286,7 @@ pub async fn process_next_queued_download_from_browser_source(
         *slot = None;
     }
     let drained = drained??;
-    if drained.processed {
+    if drained.processed || cancellation.is_shutting_down() {
         return Ok(drain_outcome_to_process_response(drained));
     }
     let quiz_assessments =
@@ -1403,7 +1378,7 @@ fn process_queued_download_batch_with_clients(
     };
 
     loop {
-        if cancellation.is_cancelled() {
+        if cancellation.is_cancelled() || cancellation.is_shutting_down() {
             return Ok(combined);
         }
 
@@ -1484,8 +1459,7 @@ fn merge_process_response(
 
 fn sleep_between_queued_courses(delay_seconds: u32, cancellation: &impl CancellationFlag) {
     for _ in 0..delay_seconds {
-        cancellation.wait_if_paused();
-        if cancellation.is_cancelled() {
+        if cancellation.wait_if_paused().is_err() || cancellation.is_cancelled() {
             return;
         }
         thread::sleep(std::time::Duration::from_secs(1));
@@ -4134,12 +4108,10 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn retry_failed_download_removes_terminal_run_and_requeues_same_id() {
-        let (_dir, runtime, connection) = workflow_harness();
+    fn queue_retry_test_job(runtime: &WorkflowRuntime, connection: &Connection) -> String {
         let response = queue_download_jobs(
-            &runtime,
-            &connection,
+            runtime,
+            connection,
             StartDownloadRequest {
                 course_urls: "https://www.linkedin.com/learning/sample-course".to_string(),
                 output_dir: "C:/downloads".to_string(),
@@ -4158,7 +4130,119 @@ mod tests {
             200,
         )
         .unwrap();
-        let job_id = response.jobs[0].id.clone();
+        response.jobs[0].id.clone()
+    }
+
+    #[test]
+    fn quit_prevents_batch_drain_from_failing_queued_linkedin_runs() {
+        use super::super::executor::LinkedInDownloadExecutor;
+        let (dir, runtime, connection, writer) = workflow_harness_with_writer();
+        runtime.register_executor(Arc::new(LinkedInDownloadExecutor {
+            db_path: dir.path().join("linkvault.sqlite3"),
+            path_library: PathLibrary::new(writer.clone()),
+            token_path: dir.path().join("unused.dpapi"),
+            cancellation: DownloadCancellation::new(runtime.shutdown_signal()),
+            session_token: Arc::default(),
+        }));
+        let job_id = queue_retry_test_job(&runtime, &connection);
+        let first = runtime.get_run(job_id.clone()).unwrap().unwrap();
+        runtime
+            .submit_linkedin_download(
+                "second".to_string(),
+                "second-course".to_string(),
+                first.request_json,
+                first.output_root,
+                201,
+                None,
+            )
+            .unwrap();
+        runtime.shutdown();
+        assert!(!runtime.drain_type("linkedin_download").unwrap().processed);
+        let runs = runtime.list_linkedin_runs(10).unwrap();
+        assert_eq!(runs.len(), 2);
+        assert!(runs.iter().all(|run| run.state == RunState::Queued));
+        writer.shutdown().unwrap();
+    }
+
+    #[test]
+    fn quit_joins_paused_linkedin_worker_and_restart_allows_retry() {
+        use super::super::executor::LinkedInDownloadExecutor;
+        use crate::workflow::domain::types::{RunRecord, StepRecord};
+        use crate::workflow::ports::executor::{ExecutorOutcome, StepExecutor};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        // Wait for worker entry, not just the claim (shutdown can release an unstarted claim).
+        struct ObservedExecutor(LinkedInDownloadExecutor, mpsc::Sender<()>);
+        impl StepExecutor for ObservedExecutor {
+            fn workflow_type(&self) -> &'static str {
+                self.0.workflow_type()
+            }
+
+            fn execute(&self, run: &RunRecord, step: &StepRecord) -> ExecutorOutcome {
+                self.1.send(()).unwrap();
+                self.0.execute(run, step)
+            }
+        }
+
+        let (dir, runtime, connection, writer) = workflow_harness_with_writer();
+        let db_path = dir.path().join("linkvault.sqlite3");
+        let control = DownloadCancellation::new(runtime.shutdown_signal());
+        let state = LinkVaultState::with_shared_flags(
+            db_path.clone(),
+            control.clone(),
+            Arc::new(Mutex::new(None)),
+        );
+        state.command_handles().set_download_paused(true);
+        let executor = LinkedInDownloadExecutor {
+            db_path,
+            path_library: PathLibrary::new(writer.clone()),
+            token_path: dir.path().join("unused.dpapi"),
+            cancellation: control.clone(),
+            session_token: state.session_token_slot(),
+        };
+        let (entered, ready) = mpsc::channel();
+        runtime.register_executor(Arc::new(ObservedExecutor(executor, entered)));
+        let job_id = queue_retry_test_job(&runtime, &connection);
+        runtime.start_supervisor().unwrap();
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!control.is_shutting_down());
+        assert!(control.is_paused());
+        let (tx, done) = mpsc::channel();
+        let shutdown = thread::spawn(move || {
+            runtime.shutdown();
+            tx.send(()).unwrap();
+        });
+        if done.recv_timeout(Duration::from_secs(3)).is_err() {
+            // Never leave a stuck worker behind on regression.
+            state.set_download_paused(false);
+            panic!("Quit blocked waiting for a paused LinkedIn worker");
+        }
+        shutdown.join().unwrap();
+        assert!(control.is_shutting_down());
+        assert!(control.is_paused());
+        assert!(!control.is_cancelled());
+        assert!(state.reset_download_cancellation().is_shutting_down());
+
+        let restarted = WorkflowRuntime::new(writer.clone());
+        assert_eq!(restarted.reconcile_linkedin_after_restart(210).unwrap(), 0);
+        let run = restarted.get_run(job_id.clone()).unwrap().unwrap();
+        assert_eq!(run.state, RunState::Failed);
+        assert!(run
+            .error_message
+            .unwrap()
+            .contains("interrupted by app exit"));
+        retry_failed_download_job_inner(&restarted, &connection, job_id.clone(), 220).unwrap();
+        let retried = restarted.get_run(job_id).unwrap().unwrap();
+        assert_eq!(retried.state, RunState::Queued);
+        restarted.shutdown();
+        writer.shutdown().unwrap();
+    }
+
+    #[test]
+    fn retry_failed_download_removes_terminal_run_and_requeues_same_id() {
+        let (_dir, runtime, connection) = workflow_harness();
+        let job_id = queue_retry_test_job(&runtime, &connection);
         runtime.cancel_run(job_id.clone(), 210).unwrap();
         assert_eq!(
             runtime.get_run(job_id.clone()).unwrap().unwrap().state,

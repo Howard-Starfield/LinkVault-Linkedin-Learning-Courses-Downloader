@@ -166,7 +166,15 @@ pub fn process_prepared_job_and_download_artifacts_with_quiz_assessments(
         Some("Started course metadata fetch."),
     )?;
 
-    cancellation.wait_if_paused();
+    if let Err(error) = cancellation.wait_if_paused() {
+        crate::cache::record_interrupted_job(
+            library.writer(),
+            queued_job.id,
+            timestamp,
+            error.to_string(),
+        )?;
+        return Err(error.into());
+    }
     if cancellation.is_cancelled() {
         transition_job_status(
             connection,
@@ -222,6 +230,15 @@ pub fn process_prepared_job_and_download_artifacts_with_quiz_assessments(
     ) {
         Ok(summary) => summary,
         Err(error) => {
+            if matches!(error, ArtifactDownloadError::Interrupted) {
+                crate::cache::record_interrupted_job(
+                    library.writer(),
+                    queued_job.id,
+                    timestamp,
+                    error.to_string(),
+                )?;
+                return Err(error.into());
+            }
             if let Some(reason) = queue_stop_reason_for_artifact_error(&error) {
                 append_queue_stop_event(connection, &queued_job.id, reason, timestamp)?;
             }
@@ -1675,6 +1692,145 @@ mod tests {
         assert_eq!(types, vec!["quiz", "study_guide"]);
         assert!(study_markdown.contains("Transcript sentence."));
         assert!(study_markdown.contains("1. Checkpoint?"));
+    }
+
+    #[test]
+    fn persistence_gate_linkedin_quit_during_paused_write_settles_only_interrupted_job() {
+        use crate::artifact_downloader::DownloadCancellation;
+        use crate::workflow::WorkflowRuntime;
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        struct PauseDuringResponse(DownloadCancellation);
+        impl ArtifactHttpClient for PauseDuringResponse {
+            fn get_bytes(
+                &mut self,
+                url: &str,
+            ) -> Result<ArtifactHttpResponse, ArtifactDownloadError> {
+                assert_eq!(url, "https://cdn.example.test/welcome.mp4");
+                self.0.paused.store(true, Ordering::SeqCst);
+                Ok(ArtifactHttpResponse {
+                    status: 200,
+                    bytes: b"video".to_vec(),
+                })
+            }
+        }
+
+        let (_directory, connection, library) = initialized_connection();
+        let output = tempdir().unwrap();
+        let mut job = sample_job("job-1", "queued", 100);
+        job.output_dir = output.path().to_string_lossy().to_string();
+        insert_job(&connection, &job).unwrap();
+        insert_job(&connection, &sample_job("job-2", "queued", 101)).unwrap();
+        let staged = output
+            .path()
+            .join("Sample Course/01 - Getting started/01 - Welcome video.mp4.part");
+        let runtime = WorkflowRuntime::new(library.writer().clone());
+        let control = DownloadCancellation::new(runtime.shutdown_signal());
+        let mut client = PauseDuringResponse(control.clone());
+        let mut course_client = FakeCourseApiClient::new(vec![
+            ("fields=chapters,title,exerciseFiles", metadata_fixture()),
+            (
+                "https://www.linkedin.com/learning/sample-course",
+                r#"https://files3.lynda.com/secure/courses/123/exercises/exercise.zip?token=fresh"#,
+            ),
+            ("resolution=_1080", selected_video_fixture()),
+        ]);
+        std::thread::scope(|scope| {
+            let quit = scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !staged.exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let saw_staging = staged.exists();
+                runtime.shutdown();
+                // Bound the test even if the pause loop regresses.
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while staged.exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let interrupted_while_paused = !staged.exists();
+                control.paused.store(false, Ordering::SeqCst);
+                assert!(saw_staging && interrupted_while_paused);
+            });
+            let result = process_next_queued_job_and_download_artifacts(
+                &library,
+                &connection,
+                &mut course_client,
+                &mut client,
+                &control,
+                200,
+            );
+            quit.join().unwrap();
+            assert!(matches!(
+                result,
+                Err(DownloadOrchestrationError::Artifact(
+                    ArtifactDownloadError::Interrupted
+                ))
+            ));
+        });
+
+        assert!(!staged.exists());
+        assert!(!staged.with_extension("").exists());
+        let artifacts = list_artifacts_for_job(&connection, "job-1").unwrap();
+        assert!(artifacts
+            .iter()
+            .any(|a| a.artifact_type == "video" && a.status == "failed"));
+        assert!(artifacts
+            .iter()
+            .all(|a| matches!(a.status.as_str(), "completed" | "failed")));
+        assert_eq!(
+            get_job(&connection, "job-1").unwrap().unwrap().status,
+            "failed"
+        );
+        assert_eq!(
+            get_job(&connection, "job-2").unwrap().unwrap().status,
+            "queued"
+        );
+    }
+
+    #[test]
+    fn quit_before_metadata_fetch_leaves_job_retryable_and_queue_untouched() {
+        struct Quitting;
+        impl CancellationFlag for Quitting {
+            fn is_cancelled(&self) -> bool {
+                false
+            }
+
+            fn is_shutting_down(&self) -> bool {
+                true
+            }
+        }
+
+        let (_directory, connection, library) = initialized_connection();
+        insert_job(&connection, &sample_job("job-1", "queued", 100)).unwrap();
+        insert_job(&connection, &sample_job("job-2", "queued", 101)).unwrap();
+        let result = process_next_queued_job_and_download_artifacts(
+            &library,
+            &connection,
+            &mut FakeCourseApiClient::new(vec![]),
+            &mut FakeArtifactClient::new(vec![]),
+            &Quitting,
+            200,
+        );
+
+        assert!(matches!(
+            result,
+            Err(DownloadOrchestrationError::Artifact(
+                ArtifactDownloadError::Interrupted
+            ))
+        ));
+        assert_eq!(
+            get_job(&connection, "job-1").unwrap().unwrap().status,
+            "failed"
+        );
+        assert_eq!(
+            get_job(&connection, "job-2").unwrap().unwrap().status,
+            "queued"
+        );
+        assert!(list_artifacts_for_job(&connection, "job-1")
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

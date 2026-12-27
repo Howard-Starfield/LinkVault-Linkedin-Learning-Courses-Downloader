@@ -9,6 +9,7 @@ use crate::app::database_diagnostics::{
     DatabaseDiagnosticInput, DatabaseDiagnosticKind, DatabaseDiagnosticOutcome,
     DatabaseDiagnostics, DatabaseErrorClass, DatabaseProvider,
 };
+use crate::app::database_writer::{DatabaseWriteContext, DatabaseWriteError, DatabaseWriter};
 use rusqlite::{
     backup::Backup, params, Connection, OptionalExtension, Result, TransactionBehavior,
 };
@@ -553,6 +554,8 @@ fn migrate_artifacts_known_types(connection: &Connection) -> Result<()> {
 #[derive(Debug, Error)]
 pub enum CacheError {
     #[error(transparent)]
+    Writer(#[from] DatabaseWriteError),
+    #[error(transparent)]
     Sql(#[from] rusqlite::Error),
     #[error("setting key may contain secret material and must not be stored in SQLite: {0}")]
     SecretSettingKey(String),
@@ -857,28 +860,54 @@ pub fn reconcile_active_jobs_after_restart(
                 },
             )?;
         } else {
-            transition_job_status(
+            fail_interrupted_job(
                 connection,
                 &job.id,
-                "failed",
                 restarted_at,
-                Some(
-                    "Job was active when LinkedVault restarted and was marked failed for recovery.",
-                ),
-            )?;
-            connection.execute(
-                r#"
-                UPDATE artifacts
-                SET status = 'failed', updated_at = ?2
-                WHERE job_id = ?1 AND status IN ('pending', 'active')
-                "#,
-                params![&job.id, restarted_at],
+                "Job was active when LinkedVault restarted and was marked failed for recovery.",
             )?;
         }
         reconciled += 1;
     }
 
     Ok(reconciled)
+}
+
+pub(crate) fn record_interrupted_job(
+    writer: &DatabaseWriter,
+    job_id: String,
+    timestamp: i64,
+    message: String,
+) -> CacheResult<()> {
+    let context = DatabaseWriteContext {
+        operation: "fail_interrupted_job",
+        provider: DatabaseProvider::Linkedin,
+        workflow_id: Some(job_id.clone()),
+    };
+    writer.execute(context, move |connection| {
+        match fail_interrupted_job(connection, &job_id, timestamp, &message) {
+            Err(CacheError::Sql(error)) => Err(error.into()),
+            result => Ok(result),
+        }
+    })?
+}
+
+/// Quit and restart recovery must agree on the job and all unfinished artifacts.
+fn fail_interrupted_job(
+    connection: &Connection,
+    job_id: &str,
+    timestamp: i64,
+    message: &str,
+) -> CacheResult<()> {
+    let tx = connection.unchecked_transaction()?;
+    transition_job_status(&tx, job_id, "failed", timestamp, Some(message))?;
+    tx.execute(
+        "UPDATE artifacts SET status = 'failed', updated_at = ?2
+         WHERE job_id = ?1 AND status IN ('pending', 'active')",
+        params![job_id, timestamp],
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 pub fn retry_failed_job(
@@ -2481,6 +2510,39 @@ mod tests {
             transition_job_status(&connection, "missing-job", "active", 100, None),
             Err(CacheError::JobNotFound(job_id)) if job_id == "missing-job"
         ));
+    }
+
+    #[test]
+    fn interruption_rolls_back_job_and_event_if_artifact_update_fails() {
+        let connection = initialized_connection();
+        insert_job(&connection, &sample_job("job", "active", 100)).unwrap();
+        upsert_artifact(
+            &connection,
+            &ArtifactRecord {
+                id: "video".to_string(),
+                job_id: "job".to_string(),
+                artifact_type: "video".to_string(),
+                path: "video.mp4".to_string(),
+                status: "active".to_string(),
+                size_bytes: None,
+                created_at: 100,
+                updated_at: 100,
+            },
+        )
+        .unwrap();
+        connection
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_artifact BEFORE UPDATE ON artifacts
+             BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+            )
+            .unwrap();
+
+        assert!(fail_interrupted_job(&connection, "job", 200, "interrupted").is_err());
+        assert_eq!(
+            get_job(&connection, "job").unwrap().unwrap().status,
+            "active"
+        );
+        assert!(list_job_events(&connection, "job").unwrap().is_empty());
     }
 
     #[test]
