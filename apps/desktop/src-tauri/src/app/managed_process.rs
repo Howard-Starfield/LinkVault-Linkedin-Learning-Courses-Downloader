@@ -80,6 +80,20 @@ impl ManagedProcessContext<'_> {
         }
     }
 
+    fn reserve_cleanup(&self) -> Result<control::CleanupSlot<'_>, ManagedProcessError> {
+        let registry = match self {
+            Self::Run(control) => &control.cleanup,
+            Self::Discovery(operation) => &operation.cleanup,
+        };
+        registry.reserve().ok_or_else(|| {
+            self.fail_closed_discovery();
+            ManagedProcessError::HelperTemp(
+                "Previous helper workspaces could not be cleaned. Close other apps and try again."
+                    .into(),
+            )
+        })
+    }
+
     fn fail_closed_discovery(&self) {
         if let Self::Discovery(operation) = self {
             operation.request_cancel();
@@ -489,6 +503,10 @@ pub fn run_test_in_parent(
     require_cleanup_context(fault, context.as_ref())?;
     #[cfg(windows)]
     {
+        let _slot = context
+            .as_ref()
+            .map(ManagedProcessContext::reserve_cleanup)
+            .transpose()?;
         let capability = match fault {
             TestFaultSelection::CreationAfterRoot => {
                 HelperTempCapability::create_for_test_creation_failure(parent, true)
@@ -566,6 +584,10 @@ fn run_resolved(
 ) -> Result<ManagedProcessOutput, ManagedProcessError> {
     #[cfg(windows)]
     {
+        let _slot = context
+            .as_ref()
+            .map(ManagedProcessContext::reserve_cleanup)
+            .transpose()?;
         let capability = HelperTempCapability::create()
             .map_err(|error| map_helper_temp_error(error, context.as_ref()))?;
         run_with_capability(
@@ -684,10 +706,9 @@ fn register_helper_temp_error(
         _ => None,
     };
     if let (Some(context), Some(verifier)) = (context, verifier) {
-        // Registration is the safety boundary.  The caller receives only the
-        // path-free typed error; runtime admission decides how to expose a
-        // registration failure (already-quarantined/invalid transition).
-        let _ = context.register_cleanup_verifier(verifier);
+        if context.register_cleanup_verifier(verifier).is_err() {
+            eprintln!("YouTube workspace cleanup registration exceeded its reservation");
+        }
         context.fail_closed_discovery();
     }
     // Do not include the app-owned absolute path at the command boundary.
@@ -707,7 +728,10 @@ fn register_helper_temp_recovery(
         // Cleanup recovery is identity-held and must be registered before the
         // error leaves this boundary.  The verifier owns the same recovery
         // object even when a later retry fails.
-        let _ = context.register_cleanup_verifier(verifier);
+        if context.register_cleanup_verifier(verifier).is_err() {
+            context.fail_closed_discovery();
+            eprintln!("YouTube workspace cleanup registration exceeded its reservation");
+        }
         if fail_closed {
             context.fail_closed_discovery();
         }
@@ -759,6 +783,8 @@ impl TransientCleanupVerifier for HelperTempCleanupVerifier {
                         return Err(TransientCleanupVerificationError::Unproven);
                     }
                 }
+            } else if matches!(&*state, HelperTempCleanupVerifierState::PermanentUnproven) {
+                return Err(TransientCleanupVerificationError::NoRecovery);
             } else if matches!(&*state, HelperTempCleanupVerifierState::Settled) {
                 return Ok(());
             } else {
@@ -1432,6 +1458,58 @@ mod tests {
         assert!(spec.args[1].to_string_lossy().starts_with("deno:"));
         assert_eq!(spec.args[2], "--ffmpeg-location");
         assert_eq!(spec.args[4], "--ignore-config");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn helper_capacity_is_reserved_before_launch_and_reclaimed_without_losing_roots() {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct Retry(AtomicUsize);
+        impl TransientCleanupVerifier for Retry {
+            fn verify_cleanup(&self) -> Result<(), TransientCleanupVerificationError> {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(TransientCleanupVerificationError::Unproven)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let control = TransientRunControl::default();
+        let context = ManagedProcessContext::Run(&control);
+        let mut roots = Vec::new();
+        for _ in 0..MAX_RETAINED_CLEANUP_VERIFIERS {
+            let _slot = context.reserve_cleanup().unwrap();
+            let root = Arc::new(Retry::default());
+            context.register_cleanup_verifier(root.clone()).unwrap();
+            roots.push(root);
+        }
+        // The first attempt to make room fails. No new workspace gets created.
+        assert!(context.reserve_cleanup().is_err());
+        let last = Arc::new(Retry::default());
+        {
+            let _slot = context.reserve_cleanup().expect("second retry succeeds");
+            context.register_cleanup_verifier(last.clone()).unwrap();
+        }
+        roots.push(last);
+        assert!(!control.retry_cleanup_verifiers());
+        assert!(control.retry_cleanup_verifiers());
+        assert!(roots.iter().all(|v| v.0.load(Ordering::SeqCst) == 2));
+
+        // An unrecoverable error stays unproven but has no identity to retain.
+        for _ in 0..MAX_RETAINED_CLEANUP_VERIFIERS {
+            context
+                .register_cleanup_verifier(Arc::new(HelperTempCleanupVerifier::permanent()))
+                .unwrap();
+        }
+        let _slot = context
+            .reserve_cleanup()
+            .expect("permanent errors release capacity");
+        drop(_slot);
+        assert!(!control.retry_cleanup_verifiers());
     }
 
     #[cfg(windows)]

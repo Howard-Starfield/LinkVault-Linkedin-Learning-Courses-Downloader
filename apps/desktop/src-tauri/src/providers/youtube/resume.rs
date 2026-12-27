@@ -8,8 +8,8 @@
 //!   workflow supervisor (no new scheduler or loop). When no download or
 //!   discovery is active it resumes one `auto_pending` run at a time: it
 //!   re-checks helpers, the run's own output folder and free disk space,
-//!   then attaches the live control and calls `begin_resume`, which durably
-//!   spends the one-shot budget **before** the supervisor can claim the run.
+//!   then calls `begin_resume`, which durably
+//!   spends the one-shot budget **before** live publication and supervisor claim.
 //! * [`continue_run`] is the user's Continue button: the same admission with
 //!   the manual trigger, idempotent under double clicks.
 //! * A resumed attempt that fails does not retry and does not fail the run:
@@ -254,11 +254,15 @@ pub fn keep_staging_after(code: &str) -> bool {
 /// Failures even a fresh run pauses on instead of failing: after a complete
 /// download (the file could not be verified, the manifest could not be
 /// written) so Continue only repeats the finish, and a staging directory that
-/// is briefly held by another attempt.
+/// is briefly held by another attempt. A helper workspace fault can also
+/// surface after a successful transfer. Continue revalidates before reuse.
 pub fn pauses_even_when_fresh(code: &str) -> bool {
     matches!(
         code,
-        "OUTPUT_VERIFY_FAILED" | "MEDIA_VERIFY_FAILED" | "STAGING_BUSY"
+        "OUTPUT_VERIFY_FAILED"
+            | "MEDIA_VERIFY_FAILED"
+            | "STAGING_BUSY"
+            | "HELPER_TEMP_ROOT_INVALID"
     )
 }
 
@@ -538,26 +542,27 @@ pub fn attach_and_begin(
         .ok()
         .flatten()
         .map_or(0, |record| record.last_revision);
+    let mut snapshot = super::live::initial_snapshot(
+        run.id.clone(),
+        request.client_submission_id,
+        request.plan_fingerprint,
+        &request.work_items,
+    );
+    snapshot.revision = snapshot.revision.max(base_revision.saturating_add(1));
     let result = runtime.with_drain_lock(|| {
-        live.attach_run_at(
-            run.id.clone(),
-            request.client_submission_id.clone(),
-            request.plan_fingerprint.clone(),
-            &request.work_items,
-            base_revision,
-        )
-        .map_err(YouTubeError::from)?;
-        match runtime.begin_resume(run.id.clone(), trigger, now) {
-            Ok(true) => Ok(Admission::Started),
-            Ok(false) => {
-                live.clear_run(&run.id);
-                Ok(Admission::NotResumable)
-            }
-            Err(error) => {
-                live.clear_run(&run.id);
-                Err(YouTubeError::new("RESUME_FAILED", error.to_string()))
-            }
+        if runtime.is_shutting_down() {
+            return Err(crate::app::managed_process::TransientRuntimeError::ShuttingDown.into());
         }
+        let attached = live.attach_after_commit(snapshot, || {
+            runtime
+                .begin_resume(run.id.clone(), trigger, now)
+                .map_err(|error| YouTubeError::new("RESUME_FAILED", error.to_string()))
+        })?;
+        Ok(if attached.is_some() {
+            Admission::Started
+        } else {
+            Admission::NotResumable
+        })
     });
     drop(guard);
     result
@@ -694,7 +699,11 @@ pub fn auto_resume_next(
         return Ok(AutoResumeStep::Idle);
     };
     let now = jiff::Timestamp::now().as_second();
-    match preflight(&run, &resume) {
+    let decision = preflight(&run, &resume);
+    if runtime.is_shutting_down() {
+        return Ok(AutoResumeStep::Waiting);
+    }
+    match decision {
         Preflight::Wait => Ok(AutoResumeStep::Waiting),
         Preflight::Park { code, reason } => {
             runtime.park_for_user(
@@ -709,7 +718,12 @@ pub fn auto_resume_next(
         Preflight::Go => match attach_and_begin(runtime, live, &run, ResumeTrigger::Auto) {
             Ok(Admission::Started) => Ok(AutoResumeStep::Started),
             Ok(Admission::NotResumable) => Ok(AutoResumeStep::Parked),
-            Err(error) if error.code == "RUNTIME_BUSY" || error.code == "RUN_ALREADY_ACTIVE" => {
+            Err(error)
+                if matches!(
+                    error.code.as_str(),
+                    "RUNTIME_BUSY" | "RUN_ALREADY_ACTIVE" | "APP_SHUTTING_DOWN"
+                ) =>
+            {
                 Ok(AutoResumeStep::Waiting)
             }
             Err(error) => {
@@ -736,6 +750,10 @@ pub enum AutoResumeStep {
 }
 
 impl SupervisorHook for YoutubeResumeSupervisor {
+    fn shutdown(&self) {
+        self.live.shutdown();
+    }
+
     fn reconcile(&self, runtime: &WorkflowRuntime, now: i64) -> Result<Option<i64>, WorkflowError> {
         if runtime.is_shutting_down() || auto_pending(runtime)?.is_empty() {
             return Ok(None);

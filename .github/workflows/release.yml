@@ -92,7 +92,10 @@ jobs:
         with:
           tool: cargo-audit@0.22.2
       - run: node --test apps/desktop/scripts/release-manifest.test.mjs
-      - run: cargo audit --file apps/desktop/src-tauri/Cargo.lock
+      - name: Test Windows audit guard
+        run: node --test .github/scripts/audit-windows.test.cjs
+      - name: Audit Cargo lockfile and verify Windows dependency scope
+        run: node .github/scripts/audit-windows.cjs
       - run: npm run verify:no-any
       - run: npm run verify:youtube-ui
       - run: npm run verify:linkedin-artifact-row

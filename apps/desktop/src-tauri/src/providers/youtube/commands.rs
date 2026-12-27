@@ -692,62 +692,36 @@ fn start_youtube_download_blocking(
         .map(|item| item.video_id.clone())
         .unwrap_or_else(|| run_id.clone());
     let output_dir = request.output_dir.clone();
-    runtime.with_drain_lock(|| {
-        live.attach_run(
-            run_id.clone(),
-            request.client_submission_id.clone(),
-            plan_fingerprint.clone(),
-            &work_items,
-        )
-        .map_err(YouTubeError::from)?;
-        match runtime.submit_youtube_download(
-            run_id.clone(),
-            video_id.clone(),
-            request_json.clone(),
-            output_dir.clone(),
-            now,
-        ) {
-            Ok(_) => Ok(()),
-            Err(error) => {
-                live.clear_run(&run_id);
-                Err(YouTubeError::new("SUBMIT_FAILED", error.to_string()))
-            }
-        }
-    })?;
-    // The run is attached: the live handle now refuses new discovery on its own.
-    drop(revalidation);
-    // Keep the plan alive for the run's whole life so later batches can still use it.
-    state
-        .plans
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .pin(&request.scan_plan_id, &run_id);
     let receipt = YouTubeStartReceipt {
         client_submission_id: request.client_submission_id.clone(),
         run_id: run_id.clone(),
         revision: 1,
         scan_plan_id: request.scan_plan_id.clone(),
-        plan_fingerprint: plan_fingerprint.clone(),
+        plan_fingerprint,
         state: YouTubeStartReceiptState::Running,
     };
-    if let Err(error) = live.record_submission(
-        request.client_submission_id.clone(),
-        submission_fp,
-        receipt.clone(),
-    ) {
-        // Durable admit already succeeded under drain_lock; do not clear the live
-        // slot (that would recreate the orphan-control race). Capacity is checked
-        // before admit; surface residual ledger errors to the client.
-        return Err(YouTubeError::from(error));
+    let response = runtime.with_drain_lock(|| {
+        if runtime.is_shutting_down() {
+            return Err(crate::app::managed_process::TransientRuntimeError::ShuttingDown.into());
+        }
+        live.admit_start(receipt, submission_fp, &work_items, || {
+            runtime
+                .submit_youtube_download(run_id.clone(), video_id, request_json, output_dir, now)
+                .map_err(|error| YouTubeError::new("SUBMIT_FAILED", error.to_string()))?;
+            Ok(())
+        })
+    })?;
+    if !response.replayed {
+        state
+            .plans
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pin(&request.scan_plan_id, &run_id);
     }
-    let runtime = runtime.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let _ = runtime.drain_type("youtube_download");
-    });
-    Ok(StartYouTubeDownloadResponse {
-        receipt,
-        replayed: false,
-    })
+    drop(revalidation);
+    // Submission wakes the supervisor. Do not race it with an unowned
+    // spawn_blocking drain that can outlive the database writer on Quit.
+    Ok(response)
 }
 
 #[tauri::command]
@@ -833,6 +807,8 @@ pub(super) fn cancel_youtube_download_blocking(
     runtime: &WorkflowRuntime,
     run_id: &str,
 ) -> Result<TransientRunSnapshot, YouTubeError> {
+    use crate::workflow::domain::state::RunState;
+
     // Cancel, attach and begin_resume all run under the drain lock. A cancel
     // therefore either lands on a live control that is attached (and signals
     // it), or makes the durable run non-paused first so a later admission
@@ -841,18 +817,15 @@ pub(super) fn cancel_youtube_download_blocking(
         let durable = runtime
             .get_run(run_id.to_string())
             .map_err(|error| YouTubeError::new("CANCEL_FAILED", error.to_string()))?;
-        let paused = durable
-            .as_ref()
-            .filter(|run| run.state == crate::workflow::domain::state::RunState::Paused)
-            .cloned();
-        let snapshot = match live.cancel(run_id) {
+        let paused = durable.as_ref().filter(|run| run.state == RunState::Paused);
+        let mut snapshot = match live.cancel(run_id) {
             Ok(snapshot) => snapshot,
             // A paused run waiting to be resumed has no live control. Its
             // snapshot continues the revisions the UI has already seen.
             Err(crate::app::managed_process::TransientRuntimeError::RunNotFound)
                 if paused.is_some() =>
             {
-                let mut snapshot = cancelled_snapshot_for(paused.as_ref());
+                let mut snapshot = cancelled_snapshot_for(paused);
                 let stored = runtime
                     .get_resume(run_id.to_string())
                     .ok()
@@ -866,8 +839,17 @@ pub(super) fn cancel_youtube_download_blocking(
         runtime
             .cancel_run(run_id.to_string(), jiff::Timestamp::now().as_second())
             .map_err(|error| YouTubeError::new("CANCEL_FAILED", error.to_string()))?;
-        // Only a run with no attached control has no executor to clean up.
-        let cleanup = paused.filter(|_| !live.has_active_run(run_id));
+        // A queued attempt already owns a live control, but cancelling its
+        // step before claim means no executor will ever release that slot.
+        // A running attempt still owns its own terminal event and cleanup.
+        let cleanup = match durable {
+            Some(run) if matches!(run.state, RunState::Queued | RunState::RetryWait) => {
+                crate::providers::youtube::live::finish_snapshot(&mut snapshot, true, None);
+                Some(run)
+            }
+            Some(run) if run.state == RunState::Paused && !live.has_active_run(run_id) => Some(run),
+            _ => None,
+        };
         if cleanup.is_some() {
             live.publish_snapshot(snapshot.clone());
         }

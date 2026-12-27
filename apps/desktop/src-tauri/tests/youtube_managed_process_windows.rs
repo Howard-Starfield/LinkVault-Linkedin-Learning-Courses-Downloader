@@ -613,6 +613,15 @@ fn cancelling_discovery_stops_both_inspection_processes_and_cleans_their_roots()
 
 #[test]
 fn cancellation_terminates_direct_child_and_grandchild() {
+    assert_process_tree_stops(TransientRunControl::request_cancel, true);
+}
+
+#[test]
+fn quit_terminates_direct_child_and_grandchild_without_user_cancellation() {
+    assert_process_tree_stops(TransientRunControl::request_shutdown, false);
+}
+
+fn assert_process_tree_stops(stop: fn(&TransientRunControl), user_cancelled: bool) {
     let temp = tempdir().expect("temporary directory should be available");
     let ready = temp.path().join("ready.txt");
     let survivor = temp.path().join("survivor.txt");
@@ -630,7 +639,8 @@ fn cancellation_terminates_direct_child_and_grandchild() {
     let worker =
         thread::spawn(move || run_test(spec, Some(ManagedProcessContext::Run(&worker_control))));
     wait_for_path(&ready, Duration::from_secs(10));
-    control.request_cancel();
+    stop(&control);
+    assert_eq!(control.is_cancelled(), user_cancelled);
     let output = worker
         .join()
         .expect("managed-process test thread should not panic")

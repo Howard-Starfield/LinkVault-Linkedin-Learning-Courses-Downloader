@@ -345,6 +345,9 @@ pub fn run() {
         tauri::RunEvent::Exit => {
             handle.state::<workflow::WorkflowRuntime>().shutdown();
             handle
+                .state::<std::sync::Arc<youtube::live::YouTubeLiveHandle>>()
+                .finish_shutdown();
+            handle
                 .state::<newspaper::clipping_service::ClippingService>()
                 .shutdown_crop_service();
             let _ = handle

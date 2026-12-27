@@ -12,7 +12,7 @@ use thiserror::Error;
 
 pub const EVENT_NAME: &str = "linkvault://youtube-run-changed";
 pub const MAX_SELECTED_ITEMS: usize = 100;
-const MAX_RETAINED_CLEANUP_VERIFIERS: usize = 16;
+pub(crate) const MAX_RETAINED_CLEANUP_VERIFIERS: usize = 16;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -246,6 +246,8 @@ pub trait TransientExecutor: Send + Sync {
 pub enum TransientCleanupVerificationError {
     #[error("cleanup remains unproven")]
     Unproven,
+    #[error("cleanup cannot be retried without an identity handle")]
+    NoRecovery,
 }
 
 pub trait TransientCleanupVerifier: Send + Sync {
@@ -288,11 +290,11 @@ pub enum TransientRuntimeError {
 
 pub struct TransientRunControl {
     cancelled: AtomicBool,
+    shutting_down: AtomicBool,
     pause_requested: AtomicBool,
-    cleanup_verifier_overflow: AtomicBool,
     paused: Mutex<bool>,
     wake: Condvar,
-    cleanup_verifiers: Mutex<Vec<Arc<dyn TransientCleanupVerifier>>>,
+    pub(crate) cleanup: Arc<CleanupRegistry>,
 }
 
 impl std::fmt::Debug for TransientRunControl {
@@ -307,21 +309,48 @@ impl std::fmt::Debug for TransientRunControl {
 
 impl Default for TransientRunControl {
     fn default() -> Self {
+        Self::with_cleanup(Arc::default())
+    }
+}
+
+impl TransientRunControl {
+    pub(crate) fn with_cleanup(cleanup: Arc<CleanupRegistry>) -> Self {
         Self {
+            cleanup,
             cancelled: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
             pause_requested: AtomicBool::new(false),
-            cleanup_verifier_overflow: AtomicBool::new(false),
             paused: Mutex::new(false),
             wake: Condvar::new(),
-            cleanup_verifiers: Mutex::new(Vec::new()),
         }
     }
 }
 
 impl TransientRunControl {
     pub fn request_cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
+        self.signal_stop(&self.cancelled);
+    }
+
+    /// Quit interrupts the helper and pause wait, but must not delete resumable
+    /// files or turn an interrupted run into a user cancellation.
+    pub fn request_shutdown(&self) {
+        self.signal_stop(&self.shutting_down);
+    }
+
+    fn signal_stop(&self, flag: &AtomicBool) {
+        // Synchronize with wait_for_resume so notification cannot be lost
+        // between testing the predicate and entering the condition wait.
+        let _paused = self.paused.lock().unwrap_or_else(|e| e.into_inner());
+        flag.store(true, Ordering::Release);
         self.wake.notify_all();
+    }
+
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn should_stop(&self) -> bool {
+        self.is_cancelled() || self.is_shutting_down()
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -345,47 +374,16 @@ impl TransientRunControl {
         &self,
         verifier: Arc<dyn TransientCleanupVerifier>,
     ) -> Result<(), TransientRuntimeError> {
-        let mut verifiers = self
-            .cleanup_verifiers
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self.cleanup_verifier_overflow.load(Ordering::Acquire)
-            || verifiers.len() >= MAX_RETAINED_CLEANUP_VERIFIERS
-        {
-            self.cleanup_verifier_overflow
-                .store(true, Ordering::Release);
-            return Err(TransientRuntimeError::Quarantined);
-        }
-        verifiers.push(verifier);
-        Ok(())
+        self.cleanup.register(verifier)
     }
 
-    pub(crate) fn take_cleanup_verifiers(&self) -> (Vec<Arc<dyn TransientCleanupVerifier>>, bool) {
-        let mut verifiers = self
-            .cleanup_verifiers
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        (
-            std::mem::take(&mut *verifiers),
-            self.cleanup_verifier_overflow.load(Ordering::Acquire),
-        )
-    }
-
-    /// Retries registered helper-temp cleanup. Failed verifiers stay registered
-    /// so a later exit-equivalent retry can try again. Returns true only when
-    /// every retained root is proven gone.
     pub fn retry_cleanup_verifiers(&self) -> bool {
-        retry_registered_cleanup_verifiers(self.take_cleanup_verifiers(), |verifier| {
-            self.register_cleanup_verifier(verifier)
-        })
+        self.cleanup.retry()
     }
 
     #[cfg(all(test, windows))]
     pub(crate) fn take_cleanup_verifier(&self) -> Option<Arc<dyn TransientCleanupVerifier>> {
-        self.cleanup_verifiers
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .pop()
+        self.cleanup.state.lock().unwrap().pending.pop()
     }
 
     pub fn mark_paused_if_requested(&self) -> bool {
@@ -415,7 +413,7 @@ impl TransientRunControl {
             .paused
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        while *paused && !self.is_cancelled() {
+        while *paused && !self.should_stop() {
             paused = self
                 .wake
                 .wait(paused)
@@ -426,25 +424,20 @@ impl TransientRunControl {
 
 pub struct DiscoveryOperation {
     cancel: Arc<AtomicBool>,
-    cleanup_verifiers: Mutex<Vec<Arc<dyn TransientCleanupVerifier>>>,
-    cleanup_verifier_overflow: AtomicBool,
+    pub(crate) cleanup: Arc<CleanupRegistry>,
 }
 
 impl DiscoveryOperation {
     pub fn new() -> Self {
-        Self {
-            cancel: Arc::new(AtomicBool::new(false)),
-            cleanup_verifiers: Mutex::new(Vec::new()),
-            cleanup_verifier_overflow: AtomicBool::new(false),
-        }
+        Self::with_cancel(Arc::default())
     }
 
     pub fn with_cancel(cancel: Arc<AtomicBool>) -> Self {
-        Self {
-            cancel,
-            cleanup_verifiers: Mutex::new(Vec::new()),
-            cleanup_verifier_overflow: AtomicBool::new(false),
-        }
+        Self::with_cleanup(cancel, Arc::default())
+    }
+
+    pub(crate) fn with_cleanup(cancel: Arc<AtomicBool>, cleanup: Arc<CleanupRegistry>) -> Self {
+        Self { cancel, cleanup }
     }
 
     pub fn cancellation_requested(&self) -> bool {
@@ -463,36 +456,11 @@ impl DiscoveryOperation {
         &self,
         verifier: Arc<dyn TransientCleanupVerifier>,
     ) -> Result<(), TransientRuntimeError> {
-        let mut verifiers = self
-            .cleanup_verifiers
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self.cleanup_verifier_overflow.load(Ordering::Acquire)
-            || verifiers.len() >= MAX_RETAINED_CLEANUP_VERIFIERS
-        {
-            self.cleanup_verifier_overflow
-                .store(true, Ordering::Release);
-            return Err(TransientRuntimeError::Quarantined);
-        }
-        verifiers.push(verifier);
-        Ok(())
-    }
-
-    fn take_cleanup_verifiers(&self) -> (Vec<Arc<dyn TransientCleanupVerifier>>, bool) {
-        let mut verifiers = self
-            .cleanup_verifiers
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        (
-            std::mem::take(&mut *verifiers),
-            self.cleanup_verifier_overflow.load(Ordering::Acquire),
-        )
+        self.cleanup.register(verifier)
     }
 
     pub fn retry_cleanup_verifiers(&self) -> bool {
-        retry_registered_cleanup_verifiers(self.take_cleanup_verifiers(), |verifier| {
-            self.register_cleanup_verifier(verifier)
-        })
+        self.cleanup.retry()
     }
 }
 
@@ -502,25 +470,93 @@ impl Default for DiscoveryOperation {
     }
 }
 
-fn retry_registered_cleanup_verifiers(
-    (verifiers, overflow): (Vec<Arc<dyn TransientCleanupVerifier>>, bool),
-    mut register: impl FnMut(Arc<dyn TransientCleanupVerifier>) -> Result<(), TransientRuntimeError>,
-) -> bool {
-    if overflow {
-        for verifier in verifiers {
-            let _ = register(verifier);
+/// The live YouTube session owns this registry across discovery and run
+/// boundaries. Only the original identity-held recovery can remove a root.
+#[derive(Default)]
+pub(crate) struct CleanupRegistry {
+    state: Mutex<CleanupState>,
+}
+
+#[derive(Default)]
+struct CleanupState {
+    pending: Vec<Arc<dyn TransientCleanupVerifier>>,
+    // Count both helpers that might leave a root and retries outside the lock.
+    reserved: usize,
+    unproven: bool,
+}
+
+#[cfg(windows)]
+pub(super) struct CleanupSlot<'a>(&'a CleanupRegistry);
+
+#[cfg(windows)]
+impl Drop for CleanupSlot<'_> {
+    fn drop(&mut self) {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reserved -= 1;
+    }
+}
+
+impl CleanupRegistry {
+    /// Reserve before creating a workspace. Even concurrent inspections can
+    /// never start more helpers than we can retain cleanup identities for.
+    #[cfg(windows)]
+    pub(super) fn reserve(&self) -> Option<CleanupSlot<'_>> {
+        let try_reserve = || {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.pending.len() + state.reserved >= MAX_RETAINED_CLEANUP_VERIFIERS {
+                return None;
+            }
+            state.reserved += 1;
+            Some(CleanupSlot(self))
+        };
+        try_reserve().or_else(|| {
+            self.retry();
+            try_reserve()
+        })
+    }
+
+    fn register(
+        &self,
+        verifier: Arc<dyn TransientCleanupVerifier>,
+    ) -> Result<(), TransientRuntimeError> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.pending.len() >= MAX_RETAINED_CLEANUP_VERIFIERS {
+            state.unproven = true;
+            return Err(TransientRuntimeError::Quarantined);
         }
-        return false;
+        state.pending.push(verifier);
+        Ok(())
     }
-    let mut remaining = Vec::new();
-    for verifier in verifiers {
-        if verifier.verify_cleanup().is_err() {
-            remaining.push(verifier);
+
+    pub(crate) fn retry(&self) -> bool {
+        let mut pending = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let pending = std::mem::take(&mut state.pending);
+            state.reserved += pending.len();
+            pending
+        };
+        let count = pending.len();
+        // Never hold a state lock during filesystem operations. Bound the
+        // number of slow roots per pass and give untried roots priority next.
+        let start = std::time::Instant::now();
+        let mut failed = Vec::new();
+        let mut permanent = false;
+        while start.elapsed() < std::time::Duration::from_secs(1) {
+            let Some(verifier) = pending.pop() else { break };
+            match verifier.verify_cleanup() {
+                Ok(()) => {}
+                Err(TransientCleanupVerificationError::Unproven) => failed.push(verifier),
+                Err(TransientCleanupVerificationError::NoRecovery) => permanent = true,
+            }
         }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.reserved -= count;
+        state.unproven |= permanent;
+        state.pending.extend(failed);
+        state.pending.extend(pending);
+        !state.unproven && state.pending.is_empty() && state.reserved == 0
     }
-    let all_ok = remaining.is_empty();
-    for verifier in remaining {
-        let _ = register(verifier);
-    }
-    all_ok
 }
