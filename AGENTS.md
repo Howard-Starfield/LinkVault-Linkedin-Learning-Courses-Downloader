@@ -1,5 +1,8 @@
 # Project guidance
 
+Credit human contributors only. Omit AI co-author trailers and generated
+attribution footers from commits and pull requests.
+
 ## Architecture and stack
 
 LinkedVault is a Windows-first **Tauri 2** desktop app: one React/Vite frontend

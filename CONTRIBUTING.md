@@ -56,6 +56,15 @@ of `docs/architecture/`.
 
 ## Pull request expectations
 
+Credit human co-authors only. To check commits locally, copy
+[`check-pr.cjs`](.github/scripts/check-pr.cjs) to your Git hooks directory
+as `commit-msg` and make it executable. Preserve any existing hook.
+
+PRs that only change root documentation, Markdown under `docs/`, guide
+images or Markdown issue templates skip the Windows jobs. Changes to
+third-party notices, helper files, workflows or application code still run
+the full checks. Version tags always run Windows verification.
+
 - Do not commit secrets, cookies, tokens, or local `LinkVaultData` databases.
 - Keep provider isolation: `linkedin`, `coursera`, and `newspaper` must not
   import each other’s internals.
