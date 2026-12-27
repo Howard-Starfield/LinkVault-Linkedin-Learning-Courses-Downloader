@@ -310,7 +310,7 @@ mod tests {
             &writer,
             &job.id,
             &job.batch_id,
-            chrono::Utc::now().timestamp()
+            jiff::Timestamp::now().as_second()
         )
         .unwrap());
         assert_eq!(

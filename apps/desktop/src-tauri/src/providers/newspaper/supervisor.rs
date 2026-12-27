@@ -115,7 +115,7 @@ impl SupervisorHook for NewspaperSupervisor {
                         state.download_running.store(false, Ordering::SeqCst);
                         retry_after.store(
                             if result.is_err() {
-                                chrono::Utc::now().timestamp().saturating_add(30)
+                                jiff::Timestamp::now().as_second().saturating_add(30)
                             } else {
                                 0
                             },
@@ -149,7 +149,7 @@ impl SupervisorHook for NewspaperSupervisor {
                             ));
                         retry_after.store(
                             if result.is_err() {
-                                chrono::Utc::now().timestamp().saturating_add(30)
+                                jiff::Timestamp::now().as_second().saturating_add(30)
                             } else {
                                 0
                             },

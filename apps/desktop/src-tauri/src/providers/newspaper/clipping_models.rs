@@ -4,7 +4,7 @@
 //! 18. Backend validation is authoritative: invalid input returns a typed
 //! error code and never writes files or rows.
 
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
@@ -678,8 +678,8 @@ pub fn validate_page_number(value: &str) -> bool {
 
 /// Publication dates are exact `YYYY-MM-DD` snapshots from the source job.
 pub fn validate_publication_date(value: &str) -> bool {
-    NaiveDate::parse_from_str(value, "%Y-%m-%d")
-        .map(|date| date.format("%Y-%m-%d").to_string() == value)
+    Date::strptime("%Y-%m-%d", value)
+        .map(|date| date.to_string() == value)
         .unwrap_or(false)
 }
 

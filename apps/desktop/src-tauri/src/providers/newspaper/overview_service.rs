@@ -57,7 +57,7 @@ pub(super) fn activity(
         .iter()
         .map(|batch| (batch.id.as_str(), batch))
         .collect();
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     let has_live_activity = jobs
         .iter()
         .any(|job| {

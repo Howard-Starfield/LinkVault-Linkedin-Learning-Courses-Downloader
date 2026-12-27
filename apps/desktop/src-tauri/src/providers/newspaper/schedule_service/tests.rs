@@ -78,25 +78,55 @@ impl Drop for Fixture {
     }
 }
 
-fn at(hour: u32) -> i64 {
-    Local
-        .with_ymd_and_hms(2026, 10, 3, hour, 0, 0)
-        .single()
+fn at(hour: i8) -> i64 {
+    jiff::civil::date(2026, 10, 3)
+        .at(hour, 0, 0, 0)
+        .to_zoned(TimeZone::system())
         .unwrap()
         .timestamp()
+        .as_second()
 }
+
 fn dates() -> Vec<String> {
     (0..=6)
-        .map(|offset| {
-            (Local
-                .timestamp_opt(at(13), 0)
-                .single()
-                .unwrap()
-                .date_naive()
-                - chrono::Duration::days(6 - offset))
-            .to_string()
-        })
+        .map(|offset| (jiff::civil::date(2026, 10, 3) - (6 - offset).days()).to_string())
         .collect()
+}
+
+#[test]
+fn daily_schedule_skips_gap_minutes_and_picks_first_fold() {
+    let zone = TimeZone::get("America/New_York").unwrap();
+    for (local, expected) in [
+        ("2026-03-08T02:30:00", "2026-03-08T07:00:00Z"),
+        ("2026-11-01T01:30:00", "2026-11-01T05:30:00Z"),
+    ] {
+        assert_eq!(
+            schedule_instant(&zone, local.parse().unwrap()),
+            Some(expected.parse::<Timestamp>().unwrap().as_second())
+        );
+    }
+}
+
+#[test]
+fn repeated_hour_keeps_removed_jobs_out_of_the_queue() {
+    let fixture = Fixture::new();
+    fixture.connection().execute(
+        "UPDATE newspaper_schedules SET cron_time = '01:30'", [],
+    ).unwrap();
+    let zone = TimeZone::get("America/New_York").unwrap();
+    let reconcile_at = |now: &str| {
+        materialize_in_zone(
+            &fixture.writer,
+            &fixture.db_path,
+            now.parse::<Timestamp>().unwrap().as_second(),
+            zone.clone(),
+        ).unwrap()
+    };
+    assert_eq!(reconcile_at("2026-11-01T05:30:00Z"), 7);
+    fixture.connection().execute("DELETE FROM workflow_runs", []).unwrap();
+    assert_eq!(reconcile_at("2026-11-01T06:00:00Z"), 0);
+    assert_eq!(reconcile_at("2026-11-01T06:30:00Z"), 0);
+    assert_eq!(fixture.count("workflow_runs"), 0);
 }
 
 #[test]

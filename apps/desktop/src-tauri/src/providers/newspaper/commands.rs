@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chrono::Utc;
+use jiff::Timestamp;
 use tauri::{Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
@@ -134,7 +134,7 @@ pub async fn create_newspaper_clipping(
     let operation_id = request.operation_id.clone();
     let service = service.inner().clone();
     match tauri::async_runtime::spawn_blocking(move || {
-        service.create_newspaper_clipping(request, Utc::now().timestamp())
+        service.create_newspaper_clipping(request, Timestamp::now().as_second())
     })
     .await
     {
@@ -370,7 +370,7 @@ pub async fn pause_newspaper_batch(
                 && super::projection::job_from_run(&run).batch_id == batch_id
             {
                 runtime
-                    .set_run_paused(run.id, paused, Utc::now().timestamp())
+                    .set_run_paused(run.id, paused, Timestamp::now().as_second())
                     .map_err(|error| error.to_string())?;
             }
         }
@@ -438,7 +438,7 @@ pub async fn set_newspaper_job_pause(
         };
         if existing.is_some() {
             runtime
-                .set_run_paused(job_id, paused, Utc::now().timestamp())
+                .set_run_paused(job_id, paused, Timestamp::now().as_second())
                 .map_err(|error| error.to_string())?;
         }
         if paused && matches!(status.as_str(), "active" | "optimizing") {
@@ -462,7 +462,7 @@ pub async fn set_all_newspaper_jobs_paused(
         let mut connection =
             crate::cache::open_runtime(state.db_path()).map_err(|error| error.to_string())?;
         let mut outcome =
-            job_service::set_all_paused(&mut connection, paused, Utc::now().timestamp())?;
+            job_service::set_all_paused(&mut connection, paused, Timestamp::now().as_second())?;
         for run in runtime
             .list_newspaper_runs(-1)
             .map_err(|error| error.to_string())?
@@ -471,7 +471,7 @@ pub async fn set_all_newspaper_jobs_paused(
                 outcome.triggered_cancel |= paused
                     && matches!(run.state, crate::workflow::domain::state::RunState::Running);
                 runtime
-                    .set_run_paused(run.id.clone(), paused, Utc::now().timestamp())
+                    .set_run_paused(run.id.clone(), paused, Timestamp::now().as_second())
                     .map_err(|error| error.to_string())?;
                 if !outcome.updated.contains(&run.id) {
                     outcome.updated.push(run.id);
@@ -671,7 +671,7 @@ pub async fn save_newspaper_reading_progress(
 ) -> Result<NewspaperReadingProgress, String> {
     let writer = writer.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        reader_service::save_progress(&writer, &job_id, &page_id, Utc::now().timestamp())
+        reader_service::save_progress(&writer, &job_id, &page_id, Timestamp::now().as_second())
     })
     .await
     .map_err(|error| error.to_string())?
@@ -756,7 +756,7 @@ pub async fn update_newspaper_clipping(
                 &request.title,
                 &request.note_markdown,
                 checkpoint,
-                Utc::now().timestamp(),
+                Timestamp::now().as_second(),
             )
             .map_err(|error| error.as_safe_string())
     })
@@ -830,7 +830,7 @@ pub async fn checkpoint_newspaper_clipping_note(
     tauri::async_runtime::spawn_blocking(move || {
         service
             .draft_service()
-            .checkpoint(request, Utc::now().timestamp())
+            .checkpoint(request, Timestamp::now().as_second())
             .map_err(|error| error.as_safe_string())
     })
     .await
@@ -932,7 +932,7 @@ pub async fn check_newspaper_snapshot_root(
     let service = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         service
-            .check_root(&root_id, Utc::now().timestamp())
+            .check_root(&root_id, Timestamp::now().as_second())
             .map_err(|error| error.as_safe_string())
     })
     .await
@@ -959,7 +959,7 @@ pub async fn reconnect_newspaper_snapshot_root(
             .into_path()
             .map_err(|_| "CLIPPING_ASSET_ROOT_UNAVAILABLE".to_string())?;
         service
-            .reconnect_root(&root_id, &selected, Utc::now().timestamp())
+            .reconnect_root(&root_id, &selected, Timestamp::now().as_second())
             .map(|root| ReconnectNewspaperSnapshotRootResult::Connected { root })
             .map_err(|error| error.as_safe_string())
     })
@@ -1047,7 +1047,7 @@ pub async fn repair_newspaper_library(
 }
 
 fn cancel_newspaper_workflow_runs(runtime: &WorkflowRuntime, batch_id: &str) -> Result<(), String> {
-    let now = Utc::now().timestamp();
+    let now = Timestamp::now().as_second();
     for run in runtime
         .list_newspaper_runs(-1)
         .map_err(|error| error.to_string())?
@@ -1072,7 +1072,7 @@ fn cancel_or_delete_newspaper_run(runtime: &WorkflowRuntime, job_id: &str) -> Re
     {
         if !run.state.is_terminal() {
             runtime
-                .cancel_run(job_id.to_string(), Utc::now().timestamp())
+                .cancel_run(job_id.to_string(), Timestamp::now().as_second())
                 .map_err(|error| error.to_string())?;
         }
         let _ = runtime.delete_run_if_terminal(job_id.to_string());

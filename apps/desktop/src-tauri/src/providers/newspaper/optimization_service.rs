@@ -9,7 +9,7 @@ use std::{
     time::Instant,
 };
 
-use chrono::Utc;
+use jiff::Timestamp;
 use rusqlite::params;
 
 use super::{
@@ -102,7 +102,7 @@ fn process_queue_blocking(
 ) -> Result<Vec<NewspaperJob>, String> {
     let job_ids = {
         let connection = crate::cache::open_runtime(db_path).map_err(|error| error.to_string())?;
-        eligible_job_ids(&connection, Utc::now().timestamp(), None, false)?
+        eligible_job_ids(&connection, Timestamp::now().as_second(), None, false)?
     };
     let mut processed = Vec::new();
     for job_id in job_ids {
@@ -112,7 +112,7 @@ fn process_queue_blocking(
         let job = {
             let connection =
                 crate::cache::open_runtime(db_path).map_err(|error| error.to_string())?;
-            if eligible_job_ids(&connection, Utc::now().timestamp(), Some(&job_id), false)?
+            if eligible_job_ids(&connection, Timestamp::now().as_second(), Some(&job_id), false)?
                 .is_empty()
             {
                 continue;
@@ -131,7 +131,7 @@ fn process_queue_blocking(
         if !changed || cancelled.load(Ordering::SeqCst) || !job_enabled(&connection, &job.id)? {
             continue;
         }
-        storage::finalize_job(&connection, &job.id, Utc::now().timestamp())
+        storage::finalize_job(&connection, &job.id, Timestamp::now().as_second())
             .map_err(|error| error.to_string())?;
         let refreshed = job_repository::find(&connection, &job.id)?
             .ok_or_else(|| format!("Newspaper job disappeared after optimization: {}", job.id))?;
@@ -176,7 +176,7 @@ fn optimize_job_with_governor(
 ) -> Result<bool, String> {
     let mut connection = crate::cache::open_runtime(db_path).map_err(|error| error.to_string())?;
     if cancelled.load(Ordering::SeqCst)
-        || eligible_job_ids(&connection, Utc::now().timestamp(), Some(&job.id), true)?.is_empty()
+        || eligible_job_ids(&connection, Timestamp::now().as_second(), Some(&job.id), true)?.is_empty()
     {
         return Ok(false);
     }
@@ -195,7 +195,7 @@ fn optimize_job_with_governor(
     if !settings.0 {
         return Ok(false);
     }
-    let started_at = Utc::now().timestamp();
+    let started_at = Timestamp::now().as_second();
     optimization_tasks::ensure_for_job(&connection, &job.id, started_at)
         .map_err(|error| error.to_string())?;
     optimization_tasks::reconcile(&connection, started_at).map_err(|error| error.to_string())?;
@@ -207,7 +207,7 @@ fn optimize_job_with_governor(
             "UPDATE newspaper_jobs SET status = 'optimizing', updated_at = ?2 WHERE id = ?1
              AND paused = 0 AND dismissed = 0 AND status != 'cancelled'
              AND EXISTS(SELECT 1 FROM newspaper_batches b WHERE b.id = newspaper_jobs.batch_id AND b.status NOT IN ('paused', 'cancelled'))",
-            params![job.id, Utc::now().timestamp()],
+            params![job.id, Timestamp::now().as_second()],
         )
         .map_err(|error| error.to_string())?;
     if activated == 0 {
@@ -226,7 +226,7 @@ fn optimize_job_with_governor(
                 && !cancelled.load(Ordering::SeqCst)
                 && active_workers < governor.admitted_workers()
             {
-                let now = Utc::now().timestamp();
+                let now = Timestamp::now().as_second();
                 if !job_enabled(&connection, &job.id)? {
                     queue_exhausted = true;
                     break;
@@ -263,7 +263,7 @@ fn optimize_job_with_governor(
             active_workers -= 1;
             match result.outcome {
                 Ok(OptimizationOutcome::Replaced { path, bytes }) => {
-                    let now = Utc::now().timestamp();
+                    let now = Timestamp::now().as_second();
                     optimization_tasks::complete_replaced(
                         &mut connection,
                         &result.task,
@@ -291,7 +291,7 @@ fn optimize_job_with_governor(
                         &result.task,
                         bytes,
                         result.elapsed_ms,
-                        Utc::now().timestamp(),
+                        Timestamp::now().as_second(),
                     )
                     .map_err(|error| error.to_string())?;
                 }
@@ -305,7 +305,7 @@ fn optimize_job_with_governor(
                         error_kind,
                         retryable,
                         result.elapsed_ms,
-                        Utc::now().timestamp(),
+                        Timestamp::now().as_second(),
                     )
                     .map_err(|sql_error| sql_error.to_string())?;
                     if disposition == FailureDisposition::Failed {
@@ -321,7 +321,7 @@ fn optimize_job_with_governor(
         connection
             .execute(
                 "UPDATE newspaper_jobs SET warning = ?2, updated_at = ?3 WHERE id = ?1",
-                params![job.id, warnings.join("; "), Utc::now().timestamp()],
+                params![job.id, warnings.join("; "), Timestamp::now().as_second()],
             )
             .map_err(|error| error.to_string())?;
     }
@@ -332,7 +332,7 @@ fn optimize_job_with_governor(
                 final_bytes = COALESCE((SELECT SUM(final_bytes) FROM newspaper_pages WHERE job_id = ?1), 0),
                 updated_at = ?2
              WHERE id = ?1",
-            params![job.id, Utc::now().timestamp()],
+            params![job.id, Timestamp::now().as_second()],
         )
         .map_err(|error| error.to_string())?;
     let unfinished_after: i64 = connection.query_row(
@@ -481,7 +481,7 @@ mod tests {
     fn future_optimization_retry_produces_no_job_pass_until_its_deadline() {
         let fixture = swarm_fixture(1);
         let connection = Connection::open(&fixture.db_path).unwrap();
-        let now = Utc::now().timestamp();
+        let now = Timestamp::now().as_second();
         optimization_tasks::ensure_for_job(&connection, "job", now).unwrap();
         connection
             .execute(
@@ -600,7 +600,7 @@ mod tests {
                     &mut connection,
                     "job",
                     "fixture-worker",
-                    Utc::now().timestamp()
+                    Timestamp::now().as_second()
                 )
                 .unwrap()
                 .is_none(),
@@ -624,7 +624,7 @@ mod tests {
     fn optimization_discovery_respects_live_lease_and_attempt_ceiling() {
         let fixture = swarm_fixture(1);
         let connection = Connection::open(&fixture.db_path).unwrap();
-        let now = Utc::now().timestamp();
+        let now = Timestamp::now().as_second();
         optimization_tasks::ensure_for_job(&connection, "job", now).unwrap();
         connection
             .execute(

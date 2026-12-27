@@ -681,7 +681,7 @@ pub(super) fn save_progress(
     drop(connection);
 
     let completed = is_completed(position, duration);
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     let run_id = request.run_id;
     let occurrence_id = request.occurrence_id;
     writer

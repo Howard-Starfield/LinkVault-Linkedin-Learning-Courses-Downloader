@@ -5,14 +5,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use chrono::Utc;
+use jiff::Timestamp;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use super::{batch_service, clipping_repository, storage};
 
 pub(super) fn retry(db_path: &Path, job_id: &str) -> Result<usize, String> {
     let connection = crate::cache::open_runtime(db_path).map_err(|error| error.to_string())?;
-    storage::retry_missing_pages(&connection, job_id, Utc::now().timestamp())
+    storage::retry_missing_pages(&connection, job_id, Timestamp::now().as_second())
         .map_err(|error| error.to_string())
 }
 
@@ -54,7 +54,7 @@ pub(super) fn set_pause_for_job(
     paused: bool,
 ) -> Result<String, String> {
     let connection = crate::cache::open_runtime(db_path).map_err(|error| error.to_string())?;
-    set_pause(&connection, job_id, paused, Utc::now().timestamp())
+    set_pause(&connection, job_id, paused, Timestamp::now().as_second())
 }
 
 /// Result of a bulk pause/resume mutation across the visible queue.
@@ -170,7 +170,7 @@ pub(super) fn reorder(
 
 pub(super) fn reorder_for_jobs(db_path: &Path, job_ids: &[String]) -> Result<(), String> {
     let mut connection = crate::cache::open_runtime(db_path).map_err(|error| error.to_string())?;
-    reorder(&mut connection, job_ids, Utc::now().timestamp())
+    reorder(&mut connection, job_ids, Timestamp::now().as_second())
 }
 
 pub(super) fn delete_with_connection(
@@ -203,7 +203,7 @@ pub(super) fn delete_with_connection(
     transaction
         .execute(
             "UPDATE newspaper_batches SET updated_at = ?2 WHERE id = ?1",
-            params![batch_id, Utc::now().timestamp()],
+            params![batch_id, Timestamp::now().as_second()],
         )
         .map_err(|error| error.to_string())?;
     transaction

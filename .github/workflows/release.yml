@@ -25,7 +25,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
-          toolchain: 1.89.0
+          toolchain: 1.94.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: apps/desktop/src-tauri
@@ -75,6 +75,9 @@ jobs:
       - run: npm run verify:youtube-ui
       - run: npm run verify:linkedin-artifact-row
       - run: npm run cargo:clippy -- --locked -- -D warnings
+      - name: Compare indexed history and bounded transcript inspection
+        if: github.event_name == 'pull_request'
+        run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --lib youtube_perf_ -- --include-ignored --nocapture --test-threads=1
       - run: npm run verify:release
       - run: npm --prefix apps/desktop run verify:clipping-note-durability-structure
       - run: npm --prefix apps/desktop run verify:provider-loading
@@ -84,6 +87,38 @@ jobs:
       - run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --features youtube-process-test --test youtube_managed_process_windows
       - name: Reject lockfile drift
         run: git diff --exit-code -- apps/desktop/package-lock.json apps/desktop/src-tauri/Cargo.lock
+
+  upgrade:
+    name: Rehearse Windows upgrade with disposable keys
+    if: github.event_name == 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: 3
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: 1.94.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: apps/desktop/src-tauri
+          cache-on-failure: false
+      - run: npm ci --prefix apps/desktop
+      - name: Check NSIS replacement, updater signature and database migration
+        shell: pwsh
+        run: ./apps/desktop/scripts/verify-windows-upgrade.ps1
 
   windows:
     name: Publish verified Windows installer

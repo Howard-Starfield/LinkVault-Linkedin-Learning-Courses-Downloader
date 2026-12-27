@@ -187,7 +187,7 @@ fn main() -> Result<(), String> {
     }
 
     let report = BenchmarkReport {
-        generated_at: chrono::Utc::now().to_rfc3339(),
+        generated_at: jiff::Timestamp::now().to_string(),
         workload: "read-decode-convert-encode-write-validate-rename",
         logical_processors,
         inputs: arguments
