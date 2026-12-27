@@ -125,7 +125,7 @@ impl<'a> CourseraDownloader<'a> {
             }
             self.emit(CourseEvent::ModuleFinished { index: m_idx });
         }
-        summary.completed = self.cancellation.load(Ordering::Relaxed) == false;
+        summary.completed = !self.cancellation.load(Ordering::Relaxed);
         self.emit(CourseEvent::CourseFinished {
             slug: self.slug.to_string(),
             completed: summary.completed,

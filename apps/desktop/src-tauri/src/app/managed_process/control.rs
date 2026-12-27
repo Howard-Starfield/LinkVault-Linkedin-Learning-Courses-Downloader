@@ -105,22 +105,12 @@ pub struct TransientCurrentItem {
     pub phase: TransientItemPhase,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct TransientProgress {
     pub bytes_completed: Option<u64>,
     pub bytes_total: Option<u64>,
     pub fraction: Option<f64>,
-}
-
-impl Default for TransientProgress {
-    fn default() -> Self {
-        Self {
-            bytes_completed: None,
-            bytes_total: None,
-            fraction: None,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

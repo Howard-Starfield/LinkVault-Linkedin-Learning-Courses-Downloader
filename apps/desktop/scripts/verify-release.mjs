@@ -13,7 +13,7 @@ for (const [command, args] of commands) {
     encoding: "utf8",
     shell: process.platform === "win32",
     stdio: "inherit",
-    env: { ...process.env, CARGO_BUILD_JOBS: "1" }
+    env: { ...process.env, CARGO_BUILD_JOBS: process.env.CARGO_BUILD_JOBS || "1" }
   });
   if (result.status !== 0) process.exit(result.status ?? 1);
 }

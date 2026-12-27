@@ -179,6 +179,20 @@ fn go(_: &RunRecord, _: &RunResumeRecord) -> Preflight {
     Preflight::Go
 }
 
+#[test]
+fn durable_status_reconciles_only_the_requested_terminal_run() {
+    use crate::providers::youtube::commands::durable_run_outcome;
+    let (_dir, runtime) = runtime();
+    interrupted_run(&runtime, "older", ".");
+    interrupted_run(&runtime, "newer", ".");
+    let outcome = |id: &str| durable_run_outcome(&runtime, id.to_owned()).unwrap();
+    assert_eq!(outcome("older"), None);
+    runtime.cancel_run("older".into(), 120).unwrap();
+    assert_eq!(outcome("older"), Some("cancelled"));
+    assert_eq!(outcome("newer"), None);
+    assert_eq!(outcome("missing"), None);
+}
+
 // ---- automatic resume -------------------------------------------------------
 
 #[test]
@@ -536,25 +550,72 @@ fn preflight_parks_on_an_unreadable_saved_request() {
 
 #[test]
 fn only_non_terminal_runs_reference_their_staging() {
-    let mut paused = run_with_root("C:/Out/");
-    paused.id = "paused".to_string();
-    let mut done = run_with_root("C:\\out");
-    done.id = "done".to_string();
+    let first = tempdir().unwrap();
+    let second = tempdir().unwrap();
+    let one = first.path().to_string_lossy();
+    let two = second.path().to_string_lossy();
+    let paused = run_with_root(&one);
+    let mut done = run_with_root(&one);
     done.state = RunState::Succeeded;
-    let mut other = run_with_root("D:/Other");
-    other.id = "other".to_string();
+    done.request_json = request_json(&[work_item(2)]);
+    let mut other = run_with_root(&two);
     other.request_json = request_json(&[work_item(2)]);
-    let referenced = referenced_staging_names(&[paused, done, other]);
-    let expected_one = resumable_staging_name("occ-1", "af-1");
-    let expected_two = resumable_staging_name("occ-2", "af-2");
+    let referenced = StagingOwners::collect([&paused, &done, &other].into_iter()).unwrap().names;
     assert_eq!(
-        referenced.get("c:\\out"),
-        Some(&HashSet::from([expected_one]))
+        referenced[&output_identity(&one).unwrap()],
+        HashSet::from([resumable_staging_name("occ-1", "af-1")])
     );
     assert_eq!(
-        referenced.get("d:\\other"),
-        Some(&HashSet::from([expected_two]))
+        referenced[&output_identity(&two).unwrap()],
+        HashSet::from([resumable_staging_name("occ-2", "af-2")])
     );
+}
+
+#[test]
+fn an_unresolved_owner_preserves_matching_staging_and_fails_closed_on_invalid_json() {
+    let out = tempdir().unwrap();
+    let missing = out.path().join("offline");
+    let mut run = run_with_root(&missing.to_string_lossy());
+    let key = output_identity(&out.path().to_string_lossy()).unwrap();
+    let mut owners = StagingOwners::collect([&run].into_iter()).unwrap();
+    assert!(owners.protected(key).unwrap().contains(&resumable_staging_name("occ-1", "af-1")));
+    run.request_json = "{}".into();
+    assert!(StagingOwners::collect([&run].into_iter()).is_none());
+}
+
+#[test]
+fn cleanup_recognizes_an_alias_of_a_paused_download_directory() {
+    let (_db, runtime) = runtime();
+    let out = tempdir().unwrap();
+    let path = stage_partials(out.path());
+    let original = out.path().to_string_lossy();
+    // TEMP may use an 8.3 spelling. Duplicate an interior separator too,
+    // so this exercises different spellings even without short-name support.
+    let canonical = out.path().canonicalize().unwrap();
+    let long = canonical.to_string_lossy();
+    let long = long.strip_prefix(r"\\?\").unwrap_or(&long);
+    let folder = Path::new(long);
+    let alias = format!(
+        "{}//{}",
+        folder.parent().unwrap().display(),
+        folder.file_name().unwrap().to_string_lossy()
+    );
+    assert_ne!(original, alias);
+    let live = YouTubeLiveHandle::default();
+    interrupted_run(&runtime, "paused", &original);
+    interrupted_run(&runtime, "cancelled", &alias);
+    runtime.cancel_run("cancelled".into(), 120).unwrap();
+    sweep_orphans_at(&runtime, &[], SystemTime::now() + ORPHAN_MIN_AGE * 2);
+    assert!(path.exists(), "aliased startup cleanup removed a partial");
+    interrupted_run(&runtime, "live-cancel", &alias);
+    crate::providers::youtube::commands::cancel_youtube_download_blocking(
+        &live, &runtime, "live-cancel",
+    ).unwrap();
+    assert_eq!(std::fs::read(path.join("media.f137.mp4.part")).unwrap(), b"partial");
+    crate::providers::youtube::commands::cancel_youtube_download_blocking(
+        &live, &runtime, "paused",
+    ).unwrap();
+    assert!(!path.exists());
 }
 
 #[test]
@@ -898,6 +959,70 @@ fn a_cancelled_run_never_wipes_the_partials_of_a_paused_run_sharing_its_staging(
 }
 
 #[test]
+fn unknown_owner_protects_partials_on_cancel_and_sweep_until_resolved() {
+    let (_db, runtime) = runtime();
+    let out = tempdir().unwrap();
+    let root = out.path().to_string_lossy().into_owned();
+    let path = stage_partials(out.path());
+    let other = tempdir().unwrap();
+    let other_path = stage_partials(other.path());
+    runtime
+        .submit_youtube_download(
+            "unknown".into(), "vid-1".into(), "{}".into(), root.clone(), 1,
+        )
+        .unwrap();
+    interrupted_run(&runtime, "to-cancel", &root);
+    interrupted_run(&runtime, "independent", &other.path().to_string_lossy());
+    runtime.cancel_run("independent".into(), 120).unwrap();
+    crate::providers::youtube::commands::cancel_youtube_download_blocking(
+        &YouTubeLiveHandle::default(), &runtime, "to-cancel",
+    )
+    .unwrap();
+    assert!(path.exists(), "an unreadable sibling is not permission to delete");
+    sweep_orphans_at(&runtime, &[], SystemTime::now() + ORPHAN_MIN_AGE * 2);
+    assert_eq!(std::fs::read(path.join("media.f137.mp4.part")).unwrap(), b"partial");
+    assert!(!other_path.exists(), "an unrelated root can still be cleaned");
+    runtime.cancel_run("unknown".into(), 121).unwrap();
+    sweep_orphans(&runtime, &[]);
+    assert!(!path.exists(), "retry after ownership is known");
+}
+
+#[test]
+fn an_admission_after_the_sweep_snapshot_preserves_the_new_owners_partials() {
+    let (_db, runtime) = runtime();
+    let out = tempdir().unwrap();
+    let path = stage_partials(out.path());
+    let root = validate_output_root(out.path()).unwrap();
+    let old = runtime.youtube_admissions();
+    interrupted_run(&runtime, "late-owner", &out.path().to_string_lossy());
+    let report = root
+        .sweep_orphan_staging(
+            &HashSet::new(),
+            SystemTime::now() + ORPHAN_MIN_AGE * 2,
+            ORPHAN_MIN_AGE,
+            || runtime.guard_youtube_cleanup(old),
+        )
+        .unwrap();
+    assert!(report.removed.is_empty());
+    assert!(path.exists());
+}
+
+#[test]
+fn failed_owner_query_never_authorizes_cleanup() {
+    use crate::providers::youtube::kernel::ResumeLedger;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("test.sqlite3");
+    drop(initialize_database(&path).unwrap());
+    let writer = DatabaseWriter::start(path, DatabaseDiagnostics::default()).unwrap();
+    let runtime = WorkflowRuntime::new(writer.clone());
+    writer.shutdown().unwrap();
+    assert!(staging_shared_with_others(&runtime, "any", &dir.path().to_string_lossy()).is_none());
+    let mut called = false;
+    runtime.with_shared_staging("any", &dir.path().to_string_lossy(), &mut |_| called = true);
+    assert!(!called);
+}
+
+#[test]
 fn a_stale_park_cannot_overwrite_a_newer_pause() {
     let (_dir, runtime) = runtime();
     interrupted_run(&runtime, "yt-stale", ".");
@@ -1025,7 +1150,7 @@ fn the_cleanup_decision_runs_under_the_admission_lock() {
     use crate::providers::youtube::kernel::ResumeLedger;
     let (_dir, runtime) = runtime();
     let (admitted_tx, admitted_rx) = std::sync::mpsc::channel();
-    runtime.with_shared_staging("any-run", ".", &mut |_shared| {
+    runtime.with_shared_staging("any-run", &_dir.path().to_string_lossy(), &mut |_shared| {
         let racing = runtime.clone();
         let tx = admitted_tx.clone();
         std::thread::spawn(move || {

@@ -306,46 +306,47 @@ test("a helper-reinstall clear empties the queue the same way, even after a batc
   assert.equal(sequencer.pendingVideos(), 0);
 });
 
-test("a mid-sequence start failure stops the sequence and reports how many videos were left", async () => {
+test("exhausted busy retries retain the failed batch and all successors until explicit retry", async () => {
   const { sequencer, starts, notices } = harness([
-    undefined,
-    { started: false, reason: "the plan expired" }
+    undefined, { started: false, reason: "busy" }
   ]);
   await sequencer.begin(batches(100, 100, 50, 25));
   await sequencer.onRunTerminal("run-1");
+  assert.equal(sequencer.pendingVideos(), 175);
+  assert.match(notices[0].description, /Batch 2 of 4.*busy/);
+  await sequencer.onRunTerminal("run-1");
+  await sequencer.begin(batches(2));
   assert.equal(starts.length, 2);
-  assert.equal(notices.length, 1);
-  assert.equal(notices[0].title, "Remaining batches not started");
-  assert.equal(notices[0].description, "Batch 2 of 4 couldn't start: the plan expired. 75 videos were not queued.");
+  await Promise.all([sequencer.retry(), sequencer.retry()]);
+  assert.equal(sequencer.pendingVideos(), 75);
+  await sequencer.onRunTerminal("run-3");
+  await sequencer.onRunTerminal("run-4");
+  assert.deepEqual(starts.map(s => s.context.batchNumber), [1, 2, 2, 3, 4]);
+  assert.deepEqual(starts.map(s => s.plan), ["plan-1", "plan-2", "plan-2", "plan-3", "plan-4"]);
+});
+
+test("skipping a failed batch preserves its successors, and clearing cancels a retry", async () => {
+  const { sequencer, starts } = harness([{ started: false, reason: null }, { started: false, reason: "busy" }]);
+  await sequencer.begin(batches(100, 40, 20));
+  await sequencer.skip();
+  assert.equal(sequencer.pendingVideos(), 60);
+  assert.equal(starts[1].context.batchNumber, 2);
+  sequencer.clear();
+  await sequencer.retry();
+  await sequencer.skip();
+  assert.equal(starts.length, 2);
   assert.equal(sequencer.pendingVideos(), 0);
-
-  // The queue is gone: the failed batch's own run id never arrives, and a stray one starts nothing.
-  await sequencer.onRunTerminal("run-2");
-  await sequencer.onRunTerminal("run-1");
-  assert.equal(starts.length, 2);
 });
 
-test("a failure of the very first batch also reports the rest, but a lone batch has nothing to report", async () => {
-  const first = harness([{ started: false, reason: null }]);
-  await first.sequencer.begin(batches(100, 40));
-  assert.equal(first.notices.length, 1);
-  assert.equal(first.notices[0].description, "Batch 1 of 2 couldn't start. 40 videos were not queued.");
-
-  const lone = harness([{ started: false, reason: "no folder" }]);
-  await lone.sequencer.begin(batches(10));
-  assert.deepEqual(lone.notices, []);
-});
-
-test("a start that throws is a failed start, not a stuck queue", async () => {
-  const { sequencer, starts, notices } = harness([
-    undefined,
-    () => { throw new Error("ipc exploded"); }
-  ]);
-  await sequencer.begin(batches(100, 100, 30));
-  await sequencer.onRunTerminal("run-1");
-  assert.equal(notices[0].description, "Batch 2 of 3 couldn't start: ipc exploded. 30 videos were not queued.");
+test("a thrown start keeps even a single batch retryable", async () => {
+  const { sequencer, starts, notices } = harness([() => { throw new Error("ipc interrupted"); }]);
+  await sequencer.begin(batches(10));
+  assert.match(notices[0].description, /ipc interrupted/);
   assert.equal(sequencer.isStarting(), false);
-  assert.equal(starts.length, 2);
+  assert.equal(sequencer.pendingVideos(), 10);
+  await sequencer.retry();
+  assert.deepEqual(starts[0], starts[1]);
+  assert.equal(sequencer.pendingVideos(), 0);
 });
 
 test("a run advances the queue once: repeated, concurrent and foreign terminal notices start nothing extra", async () => {
@@ -357,6 +358,37 @@ test("a run advances the queue once: repeated, concurrent and foreign terminal n
   await sequencer.onRunTerminal("some-older-run");
   assert.equal(starts.length, 2);
   assert.equal(sequencer.pendingVideos(), 100);
+});
+
+test("clearing the pending tail updates the view and permits a new sequence", async () => {
+  const counts = [];
+  const seq = createBatchSequencer({
+    start: async () => ({ started: true, runId: "first" }),
+    notify: () => assert.fail("unexpected failure"),
+    onPendingChange: count => counts.push(count)
+  });
+  await seq.begin(batches(2, 5));
+  await seq.begin(batches(5));
+  seq.clear();
+  await seq.begin(batches(2));
+  await seq.begin(batches(2, 3));
+  assert.deepEqual(counts, [5, 0, 0, 3]);
+});
+
+test("only the current owner can cancel a queue while its first receipt is pending or stalled", async () => {
+  let release;
+  const wait = new Promise(resolve => { release = resolve; });
+  const { sequencer } = harness([{ started: true, runId: "old" }, () => wait]);
+  await sequencer.begin(batches(1));
+  assert.equal(sequencer.acceptsCancellation("old"), true);
+  const start = sequencer.begin(batches(1, 2));
+  assert.equal(sequencer.acceptsCancellation("old"), false);
+  release({ started: false, reason: "busy" });
+  await start;
+  assert.equal(sequencer.acceptsCancellation("old"), false);
+  await sequencer.retry();
+  assert.equal(sequencer.acceptsCancellation("old"), false);
+  assert.equal(sequencer.acceptsCancellation("run-3"), true);
 });
 
 test("a begin while a start is in flight is ignored and does not replace the queue", async () => {

@@ -1417,7 +1417,7 @@ fn clear_thumbnail_cache_is_a_noop_when_the_directory_does_not_exist() {
 fn ensure_catalog_populated_is_a_noop_when_the_built_in_catalog_is_intact() {
     let directory = tempdir().unwrap();
     let db_path = directory.path().join("test.db");
-    let (mut connection, _) = crate::cache::initialize_database(&db_path).unwrap();
+    let (connection, _) = crate::cache::initialize_database(&db_path).unwrap();
 
     // Fresh database already has the 13 built-in editions.
     let pre_seed_count: i64 = connection
@@ -1429,7 +1429,7 @@ fn ensure_catalog_populated_is_a_noop_when_the_built_in_catalog_is_intact() {
         .unwrap();
     assert_eq!(pre_seed_count, 13);
 
-    let reseeded = super::storage::ensure_catalog_populated(&mut connection, 1).unwrap();
+    let reseeded = super::storage::ensure_catalog_populated(&connection, 1).unwrap();
     assert!(
         !reseeded,
         "the self-heal must be a no-op when the built-in catalog is already present"
@@ -1449,7 +1449,7 @@ fn ensure_catalog_populated_is_a_noop_when_the_built_in_catalog_is_intact() {
 fn ensure_catalog_populated_restores_built_in_editions_after_a_wipe() {
     let directory = tempdir().unwrap();
     let db_path = directory.path().join("test.db");
-    let (mut connection, _) = crate::cache::initialize_database(&db_path).unwrap();
+    let (connection, _) = crate::cache::initialize_database(&db_path).unwrap();
 
     // Seed a discovered special first so we can confirm the self-heal
     // does not clobber it.
@@ -1481,7 +1481,7 @@ fn ensure_catalog_populated_restores_built_in_editions_after_a_wipe() {
     );
 
     // Run the v0.2.8 self-heal.
-    let reseeded = super::storage::ensure_catalog_populated(&mut connection, 1).unwrap();
+    let reseeded = super::storage::ensure_catalog_populated(&connection, 1).unwrap();
     assert!(
         reseeded,
         "the self-heal must re-seed when the built-in catalog is missing"
@@ -1519,7 +1519,7 @@ fn ensure_catalog_populated_restores_built_in_editions_after_a_wipe() {
     );
 
     // And re-running the self-heal is now a no-op.
-    let second_pass = super::storage::ensure_catalog_populated(&mut connection, 2).unwrap();
+    let second_pass = super::storage::ensure_catalog_populated(&connection, 2).unwrap();
     assert!(
         !second_pass,
         "the self-heal must be a no-op once the catalog is restored"

@@ -1,17 +1,12 @@
 use crate::app::managed_process::TransientRunSnapshot;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum YouTubePlaylistMode {
+    #[default]
     Video,
     Playlist,
-}
-
-impl Default for YouTubePlaylistMode {
-    fn default() -> Self {
-        Self::Video
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -249,6 +244,14 @@ pub struct YouTubeHistoryEntry {
 #[serde(rename_all = "camelCase")]
 pub struct ListYouTubeHistoryRequest {
     pub limit: Option<u32>,
+    pub before: Option<YouTubeHistoryCursor>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct YouTubeHistoryCursor {
+    pub created_at: i64,
+    pub run_id: String,
 }
 
 pub type GetYouTubeDownloadStateResponse = Option<TransientRunSnapshot>;

@@ -222,8 +222,14 @@ export interface YouTubeHistoryEntry {
   errorMessage: string | null;
 }
 
+export interface YouTubeHistoryCursor {
+  createdAt: number;
+  runId: string;
+}
+
 export interface ListYouTubeHistoryRequest {
   limit?: number;
+  before?: YouTubeHistoryCursor;
 }
 
 export interface YouTubeProgressItem {

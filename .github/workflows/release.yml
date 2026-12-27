@@ -1,37 +1,113 @@
 name: Release
 
 on:
+  pull_request:
+    branches: [main]
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  windows:
-    name: Build Windows installer
+  msrv:
+    name: Check minimum Rust version
+    if: github.event_name == 'pull_request'
     runs-on: windows-latest
-
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: 3
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: 22
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: 1.89.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: apps/desktop/src-tauri
+          cache-on-failure: false
+      - run: cargo check --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+
+  verify:
+    name: Verify Windows candidate
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: 3
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
           cache: npm
           cache-dependency-path: apps/desktop/package-lock.json
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: 1.94.1
+          components: clippy
+      - name: Check release versions and tag
+        run: npm run verify:release-manifest
+      - name: Require tagged commit on main
+        if: github.ref_type == 'tag'
+        run: git merge-base --is-ancestor HEAD origin/main
+      - run: npm ci --prefix apps/desktop
+      - run: npm audit --prefix apps/desktop --audit-level=high
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: apps/desktop/src-tauri
+          cache-on-failure: false
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
+        with:
+          tool: cargo-audit@0.22.2
+      - run: node --test apps/desktop/scripts/release-manifest.test.mjs
+      - run: cargo audit --file apps/desktop/src-tauri/Cargo.lock
+      - run: npm run verify:no-any
+      - run: npm run verify:youtube-ui
+      - run: npm run verify:linkedin-artifact-row
+      - run: npm run cargo:clippy -- --locked -- -D warnings
+      - run: npm run verify:release
+      - run: npm --prefix apps/desktop run verify:clipping-note-durability-structure
+      - run: npm --prefix apps/desktop run verify:provider-loading
+      - run: npm --prefix apps/desktop run verify:linkedin-poll-browser
+      - run: npm --prefix apps/desktop run verify:youtube-queue-browser
+      - run: npm --prefix apps/desktop run verify:youtube-performance
+      - run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --features youtube-process-test --test youtube_managed_process_windows
+      - name: Reject lockfile drift
+        run: git diff --exit-code -- apps/desktop/package-lock.json apps/desktop/src-tauri/Cargo.lock
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Install frontend dependencies
-        run: npm ci --prefix apps/desktop
-
-      - name: Build and publish GitHub release
-        uses: tauri-apps/tauri-action@v0.6.2
+  windows:
+    name: Publish verified Windows installer
+    needs: verify
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: 1.94.1
+      - run: npm ci --prefix apps/desktop
+      - name: Build signed draft
+        id: draft
+        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -42,5 +118,25 @@ jobs:
           releaseName: LinkedVault ${{ github.ref_name }}
           generateReleaseNotes: true
           prerelease: ${{ contains(github.ref_name, '-') }}
+          releaseDraft: true
           includeUpdaterJson: true
           updaterJsonPreferNsis: true
+      - run: npm run verify:installer
+      - name: Check uploaded assets and publish draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ steps.draft.outputs.releaseId }}
+        run: |
+          $uri = "repos/$env:GITHUB_REPOSITORY/releases/$env:RELEASE_ID"
+          $release = gh api $uri | ConvertFrom-Json
+          if (!$release.draft -or $release.tag_name -cne $env:GITHUB_REF_NAME) { throw "Unexpected release" }
+          $name = "LinkedVault_$($env:GITHUB_REF_NAME.Substring(1))_x64-setup.exe"
+          foreach ($file in @($name, "$name.sig", "latest.json")) {
+            $asset = @($release.assets | Where-Object { $_.name -ceq $file -and $_.size -gt 0 -and $_.state -eq 'uploaded' })
+            if ($asset.Count -ne 1) { throw "Missing or invalid release asset $file" }
+          }
+          gh release download $env:GITHUB_REF_NAME --dir $env:RUNNER_TEMP --pattern latest.json --pattern "$name.sig"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node apps/desktop/scripts/verify-updater-manifest.mjs $env:RUNNER_TEMP
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          gh api --method PATCH $uri -F draft=false --silent

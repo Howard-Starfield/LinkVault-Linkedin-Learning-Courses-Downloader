@@ -357,11 +357,12 @@ impl ValidatedOutputRoot {
     /// claimed directory is kept, and a directory is only removed when the
     /// newest change inside it is at least `min_age` old and the
     /// identity-held flat cleanup plan can delete it.
-    pub fn sweep_orphan_staging(
+    pub fn sweep_orphan_staging<G>(
         &self,
         referenced: &HashSet<String>,
         now: SystemTime,
         min_age: Duration,
+        guard_deletion: impl Fn() -> Option<G>,
     ) -> Result<OrphanSweepReport, SafeOutputError> {
         let mut report = OrphanSweepReport::default();
         let parent = self.path.join(STAGING_DIR_NAME);
@@ -400,7 +401,7 @@ impl ValidatedOutputRoot {
                     && metadata
                         .modified()
                         .is_ok_and(|modified| is_older_than(modified, now, min_age))
-                    && fs::remove_file(&path).is_ok()
+                    && guard_deletion().is_some_and(|_guard| fs::remove_file(&path).is_ok())
                 {
                     report.removed.push(name);
                 } else {
@@ -436,6 +437,9 @@ impl ValidatedOutputRoot {
                     continue;
                 }
             };
+            // Directory discovery stays off the admission lock. Acquire
+            // only for the final check and deletion of one candidate.
+            let Some(_guard) = guard_deletion() else { break };
             if self.discard_attempt_lease(leased).is_ok() {
                 report.removed.push(name);
             } else {
@@ -686,7 +690,7 @@ mod tests {
         let mut keep = HashSet::new();
         keep.insert("y-referenced".to_string());
         let report = root
-            .sweep_orphan_staging(&keep, old(), ORPHAN_MIN_AGE)
+            .sweep_orphan_staging(&keep, old(), ORPHAN_MIN_AGE, || Some(()))
             .unwrap();
 
         assert_eq!(report.removed, vec!["y-orphan".to_string()]);
@@ -701,7 +705,7 @@ mod tests {
         let (_temp, root) = root();
         let recent = make_dir(&root, "y-recent", "media.mp4.part");
         let report = root
-            .sweep_orphan_staging(&HashSet::new(), SystemTime::now(), ORPHAN_MIN_AGE)
+            .sweep_orphan_staging(&HashSet::new(), SystemTime::now(), ORPHAN_MIN_AGE, || Some(()))
             .unwrap();
         assert!(report.removed.is_empty());
         assert!(recent.exists());
@@ -726,7 +730,7 @@ mod tests {
         assert!(status.status.success(), "mklink /J failed");
 
         let report = root
-            .sweep_orphan_staging(&HashSet::new(), old(), ORPHAN_MIN_AGE)
+            .sweep_orphan_staging(&HashSet::new(), old(), ORPHAN_MIN_AGE, || Some(()))
             .unwrap();
         assert!(report.removed.is_empty());
         assert!(report.kept.contains(&("y-junction".to_string(), SweepKept::Unsafe)));

@@ -148,7 +148,8 @@ fn extract_zip_safely(
 
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
-        let entry_name = entry.name().trim();
+        let raw_name = entry.name()?;
+        let entry_name = raw_name.trim();
         if entry_name.is_empty() {
             continue;
         }

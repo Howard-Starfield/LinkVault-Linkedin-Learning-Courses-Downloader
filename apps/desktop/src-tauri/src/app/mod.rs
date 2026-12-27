@@ -1,7 +1,7 @@
 //! Application-level Tauri services.
 //!
 //! This module owns desktop lifecycle concerns that are not specific to a
-//! content provider. Workflow execution will live in `crate::workflow`, while
+//! content provider. Workflow execution lives in `crate::workflow`, while
 //! provider discovery and download behavior lives in `crate::providers`.
 
 pub mod cooperative_exit;
@@ -21,6 +21,7 @@ pub mod newspaper_clipping_note_durability_baseline;
 pub mod safe_output_filesystem;
 pub mod security;
 pub mod shell;
+pub(crate) mod startup;
 pub mod storage;
 #[cfg(test)]
 pub(crate) mod test_support;

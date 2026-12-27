@@ -1261,13 +1261,15 @@ impl TransientExecutor for YouTubeExecutor {
             let name = resumable_staging_name(&item.occurrence_id, &item.artifact_fingerprint);
             let keep = if !resumable {
                 false
+            } else if policy_keep {
+                true
             } else if let Some(ask) = &self.shared_staging {
-                let mut keep = policy_keep;
+                // An unknown owner skips the callback. Prevent cleanup on
+                // drop unless the ledger explicitly authorizes deletion.
+                let mut keep = true;
                 (ask.0)(&mut |shared| {
-                    if shared.contains(&name) {
-                        keep = true;
-                    }
-                    if !keep {
+                    if !shared.contains(&name) {
+                        keep = false;
                         cleanup.discard_now();
                     }
                 });
@@ -4131,7 +4133,8 @@ mod tests {
     fn cancelling_an_attempt_keeps_staging_that_a_paused_run_shares_and_removes_the_rest() {
         let temp = tempdir().unwrap();
         let root = validate_output_root(temp.path()).unwrap();
-        for shared in [true, false] {
+        for ownership in [None, Some(true), Some(false)] {
+            let shared = ownership.unwrap_or(true);
             let runner = FakeRunner::new(VALID_VTT);
             runner.cancel_download.store(true, Ordering::SeqCst);
             *runner.fail_lines.lock().unwrap() = vec!["LVFORMATID 137".to_string()];
@@ -4143,6 +4146,9 @@ mod tests {
             );
             let name = resumable_staging_name(&item.occurrence_id, &item.artifact_fingerprint);
             let executor = executor.with_shared_staging(SharedStaging(Arc::new(move |decide| {
+                if ownership.is_none() {
+                    return;
+                }
                 if shared {
                     decide(&std::collections::HashSet::from([name.clone()]))
                 } else {

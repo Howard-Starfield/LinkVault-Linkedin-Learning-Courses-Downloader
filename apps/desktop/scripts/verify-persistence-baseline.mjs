@@ -18,7 +18,7 @@ const result = spawnSync(
     cwd: new URL("..", import.meta.url),
     encoding: "utf8",
     shell: process.platform === "win32",
-    env: { ...process.env, CARGO_BUILD_JOBS: "1" },
+    env: { ...process.env, CARGO_BUILD_JOBS: process.env.CARGO_BUILD_JOBS || "1" },
   },
 );
 
