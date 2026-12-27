@@ -3,13 +3,10 @@
 use super::path_library::PathLibrary;
 
 use std::path::PathBuf;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
-};
+use std::sync::{atomic::Ordering, Arc, Mutex};
 
 use super::projection::{job_from_run, LinkedInWorkflowRequest};
-use crate::artifact_downloader::CancellationFlag;
+use crate::artifact_downloader::{CancellationFlag, DownloadCancellation};
 use crate::auth::{validate_li_at_with_client, ReqwestLinkedInHomeClient};
 use crate::cache::{get_job, insert_job, open_runtime};
 use crate::download_orchestrator::process_prepared_job_and_download_artifacts_with_quiz_assessments;
@@ -22,24 +19,8 @@ pub struct LinkedInDownloadExecutor {
     pub db_path: PathBuf,
     pub path_library: PathLibrary,
     pub token_path: PathBuf,
-    pub cancellation: Arc<AtomicBool>,
-    pub paused: Arc<AtomicBool>,
+    pub(crate) cancellation: DownloadCancellation,
     pub session_token: Arc<Mutex<Option<String>>>,
-}
-
-struct SharedCancellation {
-    cancelled: Arc<AtomicBool>,
-    paused: Arc<AtomicBool>,
-}
-
-impl CancellationFlag for SharedCancellation {
-    fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
-    }
-
-    fn is_paused(&self) -> bool {
-        self.paused.load(Ordering::SeqCst)
-    }
 }
 
 impl StepExecutor for LinkedInDownloadExecutor {
@@ -48,7 +29,10 @@ impl StepExecutor for LinkedInDownloadExecutor {
     }
 
     fn execute(&self, run: &RunRecord, _step: &StepRecord) -> ExecutorOutcome {
-        let outcome = if self.cancellation.load(Ordering::SeqCst) {
+        if let Err(error) = self.cancellation.wait_if_paused() {
+            return ExecutorOutcome::failed(error.to_string());
+        }
+        let outcome = if self.cancellation.is_cancelled() {
             ExecutorOutcome::cancelled("LinkedIn download was cancelled".to_string())
         } else {
             match serde_json::from_str::<LinkedInWorkflowRequest>(&run.request_json) {
@@ -63,11 +47,10 @@ impl StepExecutor for LinkedInDownloadExecutor {
                             &request,
                             &token,
                             &self.cancellation,
-                            &self.paused,
                         ) {
                             Ok(()) => ExecutorOutcome::succeeded("{}".to_string()),
                             Err(error) => {
-                                if self.cancellation.load(Ordering::SeqCst) {
+                                if self.cancellation.is_cancelled() {
                                     ExecutorOutcome::cancelled(error)
                                 } else {
                                     ExecutorOutcome::failed(error)
@@ -80,7 +63,7 @@ impl StepExecutor for LinkedInDownloadExecutor {
         };
         // Cancel applies to the in-flight job only. Clear so later queue items
         // are not sticky-cancelled without a Failed retry path.
-        self.cancellation.store(false, Ordering::SeqCst);
+        self.cancellation.cancelled.store(false, Ordering::SeqCst);
         outcome
     }
 }
@@ -105,8 +88,7 @@ fn download_linkedin_run(
     run: &RunRecord,
     request: &LinkedInWorkflowRequest,
     token: &str,
-    cancelled: &Arc<AtomicBool>,
-    paused: &Arc<AtomicBool>,
+    cancellation: &DownloadCancellation,
 ) -> Result<(), String> {
     let mut home_client = ReqwestLinkedInHomeClient::new().map_err(|error| error.to_string())?;
     let session =
@@ -123,16 +105,12 @@ fn download_linkedin_run(
     let mut client =
         AuthenticatedLinkedInClient::new(token, &session).map_err(|error| error.to_string())?;
     let mut artifact_client = client.clone();
-    let cancellation = SharedCancellation {
-        cancelled: Arc::clone(cancelled),
-        paused: Arc::clone(paused),
-    };
     let summary = process_prepared_job_and_download_artifacts_with_quiz_assessments(
         library,
         &connection,
         &mut client,
         &mut artifact_client,
-        &cancellation,
+        cancellation,
         jiff::Timestamp::now().as_second(),
         Vec::new(),
         job,
@@ -141,7 +119,8 @@ fn download_linkedin_run(
     let Some(summary) = summary else {
         return Err("LinkedIn job was not processed".to_string());
     };
-    if summary.cancelled > 0 {
+    // Before metadata there are no artifacts to count even on an explicit cancel.
+    if summary.cancelled > 0 || (summary.completed == 0 && cancellation.is_cancelled()) {
         return Err("LinkedIn download was cancelled".to_string());
     }
     if summary.failed > 0 {
@@ -176,13 +155,12 @@ mod tests {
     #[test]
     fn missing_token_fails_without_network() {
         let temp = tempfile::tempdir().unwrap();
-        let cancellation = Arc::new(AtomicBool::new(false));
+        let cancellation = DownloadCancellation::default();
         let executor = LinkedInDownloadExecutor {
             db_path: temp.path().join("linkvault.sqlite3"),
             path_library: test_library(temp.path()),
             token_path: temp.path().join("token.bin"),
-            cancellation: Arc::clone(&cancellation),
-            paused: Arc::new(AtomicBool::new(false)),
+            cancellation: cancellation.clone(),
             session_token: Arc::new(Mutex::new(None)),
         };
         let run = RunRecord {
@@ -218,13 +196,13 @@ mod tests {
     #[test]
     fn execute_clears_sticky_cancellation_after_cancelled_outcome() {
         let temp = tempfile::tempdir().unwrap();
-        let cancellation = Arc::new(AtomicBool::new(true));
+        let cancellation = DownloadCancellation::default();
+        cancellation.cancelled.store(true, Ordering::SeqCst);
         let executor = LinkedInDownloadExecutor {
             db_path: temp.path().join("linkvault.sqlite3"),
             path_library: test_library(temp.path()),
             token_path: temp.path().join("token.bin"),
-            cancellation: Arc::clone(&cancellation),
-            paused: Arc::new(AtomicBool::new(false)),
+            cancellation: cancellation.clone(),
             session_token: Arc::new(Mutex::new(None)),
         };
         let run = RunRecord {
@@ -256,6 +234,6 @@ mod tests {
         let outcome = executor.execute(&run, &step);
 
         assert!(outcome.cancelled);
-        assert!(!cancellation.load(Ordering::SeqCst));
+        assert!(!cancellation.is_cancelled());
     }
 }

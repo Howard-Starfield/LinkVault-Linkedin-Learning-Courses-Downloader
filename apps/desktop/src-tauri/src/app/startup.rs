@@ -65,16 +65,15 @@ pub(crate) fn initialize_services(app: &mut tauri::App) -> Result<(), Box<dyn st
             }))
         },
     }));
-    let linkedin_cancellation = Arc::new(AtomicBool::new(false));
-    let linkedin_paused = Arc::new(AtomicBool::new(false));
+    let linkedin_cancellation =
+        crate::artifact_downloader::DownloadCancellation::new(workflow_runtime.shutdown_signal());
     let linkedin_session_token = Arc::new(Mutex::new(None));
     let linkedin_token_path = db_path.with_file_name("linkvault.li_at.dpapi");
     workflow_runtime.register_executor(Arc::new(executor::LinkedInDownloadExecutor {
         path_library: providers::linkedin::path_library::PathLibrary::new(writer.clone()),
         db_path: db_path.clone(),
         token_path: linkedin_token_path,
-        cancellation: Arc::clone(&linkedin_cancellation),
-        paused: Arc::clone(&linkedin_paused),
+        cancellation: linkedin_cancellation.clone(),
         session_token: Arc::clone(&linkedin_session_token),
     }));
     let newspaper_cancellation = Arc::new(AtomicBool::new(false));
@@ -112,7 +111,6 @@ pub(crate) fn initialize_services(app: &mut tauri::App) -> Result<(), Box<dyn st
     app.manage(commands::LinkVaultState::with_shared_flags(
         db_path.clone(),
         linkedin_cancellation,
-        linkedin_paused,
         linkedin_session_token,
     ));
     app.manage(coursera::commands::CourseraState::with_cancellation(

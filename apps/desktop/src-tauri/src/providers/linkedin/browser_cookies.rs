@@ -476,6 +476,7 @@ fn modified_desc(a: &Path, b: &Path) -> std::cmp::Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aes_gcm::aead::{AeadCore, OsRng};
     use rusqlite::Connection;
 
     #[test]
@@ -512,7 +513,7 @@ mod tests {
 
     #[test]
     fn decrypts_v10_chromium_aes_gcm_cookie_payload() {
-        let key = [7u8; 32];
+        let key = Aes256Gcm::generate_key(&mut OsRng);
         let encrypted = encrypt_modern_chromium_cookie_for_test(b"v10", &key, b"decoded-token");
 
         let decrypted = decrypt_chromium_aes_gcm_cookie(&encrypted, &key).unwrap();
@@ -522,7 +523,7 @@ mod tests {
 
     #[test]
     fn decrypts_v11_chromium_aes_gcm_cookie_payload() {
-        let key = [8u8; 32];
+        let key = Aes256Gcm::generate_key(&mut OsRng);
         let encrypted = encrypt_modern_chromium_cookie_for_test(b"v11", &key, b"decoded-token");
 
         let decrypted = decrypt_chromium_aes_gcm_cookie(&encrypted, &key).unwrap();
@@ -532,10 +533,20 @@ mod tests {
 
     #[test]
     fn rejects_modern_chromium_cookie_payload_with_wrong_key() {
-        let encrypted =
-            encrypt_modern_chromium_cookie_for_test(b"v10", &[7u8; 32], b"decoded-token");
+        let key = Aes256Gcm::generate_key(&mut OsRng);
+        let wrong_key = Aes256Gcm::generate_key(&mut OsRng);
+        let encrypted = encrypt_modern_chromium_cookie_for_test(b"v10", &key, b"decoded-token");
 
-        assert!(decrypt_chromium_aes_gcm_cookie(&encrypted, &[3u8; 32]).is_none());
+        assert!(decrypt_chromium_aes_gcm_cookie(&encrypted, &wrong_key).is_none());
+    }
+
+    #[test]
+    fn cookie_fixtures_use_fresh_nonces_for_the_same_key_and_payload() {
+        let key = Aes256Gcm::generate_key(&mut OsRng);
+        let first = encrypt_modern_chromium_cookie_for_test(b"v10", &key, b"decoded-token");
+        let second = encrypt_modern_chromium_cookie_for_test(b"v10", &key, b"decoded-token");
+
+        assert!(first[3..15] != second[3..15]);
     }
 
     #[test]
@@ -725,15 +736,11 @@ mod tests {
         key: &[u8],
         plaintext: &[u8],
     ) -> Vec<u8> {
-        let nonce = [9u8; 12];
+        let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
         let cipher = Aes256Gcm::new_from_slice(key).unwrap();
         let mut encrypted = prefix.to_vec();
         encrypted.extend_from_slice(&nonce);
-        encrypted.extend(
-            cipher
-                .encrypt(Nonce::from_slice(&nonce), plaintext)
-                .unwrap(),
-        );
+        encrypted.extend(cipher.encrypt(&nonce, plaintext).unwrap());
         encrypted
     }
 }

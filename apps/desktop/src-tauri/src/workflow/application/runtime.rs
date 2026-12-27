@@ -35,6 +35,17 @@ pub struct WorkflowRuntime {
     inner: Arc<WorkflowRuntimeInner>,
 }
 
+/// Read-only shutdown state for executors. Holding this does not keep the runtime alive.
+#[derive(Clone)]
+#[cfg_attr(test, derive(Default))]
+pub(crate) struct ShutdownSignal(Arc<AtomicBool>);
+
+impl ShutdownSignal {
+    pub(crate) fn is_requested(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
 struct WorkflowRuntimeInner {
     service: WorkflowRepositoryService,
     shutdown: Arc<AtomicBool>,
@@ -177,6 +188,10 @@ impl WorkflowRuntime {
 
     pub fn is_shutting_down(&self) -> bool {
         self.inner.shutdown.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn shutdown_signal(&self) -> ShutdownSignal {
+        ShutdownSignal(Arc::clone(&self.inner.shutdown))
     }
 
     pub fn is_workflow_type_executing(&self, workflow_type: &str) -> bool {
@@ -1190,6 +1205,9 @@ fn claim_ready_step(
                 .drain_lock
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if runtime.is_shutting_down() {
+                return Ok(None);
+            }
             match runtime
                 .inner
                 .service
@@ -1229,6 +1247,9 @@ fn claim_ready_step(
             .drain_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if runtime.is_shutting_down() {
+            return Ok(None);
+        }
         match runtime
             .inner
             .service

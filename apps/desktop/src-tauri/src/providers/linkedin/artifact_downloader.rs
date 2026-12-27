@@ -7,7 +7,8 @@ use crate::exercise_archive::{extract_zip_and_delete_archive, ExerciseArchiveExt
 use rusqlite::Connection;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -108,10 +109,51 @@ pub trait CancellationFlag {
         false
     }
 
-    fn wait_if_paused(&self) {
-        while self.is_paused() && !self.is_cancelled() {
+    fn is_shutting_down(&self) -> bool {
+        false
+    }
+
+    fn wait_if_paused(&self) -> Result<(), ArtifactDownloadError> {
+        while self.is_paused() && !self.is_cancelled() && !self.is_shutting_down() {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
+        // An explicit cancellation still takes the normal cancellation path.
+        if self.is_shutting_down() && !self.is_cancelled() {
+            return Err(ArtifactDownloadError::Interrupted);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+#[cfg_attr(test, derive(Default))]
+pub(crate) struct DownloadCancellation {
+    pub(super) cancelled: Arc<AtomicBool>,
+    pub(super) paused: Arc<AtomicBool>,
+    shutdown: crate::workflow::application::runtime::ShutdownSignal,
+}
+
+impl DownloadCancellation {
+    pub(crate) fn new(shutdown: crate::workflow::application::runtime::ShutdownSignal) -> Self {
+        Self {
+            cancelled: Arc::default(),
+            paused: Arc::default(),
+            shutdown,
+        }
+    }
+}
+
+impl CancellationFlag for DownloadCancellation {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        self.shutdown.is_requested()
     }
 }
 
@@ -132,6 +174,8 @@ pub struct ArtifactDownloadSummary {
 
 #[derive(Debug, Error)]
 pub enum ArtifactDownloadError {
+    #[error("LinkedIn download interrupted by app exit. Retry from Failed after restarting.")]
+    Interrupted,
     #[error(transparent)]
     Cache(#[from] CacheError),
     #[error(transparent)]
@@ -190,7 +234,7 @@ fn download_artifacts_for_active_job_with_pacing(
     downloads: &[PlannedArtifactDownload],
     timestamp: i64,
     pacing: &mut VideoPacingPolicy,
-    wait_for: &mut impl FnMut(u32, &dyn CancellationFlag) -> bool,
+    wait_for: &mut impl FnMut(u32, &dyn CancellationFlag) -> Result<bool, ArtifactDownloadError>,
 ) -> Result<ArtifactDownloadSummary, ArtifactDownloadError> {
     let job = get_job(connection, job_id)?
         .filter(|job| job.status == "active")
@@ -207,7 +251,7 @@ fn download_artifacts_for_active_job_with_pacing(
     let mut attempted_video_request = false;
 
     for (index, download) in downloads.iter().enumerate() {
-        cancellation.wait_if_paused();
+        cancellation.wait_if_paused()?;
         let mut cancellation_reason = cancellation
             .is_cancelled()
             .then_some("Download was cancelled before all artifacts completed.");
@@ -248,7 +292,7 @@ fn download_artifacts_for_active_job_with_pacing(
                             &download.artifact.id,
                             wait_seconds,
                         )?;
-                        if !wait_for(wait_seconds, cancellation) {
+                        if !wait_for(wait_seconds, cancellation)? {
                             cancellation_reason =
                                 Some("Download was cancelled while pacing video requests.");
                         }
@@ -412,6 +456,10 @@ fn download_artifacts_for_active_job_with_pacing(
                 summary.completed += 1;
                 record_completed_video_file(library, &job, download, timestamp)?;
             }
+            // The orchestrator settles the job and unfinished artifacts together.
+            Err(ArtifactDownloadError::Interrupted) => {
+                return Err(ArtifactDownloadError::Interrupted)
+            }
             Err(error) if is_exercise_artifact(&download.artifact) => {
                 let failure_reason = safe_artifact_error_reason(&error);
                 update_artifact_status(
@@ -561,16 +609,19 @@ fn splitmix64(mut value: u64) -> u64 {
     value ^ (value >> 31)
 }
 
-fn wait_for_video_pacing(seconds: u32, cancellation: &dyn CancellationFlag) -> bool {
+fn wait_for_video_pacing(
+    seconds: u32,
+    cancellation: &dyn CancellationFlag,
+) -> Result<bool, ArtifactDownloadError> {
     let deadline = Instant::now() + Duration::from_secs(u64::from(seconds));
     loop {
-        cancellation.wait_if_paused();
+        cancellation.wait_if_paused()?;
         if cancellation.is_cancelled() {
-            return false;
+            return Ok(false);
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return true;
+            return Ok(true);
         }
         thread::sleep(remaining.min(Duration::from_secs(1)));
     }
@@ -649,7 +700,10 @@ fn write_artifact(
             download_url_to_path(client, &url_refs, &staging)?
         }
     };
-    cancellation.wait_if_paused();
+    if let Err(error) = cancellation.wait_if_paused() {
+        let _ = fs::remove_file(&staging);
+        return Err(error);
+    }
     if cancellation.is_cancelled() {
         let _ = fs::remove_file(&staging);
         return Ok(ArtifactWriteOutcome::CancelledBeforeWrite);
@@ -891,6 +945,7 @@ fn artifact_error_summary(error: &ArtifactDownloadError) -> serde_json::Value {
             "kind": "attempts_failed",
             "attempts": artifact_attempts_summary(attempts),
         }),
+        ArtifactDownloadError::Interrupted => serde_json::json!({ "kind": "interrupted" }),
         ArtifactDownloadError::Network(_) => serde_json::json!({ "kind": "network" }),
         ArtifactDownloadError::Io(error) => {
             serde_json::json!({ "kind": "io", "errorKind": error.kind().to_string() })
@@ -977,6 +1032,7 @@ fn safe_artifact_error_reason(error: &ArtifactDownloadError) -> String {
             .find_map(|attempt| attempt.status)
             .map(|status| format!("HTTP status {status}"))
             .unwrap_or_else(|| "network request failed".to_string()),
+        ArtifactDownloadError::Interrupted => "download interrupted by app exit".to_string(),
         ArtifactDownloadError::Network(_) => "network request failed".to_string(),
         ArtifactDownloadError::Io(error) => format!("file write failed: {}", error.kind()),
         ArtifactDownloadError::Cache(_) => "cache update failed".to_string(),
@@ -1233,7 +1289,7 @@ mod tests {
         let mut observed_waits = Vec::new();
         let mut waiter = |seconds: u32, _cancellation: &dyn CancellationFlag| {
             observed_waits.push(seconds);
-            true
+            Ok(true)
         };
 
         let summary = download_artifacts_for_active_job_with_pacing(
@@ -1331,7 +1387,7 @@ mod tests {
         ];
         let mut client = FakeArtifactClient::new(vec![("https://cdn/first.mp4", 200, b"first")]);
         let mut pacing = VideoPacingPolicy::new(20, 40, 11);
-        let mut waiter = |_seconds: u32, _cancellation: &dyn CancellationFlag| false;
+        let mut waiter = |_seconds: u32, _cancellation: &dyn CancellationFlag| Ok(false);
 
         let summary = download_artifacts_for_active_job_with_pacing(
             &library,
@@ -1948,6 +2004,53 @@ mod tests {
             event.event_type == "artifact.failed"
                 && event.message.contains("Exercise zip extraction failed")
         }));
+    }
+
+    #[test]
+    fn quit_after_response_discards_only_staging_and_preserves_existing_file() {
+        struct QuitAfterResponse;
+        impl CancellationFlag for QuitAfterResponse {
+            fn is_cancelled(&self) -> bool {
+                false
+            }
+
+            fn is_shutting_down(&self) -> bool {
+                true
+            }
+        }
+
+        let output = tempdir().unwrap();
+        let path = output.path().join("first.mp4");
+        fs::write(&path, b"previous").unwrap();
+        let download = planned_url("first", "job-1", "video", &path, "https://cdn/first.mp4");
+        let mut client = FakeArtifactClient::new(vec![("https://cdn/first.mp4", 200, b"new")]);
+        assert!(matches!(
+            write_artifact(&mut client, &QuitAfterResponse, &download),
+            Err(ArtifactDownloadError::Interrupted)
+        ));
+        assert!(client.responses.is_empty());
+        assert!(!partial_path(&path).exists());
+        assert_eq!(fs::read(path).unwrap(), b"previous");
+    }
+
+    #[test]
+    fn quit_interrupts_pacing_but_explicit_cancellation_wins() {
+        struct Stopping(bool);
+        impl CancellationFlag for Stopping {
+            fn is_cancelled(&self) -> bool {
+                self.0
+            }
+
+            fn is_shutting_down(&self) -> bool {
+                true
+            }
+        }
+
+        assert!(matches!(
+            wait_for_video_pacing(1, &Stopping(false)),
+            Err(ArtifactDownloadError::Interrupted)
+        ));
+        assert!(!wait_for_video_pacing(1, &Stopping(true)).unwrap());
     }
 
     #[test]

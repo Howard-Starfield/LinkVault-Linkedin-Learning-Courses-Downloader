@@ -342,6 +342,10 @@ impl PathLibrary {
         Ok(())
     }
 
+    pub(super) fn writer(&self) -> &DatabaseWriter {
+        &self.writer
+    }
+
     /// Freeze a missing legacy placement through the shared writer before planning files.
     pub fn course_layout(
         &self,
