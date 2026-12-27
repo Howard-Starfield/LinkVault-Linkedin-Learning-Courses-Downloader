@@ -48,6 +48,8 @@ LinkedVault is not limited to course downloads.
 - **LinkedIn Learning** — course videos, subtitles, exercise files, quizzes,
   and study guides when the authenticated source makes them available.
 - **Coursera** — course downloads through the native Coursera workflow.
+- **YouTube** — public videos and playlists, optional transcripts, download
+  history and offline playback. The app offers a one-time signed helper download.
 - **World Journal** — edition discovery, scheduled retrieval, page
   optimization, offline reading, and newspaper clippings.
 

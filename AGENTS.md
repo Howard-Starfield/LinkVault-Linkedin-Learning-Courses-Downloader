@@ -14,7 +14,7 @@ no Python runtime.
 | Frontend | React 19, TypeScript 5.6 (`strict` + `noImplicitAny`), Vite, Tailwind 4 |
 | Backend | Rust 2021, MSRV `1.89.0`, Tauri 2, tokio, rusqlite (bundled), reqwest (rustls, often blocking) |
 | Data | SQLite via `app::database_writer` (single writer thread), local `LinkVaultData` next to the exe |
-| Providers | `providers/{linkedin,coursera,newspaper}` — do not cross-import |
+| Providers | `providers/{linkedin,coursera,newspaper,youtube}` — do not cross-import |
 
 Architecture source of truth: `docs/architecture/README.md`. Ownership boundary:
 `docs/architecture/frontend-rust-ownership-boundary.md`. Verify module layout
@@ -22,8 +22,9 @@ with `npm run verify:architecture`.
 
 - Presentation, layout, and transient UI state stay in TypeScript.
 - Paths, SQLite, credentials, downloads, scheduling, and domain validation stay in Rust.
-- `lib.rs` is composition-only. New providers must not invent a fourth scheduler.
-- `workflow/` is a placeholder for the shared kernel; do not duplicate queue/retry
+- `lib.rs` is composition-only. Providers share the workflow scheduler.
+- `workflow/` owns the shared durable runtime, transitions and repository ports.
+  Keep provider-specific work in executors. Do not duplicate queue or retry
   machinery inside a provider unless an ADR authorizes it.
 
 ## TypeScript safety
@@ -108,9 +109,9 @@ From the repo root, using this crate's manifest (not a workspace):
   boundaries moved
 
 `cargo fmt --check` is not yet a green baseline (`docs/work-orders/rustfmt-baseline.md`).
-Format only files you touch; do not reformat the crate. Clippy currently reports
-pre-existing warnings — do not add new ones, and do not fail the tree on
-`-D warnings` until that baseline is cleaned up.
+Format only files you touch. Do not reformat the crate.
+Run `npm run cargo:clippy -- --locked -- -D warnings` to match the Windows
+verification job's warning-free baseline.
 
 A bug fix should include a regression test that would have failed before the fix.
 
