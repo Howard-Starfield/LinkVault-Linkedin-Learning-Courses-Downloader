@@ -282,15 +282,11 @@ mod tests {
 
     #[test]
     fn data_dir_sits_beside_executable() {
-        let exe_path =
-            Path::new(r"C:\Users\howard\AppData\Local\Programs\LinkedVault\LinkedVault.exe");
+        let install = std::env::temp_dir().join("Programs").join("LinkedVault");
+        let exe_path = install.join("LinkedVault.exe");
+        let data_dir = data_dir_for_exe_path(&exe_path).unwrap();
 
-        let data_dir = data_dir_for_exe_path(exe_path).unwrap();
-
-        assert_eq!(
-            data_dir,
-            PathBuf::from(r"C:\Users\howard\AppData\Local\Programs\LinkedVault\LinkVaultData")
-        );
+        assert_eq!(data_dir, install.join("LinkVaultData"));
     }
 
     #[test]
@@ -314,17 +310,11 @@ mod tests {
 
     #[test]
     fn resolved_db_path_uses_data_dir_name() {
-        let exe_path =
-            Path::new(r"C:\Users\howard\AppData\Local\Programs\LinkedVault\LinkedVault.exe");
+        let install = std::env::temp_dir().join("Programs").join("LinkedVault");
+        let exe_path = install.join("LinkedVault.exe");
+        let db_path = data_dir_for_exe_path(&exe_path).unwrap().join(DB_FILE_NAME);
 
-        let db_path = data_dir_for_exe_path(exe_path).unwrap().join(DB_FILE_NAME);
-
-        assert_eq!(
-            db_path,
-            PathBuf::from(
-                r"C:\Users\howard\AppData\Local\Programs\LinkedVault\LinkVaultData\linkvault.sqlite3"
-            )
-        );
+        assert_eq!(db_path, install.join("LinkVaultData").join("linkvault.sqlite3"));
     }
 
     #[test]
