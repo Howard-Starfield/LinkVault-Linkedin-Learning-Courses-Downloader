@@ -237,7 +237,7 @@ impl YoutubeDownloadExecutor {
                 &[],
             ),
         };
-        if resumed {
+        if resumed || pauses_even_when_fresh(code) {
             // A resumed attempt that cannot even start (folder gone, drive
             // unplugged) goes back to the user; it is never a terminal failure.
             return self.pause_for_user(run_id, &mut snapshot, &error);
@@ -334,6 +334,17 @@ impl YoutubeDownloadExecutor {
         outcome
     }
 
+    fn pause_for_quit(&self, run_id: &str, snapshot: &mut TransientRunSnapshot) -> ExecutorOutcome {
+        self.pause_for_user(
+            run_id,
+            snapshot,
+            &TransientError {
+                code: "APP_SHUTTING_DOWN".into(),
+                message: "Download interrupted by Quit. Choose Continue to resume.".into(),
+            },
+        )
+    }
+
     fn end_cancelled(
         &self,
         run_id: &str,
@@ -368,12 +379,6 @@ impl YoutubeDownloadExecutor {
         };
 
         for item in &request.work_items {
-            if control.is_cancelled() {
-                self.commit(run_id, &mut snapshot, |live| {
-                    finish_snapshot(live, true, None)
-                });
-                return ExecutorOutcome::cancelled("YouTube download was cancelled".to_string());
-            }
             if control.pause_requested() {
                 let _ = control.mark_paused_if_requested();
                 control.wait_for_resume();
@@ -383,6 +388,10 @@ impl YoutubeDownloadExecutor {
                     finish_snapshot(live, true, None)
                 });
                 return ExecutorOutcome::cancelled("YouTube download was cancelled".to_string());
+            }
+
+            if control.is_shutting_down() {
+                return self.pause_for_quit(run_id, &mut snapshot);
             }
 
             // Progress ticks, outcomes and failures all change the live
@@ -399,6 +408,18 @@ impl YoutubeDownloadExecutor {
                 self.live.publish_item_progress(run_id, item, update);
             });
 
+            // Job termination also reports cancellation. Only an explicit
+            // user cancel is allowed to discard this run's partial files.
+            let interrupted = match &outcome {
+                Err(_) => true,
+                Ok(item) => matches!(
+                    item.state,
+                    TransientItemState::Failed | TransientItemState::Cancelled
+                ),
+            };
+            if interrupted && control.is_shutting_down() && !control.is_cancelled() {
+                return self.pause_for_quit(run_id, &mut snapshot);
+            }
             match outcome {
                 Ok(outcome) => {
                     self.commit(run_id, &mut snapshot, |live| {
@@ -1341,9 +1362,50 @@ mod tests {
     }
 
     #[test]
+    fn quit_between_items_keeps_the_completed_item_and_does_not_start_another() {
+        struct QuitAfterFirst;
+        impl TransientExecutor for QuitAfterFirst {
+            fn execute(
+                &self,
+                item: &TransientWorkItem,
+                control: &TransientRunControl,
+                _: &mut dyn FnMut(TransientProgressUpdate),
+            ) -> Result<TransientExecutionOutcome, TransientError> {
+                assert_eq!(item.ordinal, 1);
+                control.request_pause();
+                control.request_shutdown();
+                Ok(TransientExecutionOutcome::completed(vec!["video".into()]))
+            }
+        }
+
+        let live = Arc::new(YouTubeLiveHandle::default());
+        let items = vec![work_item(1), work_item(2)];
+        let control = live
+            .attach_run("batch".into(), "sub".into(), "fp".into(), &items)
+            .unwrap();
+        let ledger = Arc::new(RecordingLedger::default());
+        let kernel = YoutubeDownloadExecutor {
+            live: live.clone(),
+            resume: Some(ledger.clone()),
+            notify_resume_changed: None,
+        };
+        let outcome = kernel.run_items_with(
+            "batch", &durable_request(items), &control, &QuitAfterFirst, true,
+        );
+        assert!(outcome.pause_for_user);
+        assert!(!outcome.cancelled);
+        assert_eq!(ledger.pauses.lock().unwrap()[0].2, "APP_SHUTTING_DOWN");
+        let paused = live.snapshot(Some("batch")).unwrap().unwrap();
+        assert_eq!(paused.state, TransientRunState::Paused);
+        assert_eq!(paused.items[0].state, TransientItemState::Completed);
+        assert_eq!(paused.items[1].state, TransientItemState::Pending);
+    }
+
+    #[test]
     fn a_fresh_run_whose_complete_download_fails_verification_pauses_for_the_user() {
         for (code, pauses) in [
             ("OUTPUT_VERIFY_FAILED", true),
+            ("HELPER_TEMP_ROOT_INVALID", true),
             ("MEDIA_VERIFY_FAILED", true),
             ("MEDIA_CORRUPT", false),
             ("HELPER_FAILED", false),

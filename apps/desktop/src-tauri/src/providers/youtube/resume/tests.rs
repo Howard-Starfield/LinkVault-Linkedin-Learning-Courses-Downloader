@@ -706,7 +706,10 @@ fn a_cancel_after_admission_signals_the_attached_control() {
     );
     let control = live.control_for("yt-cancel-after").unwrap();
 
-    cancel_youtube_download_blocking(&live, &runtime, "yt-cancel-after").unwrap();
+    let snapshot = cancel_youtube_download_blocking(&live, &runtime, "yt-cancel-after").unwrap();
+    assert_eq!(snapshot.state, crate::app::managed_process::TransientRunState::Cancelled);
+    assert!(!live.has_active_run("yt-cancel-after"));
+    assert!(live.begin_discovery("after-resume-cancel".into()).is_ok());
 
     assert!(control.is_cancelled(), "the running download must be told to stop");
 }
@@ -1168,4 +1171,138 @@ fn the_cleanup_decision_runs_under_the_admission_lock() {
     admitted_rx
         .recv_timeout(std::time::Duration::from_secs(10))
         .expect("admission proceeds once cleanup is done");
+}
+
+#[test]
+fn quit_wakes_a_paused_owned_worker_without_cancelling_it() {
+    use crate::providers::youtube::kernel::YoutubeDownloadExecutor;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let (dir, runtime) = runtime();
+    let live = Arc::new(YouTubeLiveHandle::default());
+    runtime.register_supervisor_hook(Arc::new(YoutubeResumeSupervisor::new(live.clone(), None)));
+    runtime.register_executor(Arc::new(YoutubeDownloadExecutor {
+        live: live.clone(),
+        resume: Some(Arc::new(runtime.clone())),
+        notify_resume_changed: None,
+    }));
+    let items = [work_item(1), work_item(2)];
+    let control = live
+        .attach_run("paused".into(), "sub".into(), "fp".into(), &items)
+        .unwrap();
+    control.request_pause();
+    runtime.start_supervisor().unwrap();
+    runtime
+        .submit_youtube_download(
+            "paused".into(),
+            "vid-1".into(),
+            request_json(&items),
+            dir.path().to_string_lossy().into_owned(),
+            100,
+        )
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while runtime.get_run("paused".into()).unwrap().unwrap().state != RunState::Running {
+        assert!(
+            Instant::now() < deadline,
+            "supervisor did not claim the run"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (tx, rx) = mpsc::channel();
+    let quitting = runtime.clone();
+    let exit = std::thread::spawn(move || {
+        quitting.shutdown();
+        let _ = tx.send(());
+    });
+    let finished = rx.recv_timeout(Duration::from_secs(3));
+    if finished.is_err() {
+        control.request_cancel(); // Unblock an unfixed pause wait.
+    }
+    exit.join().unwrap();
+    finished.expect("Quit must join the paused worker");
+    runtime.reconcile_youtube_after_restart(150).unwrap();
+    assert_eq!(
+        runtime.get_run("paused".into()).unwrap().unwrap().state,
+        RunState::Paused
+    );
+    let saved = runtime.get_resume("paused".into()).unwrap().unwrap();
+    assert_eq!(saved.state, ResumeState::NeedsUser);
+    assert!(saved.reason.unwrap().contains("Quit"));
+    assert!(!control.is_cancelled());
+    assert!(live.begin_discovery("after-quit".into()).is_err());
+}
+
+#[test]
+fn a_stale_continue_never_announces_running() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (_dir, runtime) = runtime();
+    let run = interrupted_run(&runtime, "stale-continue", ".");
+    let live = YouTubeLiveHandle::default();
+    let emitted = Arc::new(AtomicBool::new(false));
+    let seen = emitted.clone();
+    live.set_test_sink(Arc::new(move |_| seen.store(true, Ordering::Release)));
+    let stale = ResumeTrigger::ManualAt(generation_of(&runtime, &run.id) + 1);
+    let result = attach_and_begin(&runtime, &live, &run, stale).unwrap();
+    assert!(matches!(result, Admission::NotResumable));
+    assert!(!live.has_active_run(&run.id));
+    assert!(!emitted.load(Ordering::Acquire));
+}
+
+#[test]
+fn quit_during_preflight_keeps_auto_resume_for_next_launch() {
+    let (_dir, runtime) = runtime();
+    let run = interrupted_run(&runtime, "preflight", ".");
+    let generation = generation_of(&runtime, &run.id);
+    let live = YouTubeLiveHandle::default();
+    let step = auto_resume_next(&runtime, &live, &|_, _| {
+        live.shutdown();
+        Preflight::Go
+    })
+    .unwrap();
+    assert_eq!(step, AutoResumeStep::Waiting);
+    let saved = runtime.get_resume(run.id).unwrap().unwrap();
+    assert_eq!(saved.generation, generation);
+    assert_eq!(saved.state, ResumeState::AutoPending);
+    assert!(!saved.auto_resume_used);
+    assert_eq!(
+        auto_resume_next(&runtime, &YouTubeLiveHandle::default(), &go).unwrap(),
+        AutoResumeStep::Started
+    );
+}
+
+#[test]
+fn cancel_before_a_fresh_claim_releases_the_slot_and_preserves_shared_staging() {
+    use crate::app::managed_process::TransientRunState;
+    use crate::providers::youtube::commands::cancel_youtube_download_blocking;
+
+    let (_dir, runtime) = runtime();
+    let out = tempdir().unwrap();
+    let root = validate_output_root(out.path()).unwrap();
+    let folder = out.path().to_string_lossy().into_owned();
+    let items = [work_item(1)];
+    let held = root
+        .resumable_staging_lease(&items[0].occurrence_id, &items[0].artifact_fingerprint)
+        .unwrap();
+    let part = held.lease.path().join("media.mp4.part");
+    std::fs::write(&part, b"shared").unwrap();
+    drop(held);
+    interrupted_run(&runtime, "other", &folder);
+    let live = YouTubeLiveHandle::default();
+    runtime
+        .submit_youtube_download("new".into(), "vid".into(), request_json(&items), folder, 120)
+        .unwrap();
+    live.attach_run("new".into(), "sub".into(), "fp".into(), &items).unwrap();
+
+    let result = cancel_youtube_download_blocking(&live, &runtime, "new").unwrap();
+    assert_eq!(result.state, TransientRunState::Cancelled);
+    assert_eq!(result.counts.cancelled, 1);
+    assert_eq!(runtime.get_run("new".into()).unwrap().unwrap().state, RunState::Cancelled);
+    assert!(!live.has_active_run("new"));
+    assert!(live.begin_discovery("next".into()).is_ok());
+    assert_eq!(std::fs::read(&part).unwrap(), b"shared");
+    cancel_youtube_download_blocking(&live, &runtime, "other").unwrap();
+    assert!(!part.exists());
 }

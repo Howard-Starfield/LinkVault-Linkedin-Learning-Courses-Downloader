@@ -355,7 +355,7 @@ pub(super) fn run(
         let started = Instant::now();
         loop {
             deliver_observed_lines(line_receiver.as_ref(), &mut observer);
-            if control.is_some_and(TransientRunControl::is_cancelled)
+            if control.is_some_and(TransientRunControl::should_stop)
                 || discovery_cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
             {
                 cancelled = true;

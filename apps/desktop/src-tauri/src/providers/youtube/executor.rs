@@ -699,7 +699,7 @@ impl YouTubeExecutor {
         preserved_bytes: u64,
     ) -> Result<TransientExecutionOutcome, TransientError> {
         let staging = cleanup.lease().path().to_path_buf();
-        if control.is_cancelled() {
+        if control.should_stop() {
             return Err(transient_error("CANCELLED", "download was cancelled"));
         }
         // Keep helper-visible leaf names compact. yt-dlp appends `.part`,
@@ -853,7 +853,7 @@ impl YouTubeExecutor {
             if pinned.is_some()
                 && !output.status.success()
                 && !output.cancelled
-                && !control.is_cancelled()
+                && !control.should_stop()
                 && pinned_format_unavailable(&output.stderr)
             {
                 // The recorded format no longer exists: drop every partial
@@ -873,7 +873,7 @@ impl YouTubeExecutor {
             .revalidate()
             .map_err(|error| transient_error("SAFE_FILESYSTEM_VIOLATION", error.to_string()))?;
         if let Some(output) = &helper_output {
-            if output.cancelled || control.is_cancelled() {
+            if output.cancelled || control.should_stop() {
                 return Err(transient_error("CANCELLED", "download was cancelled"));
             }
             if output.timed_out {
@@ -883,7 +883,7 @@ impl YouTubeExecutor {
                 return Err(helper_failure(&output.stderr, &output_error(output)));
             }
         }
-        if control.is_cancelled() {
+        if control.should_stop() {
             return Err(transient_error("CANCELLED", "download was cancelled"));
         }
         purge_stale_parts(cleanup.lease(), &chosen_formats)
@@ -1097,7 +1097,7 @@ impl YouTubeExecutor {
                 "staging artifacts changed during publication verification",
             ));
         }
-        if control.is_cancelled() {
+        if control.should_stop() {
             return Err(transient_error("CANCELLED", "download was cancelled"));
         }
         verify_held_leaf_handles(&mut held_leaf_handles)
@@ -1166,7 +1166,7 @@ impl TransientExecutor for YouTubeExecutor {
         control: &TransientRunControl,
         progress: &mut dyn FnMut(TransientProgressUpdate),
     ) -> Result<TransientExecutionOutcome, TransientError> {
-        if control.is_cancelled() {
+        if control.should_stop() {
             return Err(TransientError {
                 code: "CANCELLED".to_string(),
                 message: "download was cancelled".to_string(),
@@ -1215,7 +1215,7 @@ impl TransientExecutor for YouTubeExecutor {
             {
                 Ok(staging) => break staging,
                 Err(SafeOutputError::StagingBusy { .. })
-                    if busy_attempts < STAGING_BUSY_ATTEMPTS && !control.is_cancelled() =>
+                    if busy_attempts < STAGING_BUSY_ATTEMPTS && !control.should_stop() =>
                 {
                     busy_attempts += 1;
                     std::thread::sleep(STAGING_BUSY_DELAY);
@@ -1240,6 +1240,7 @@ impl TransientExecutor for YouTubeExecutor {
         let result = match result {
             Err(error)
                 if resumable
+                    && !control.should_stop()
                     && matches!(error.code.as_str(), "MEDIA_VERIFY_FAILED" | "OUTPUT_VERIFY_FAILED") =>
             {
                 // After publication the lease is gone: the files are in the
@@ -1257,7 +1258,8 @@ impl TransientExecutor for YouTubeExecutor {
             // same bytes. Either way a directory another unfinished run
             // references is left alone, and the reference check and the
             // deletion happen together under the admission lock.
-            let policy_keep = error.code != "CANCELLED" && keep_staging_after(&error.code);
+            let policy_keep = !control.is_cancelled()
+                && (control.is_shutting_down() || keep_staging_after(&error.code));
             let name = resumable_staging_name(&item.occurrence_id, &item.artifact_fingerprint);
             let keep = if !resumable {
                 false
@@ -1552,7 +1554,7 @@ fn verify_media_with_ffprobe(
         )
         .map_err(FfprobeVerificationError::ManagedProcess)?;
     attempt.revalidate().map_err(|error| error.to_string())?;
-    if output.cancelled || control.is_cancelled() {
+    if output.cancelled || control.should_stop() {
         return Err("media verification was cancelled".to_string().into());
     }
     if output.timed_out {
@@ -1632,7 +1634,7 @@ fn verify_existing_media_with_ffprobe(
         )
         .map_err(FfprobeVerificationError::ManagedProcess)?;
     lease.revalidate().map_err(|error| error.to_string())?;
-    if output.cancelled || control.is_cancelled() {
+    if output.cancelled || control.should_stop() {
         return Err("media reuse verification was cancelled".to_string().into());
     }
     if output.timed_out {
@@ -3458,6 +3460,9 @@ mod tests {
         probe_failure: std::sync::atomic::AtomicUsize,
         /// Cancel the run while the next download is in flight.
         cancel_download: std::sync::atomic::AtomicBool,
+        quit_download: std::sync::atomic::AtomicBool,
+        quit_probe: std::sync::atomic::AtomicBool,
+        cleanup_error: std::sync::atomic::AtomicBool,
         /// Every download call fails as if YouTube were unreachable.
         download_unreachable: std::sync::atomic::AtomicBool,
         /// stderr of a failing media check.
@@ -3482,6 +3487,9 @@ mod tests {
                 reject_pinned: std::sync::atomic::AtomicBool::new(false),
                 probe_failure: std::sync::atomic::AtomicUsize::new(0),
                 cancel_download: std::sync::atomic::AtomicBool::new(false),
+                quit_download: Default::default(),
+                quit_probe: Default::default(),
+                cleanup_error: Default::default(),
                 download_unreachable: std::sync::atomic::AtomicBool::new(false),
                 probe_stderr: std::sync::Mutex::new(String::new()),
             })
@@ -3500,6 +3508,9 @@ mod tests {
                 reject_pinned: std::sync::atomic::AtomicBool::new(false),
                 probe_failure: std::sync::atomic::AtomicUsize::new(0),
                 cancel_download: std::sync::atomic::AtomicBool::new(false),
+                quit_download: Default::default(),
+                quit_probe: Default::default(),
+                cleanup_error: Default::default(),
                 download_unreachable: std::sync::atomic::AtomicBool::new(false),
                 probe_stderr: std::sync::Mutex::new(String::new()),
             })
@@ -3637,8 +3648,11 @@ mod tests {
         fn run(
             &self,
             spec: ManagedProcessSpec,
-            _control: &TransientRunControl,
+            control: &TransientRunControl,
         ) -> Result<ManagedProcessOutput, ManagedProcessError> {
+            if self.quit_probe.swap(false, Ordering::SeqCst) {
+                control.request_shutdown();
+            }
             self.execute(spec, &mut |_| {})
         }
 
@@ -3651,7 +3665,16 @@ mod tests {
             if self.cancel_download.swap(false, Ordering::SeqCst) {
                 control.request_cancel();
             }
-            self.execute(spec, on_line)
+            let output = self.execute(spec, on_line)?;
+            if self.quit_download.swap(false, Ordering::SeqCst) {
+                control.request_shutdown();
+            }
+            if self.cleanup_error.swap(false, Ordering::SeqCst) {
+                return Err(ManagedProcessError::HelperTemp(
+                    HELPER_TEMP_ERROR_MESSAGE.into(),
+                ));
+            }
+            Ok(output)
         }
     }
 
@@ -4019,6 +4042,52 @@ mod tests {
                 .any(|(name, _)| name.contains(".part")),
             "the retry starts with no unfinished download"
         );
+    }
+
+    #[test]
+    fn quit_and_helper_cleanup_errors_keep_finished_media_for_offline_continue() {
+        for code in [
+            "CANCELLED",
+            "HELPER_TEMP_ROOT_INVALID",
+            "MEDIA_VERIFY_FAILED",
+        ] {
+            let temp = tempdir().unwrap();
+            let root = validate_output_root(temp.path()).unwrap();
+            let runner = FakeRunner::with_script(
+                VALID_VTT,
+                vec![ScriptStep::Line("LVFORMATID 137+140".into())],
+            );
+            runner
+                .quit_download
+                .store(code == "CANCELLED", Ordering::SeqCst);
+            runner
+                .cleanup_error
+                .store(code == "HELPER_TEMP_ROOT_INVALID", Ordering::SeqCst);
+            runner
+                .quit_probe
+                .store(code == "MEDIA_VERIFY_FAILED", Ordering::SeqCst);
+            let (executor, item) = executor_with_fake(
+                &root,
+                YouTubeDownloadMode::VideoAndTranscript,
+                true,
+                runner.clone(),
+            );
+            let error = run_collecting(&executor, &item).0.unwrap_err();
+            assert_eq!(error.code, code);
+            let kept = staging_dirs(temp.path());
+            assert_eq!(kept.len(), 1);
+            let staged = temp.path().join(".lv").join(&kept[0]);
+            assert_eq!(fs::read(staged.join("media.mp4")).unwrap(), b"media bytes");
+            assert!(!staged.join(VERIFY_MARKER).exists());
+
+            runner.download_unreachable.store(true, Ordering::SeqCst);
+            run_collecting(&executor, &item)
+                .0
+                .expect("offline Continue");
+            assert_eq!(runner.downloads.load(Ordering::SeqCst), 1);
+            assert!(published_files(temp.path()).contains(&"media.mp4".to_string()));
+            assert!(staging_dirs(temp.path()).is_empty());
+        }
     }
 
     #[test]

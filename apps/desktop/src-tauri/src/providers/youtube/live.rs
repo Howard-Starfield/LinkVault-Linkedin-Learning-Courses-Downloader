@@ -4,18 +4,20 @@
 //! `WorkflowRuntime`; this type is not a scheduler.
 
 use crate::app::managed_process::{
-    DiscoveryOperation, TransientCounts, TransientCurrentItem, TransientError,
+    CleanupRegistry, DiscoveryOperation, TransientCounts, TransientCurrentItem, TransientError,
     TransientItemOutcomeSnapshot, TransientItemPhase, TransientItemState, TransientProgress,
     TransientProgressUpdate, TransientRunControl, TransientRunSnapshot, TransientRunState,
     TransientRuntimeError, TransientWorkItem, EVENT_NAME,
 };
 use crate::providers::youtube::error::YouTubeError;
 use crate::providers::youtube::executor::{YouTubeExecutor, YouTubeExecutorContext};
-use crate::providers::youtube::models::{StartYouTubeDownloadRequest, YouTubeStartReceipt};
+use crate::providers::youtube::models::{
+    StartYouTubeDownloadRequest, StartYouTubeDownloadResponse, YouTubeStartReceipt,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use tauri::{AppHandle, Emitter};
 
 pub type EventSink = Arc<dyn Fn(&TransientRunSnapshot) + Send + Sync + 'static>;
@@ -66,12 +68,15 @@ struct ActiveDownload {
 pub struct YouTubeLiveHandle {
     used_operations: Mutex<HashSet<String>>,
     discovery: Mutex<Option<DiscoverySlot>>,
+    discovery_idle: Condvar,
     active: Mutex<Option<ActiveDownload>>,
     most_recent: Mutex<Option<TransientRunSnapshot>>,
     sink: Mutex<Option<EventSink>>,
     shutting_down: AtomicBool,
     submissions: Mutex<HashMap<String, SubmissionLedgerEntry>>,
-    submission_order: Mutex<VecDeque<String>>,
+    // Only retained identity-held verifiers can delete a helper workspace.
+    // Never rediscover a failed workspace by its name or sweep user staging here.
+    cleanup: Arc<CleanupRegistry>,
     /// Runs once, just before the next `update_snapshot` takes the active
     /// lock, so a test can land a pause in what used to be the race window.
     #[cfg(test)]
@@ -83,12 +88,13 @@ impl Default for YouTubeLiveHandle {
         Self {
             used_operations: Mutex::new(HashSet::new()),
             discovery: Mutex::new(None),
+            discovery_idle: Condvar::new(),
             active: Mutex::new(None),
             most_recent: Mutex::new(None),
             sink: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
             submissions: Mutex::new(HashMap::new()),
-            submission_order: Mutex::new(VecDeque::new()),
+            cleanup: Arc::default(),
             #[cfg(test)]
             before_update: Mutex::new(None),
         }
@@ -157,39 +163,89 @@ impl YouTubeLiveHandle {
         Ok(())
     }
 
-    pub fn record_submission(
+    /// Called with the workflow drain lock and discovery slot held. Recheck
+    /// after preparation: a prior lookup can predate an entire short run.
+    pub(super) fn admit_start(
         &self,
-        client_submission_id: String,
-        fingerprint: String,
         receipt: YouTubeStartReceipt,
-    ) -> Result<(), TransientRuntimeError> {
-        let mut submissions = self
-            .submissions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut order = self
-            .submission_order
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(existing) = submissions.get(&client_submission_id) {
-            if existing.fingerprint != fingerprint {
-                return Err(TransientRuntimeError::SubmissionConflict);
-            }
-            // Identical replay already handled by lookup; keep first receipt.
-            return Ok(());
-        }
-        if submissions.len() >= MAX_SUBMISSION_LEDGER {
-            return Err(TransientRuntimeError::SubmissionCapacity);
-        }
-        order.push_back(client_submission_id.clone());
-        submissions.insert(
-            client_submission_id,
-            SubmissionLedgerEntry {
-                fingerprint,
+        fingerprint: String,
+        items: &[TransientWorkItem],
+        submit: impl FnOnce() -> Result<(), YouTubeError>,
+    ) -> Result<StartYouTubeDownloadResponse, YouTubeError> {
+        let id = &receipt.client_submission_id;
+        if let Some(receipt) = self.lookup_submission(id, &fingerprint)? {
+            return Ok(StartYouTubeDownloadResponse {
                 receipt,
-            },
+                replayed: true,
+            });
+        }
+        self.ensure_submission_capacity(id)?;
+        let snapshot = initial_snapshot(
+            receipt.run_id.clone(),
+            id.clone(),
+            receipt.plan_fingerprint.clone(),
+            items,
         );
-        Ok(())
+        self.attach_after_commit(snapshot, || {
+            submit()?;
+            // Only this path writes receipts. The drain lock excludes any
+            // other writer until both the receipt and live run are visible.
+            self.submissions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    id.clone(),
+                    SubmissionLedgerEntry {
+                        fingerprint,
+                        receipt: receipt.clone(),
+                    },
+                );
+            Ok(true)
+        })?;
+        Ok(StartYouTubeDownloadResponse {
+            receipt,
+            replayed: false,
+        })
+    }
+
+    pub(super) fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        if let Some(slot) = self
+            .discovery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            slot.cancel.store(true, Ordering::Release);
+        }
+        if let Some(run) = self
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            run.control.request_shutdown();
+        }
+    }
+
+    /// Called after the supervisor has joined its workers. A worker may
+    /// register a failed workspace while its process is stopping.
+    pub(crate) fn finish_shutdown(&self) {
+        // Discovery runs on blocking command threads outside the supervisor.
+        // Give a cancelled helper time to register recovery, without making
+        // exit depend indefinitely on a scan or inspection.
+        let discovery = self.discovery.lock().unwrap_or_else(|e| e.into_inner());
+        let (slot, _) = self
+            .discovery_idle
+            .wait_timeout_while(discovery, std::time::Duration::from_secs(2), |slot| {
+                slot.is_some()
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        let still_busy = slot.is_some();
+        drop(slot);
+        if !self.cleanup.retry() || still_busy {
+            eprintln!("YouTube helper workspace cleanup could not be confirmed before exit");
+        }
     }
 
     /// Takes the single discovery slot (scan, transcript inspection, or a
@@ -200,9 +256,8 @@ impl YouTubeLiveHandle {
     /// download therefore takes this slot itself and keeps it until its run is
     /// attached, which refuses any discovery that begins afterwards, so no
     /// download starts while a discovery process runs and vice versa.  Callers
-    /// treat `Busy` (RUNTIME_BUSY) as "wait and retry".  `attach_run` does not
-    /// itself check the slot because queued runs are also attached from the
-    /// workflow drain.
+    /// treat busy as a request to retry. Start and Continue retain the
+    /// guard until durable admission and publication are both complete.
     pub fn begin_discovery(
         &self,
         operation_id: String,
@@ -221,6 +276,10 @@ impl YouTubeLiveHandle {
             .discovery
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.shutting_down.load(Ordering::Acquire) {
+            used.remove(&operation_id);
+            return Err(TransientRuntimeError::ShuttingDown);
+        }
         if discovery.is_some()
             || self
                 .active
@@ -236,9 +295,14 @@ impl YouTubeLiveHandle {
             operation_id: operation_id.clone(),
             cancel: Arc::clone(&cancel),
         });
+        drop(discovery);
+        drop(used);
+        // All discovery owners run on blocking workers. Retry a previous
+        // failure once here rather than spinning or blocking the renderer.
+        self.cleanup.retry();
         Ok(DiscoveryGuard {
             live: self,
-            operation: DiscoveryOperation::with_cancel(cancel),
+            operation: DiscoveryOperation::with_cleanup(cancel, self.cleanup.clone()),
             operation_id,
         })
     }
@@ -258,17 +322,18 @@ impl YouTubeLiveHandle {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn attach_run(
         &self,
         run_id: String,
         client_submission_id: String,
         plan_fingerprint: String,
         work_items: &[TransientWorkItem],
-    ) -> Result<Arc<TransientRunControl>, TransientRuntimeError> {
+    ) -> Result<Arc<TransientRunControl>, YouTubeError> {
         self.attach_run_at(run_id, client_submission_id, plan_fingerprint, work_items, 0)
     }
 
-    /// [`Self::attach_run`] whose first revision exceeds `base_revision`.
+    #[cfg(test)]
     pub fn attach_run_at(
         &self,
         run_id: String,
@@ -276,30 +341,42 @@ impl YouTubeLiveHandle {
         plan_fingerprint: String,
         work_items: &[TransientWorkItem],
         base_revision: u64,
-    ) -> Result<Arc<TransientRunControl>, TransientRuntimeError> {
+    ) -> Result<Arc<TransientRunControl>, YouTubeError> {
+        let mut snapshot =
+            initial_snapshot(run_id, client_submission_id, plan_fingerprint, work_items);
+        snapshot.revision = snapshot.revision.max(base_revision.saturating_add(1));
+        self.attach_after_commit(snapshot, || Ok(true))?
+            .ok_or_else(|| TransientRuntimeError::SubmissionPending.into())
+    }
+
+    /// Fresh starts and Continue share the same publication boundary. No
+    /// observer can see a run until the durable transition has succeeded.
+    pub(super) fn attach_after_commit(
+        &self,
+        snapshot: TransientRunSnapshot,
+        commit: impl FnOnce() -> Result<bool, YouTubeError>,
+    ) -> Result<Option<Arc<TransientRunControl>>, YouTubeError> {
+        // Serialize with shutdown and other admissions, but let UI status
+        // requests read the previous state while the writer is busy.
+        let _admission = self.discovery.lock().unwrap_or_else(|e| e.into_inner());
         if self.shutting_down.load(Ordering::Acquire) {
-            return Err(TransientRuntimeError::ShuttingDown);
+            return Err(TransientRuntimeError::ShuttingDown.into());
         }
-        let mut active = self
+        if self
             .active
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if active.is_some() {
-            return Err(TransientRuntimeError::RunAlreadyActive);
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
+            return Err(TransientRuntimeError::RunAlreadyActive.into());
         }
-        let control = Arc::new(TransientRunControl::default());
-        let mut snapshot = initial_snapshot(
-            run_id.clone(),
-            client_submission_id,
-            plan_fingerprint,
-            work_items,
-        );
-        // A re-attached run (Continue) keeps counting up from the revision
-        // durably recorded when it paused, so the UI never discards its events
-        // as stale, whatever any in-memory cache has forgotten.
-        snapshot.revision = snapshot.revision.max(base_revision.saturating_add(1));
+        if !commit()? {
+            return Ok(None);
+        }
+        let control = Arc::new(TransientRunControl::with_cleanup(self.cleanup.clone()));
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         *active = Some(ActiveDownload {
-            run_id,
+            run_id: snapshot.run_id.clone(),
             control_revision: snapshot.revision,
             control: Arc::clone(&control),
             snapshot,
@@ -307,10 +384,11 @@ impl YouTubeLiveHandle {
         if let Some(current) = active.as_ref() {
             self.emit(&current.snapshot);
         }
-        Ok(control)
+        Ok(Some(control))
     }
 
-    /// Clear the live slot for `run_id` after a failed durable submit (admit rollback).
+    #[cfg(test)]
+    /// Simulate the end of a run without executing a helper.
     pub fn clear_run(&self, run_id: &str) {
         let mut active = self
             .active
@@ -534,7 +612,7 @@ impl YouTubeLiveHandle {
             }
         };
         if let Some(control) = control_to_retry {
-            let _ = control.retry_cleanup_verifiers();
+            control.retry_cleanup_verifiers();
         }
         *self
             .most_recent
@@ -572,7 +650,7 @@ impl YouTubeLiveHandle {
             control
         };
         if let Some(control) = control_to_retry {
-            let _ = control.retry_cleanup_verifiers();
+            control.retry_cleanup_verifiers();
         }
         *self
             .most_recent
@@ -584,14 +662,15 @@ impl YouTubeLiveHandle {
     /// True while any run is attached or a discovery (scan, inspection or a
     /// start's source check) holds the slot.
     pub fn is_busy(&self) -> bool {
-        self.active
+        // Match admission lock order: discovery before active.
+        self.discovery
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(|e| e.into_inner())
             .is_some()
             || self
-                .discovery
+                .active
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .unwrap_or_else(|e| e.into_inner())
                 .is_some()
     }
 
@@ -649,7 +728,7 @@ impl YouTubeLiveHandle {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(snapshot.clone());
         self.emit(&snapshot);
         drop(active);
-        let _ = control.retry_cleanup_verifiers();
+        control.retry_cleanup_verifiers();
         SuspendOutcome::Suspended(Box::new(snapshot))
     }
 
@@ -663,6 +742,7 @@ impl YouTubeLiveHandle {
             .is_some_and(|slot| slot.operation_id == operation_id)
         {
             *discovery = None;
+            self.discovery_idle.notify_all();
         }
     }
 
@@ -681,7 +761,11 @@ impl YouTubeLiveHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::managed_process::{
+        TransientCleanupVerificationError, TransientCleanupVerifier, MAX_RETAINED_CLEANUP_VERIFIERS,
+    };
     use crate::providers::youtube::models::YouTubeStartReceiptState;
+    use std::sync::atomic::AtomicUsize;
 
     fn sample_receipt(submission_id: &str, run_id: &str) -> YouTubeStartReceipt {
         YouTubeStartReceipt {
@@ -694,6 +778,103 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct RetryOnce(AtomicUsize);
+
+    impl TransientCleanupVerifier for RetryOnce {
+        fn verify_cleanup(&self) -> Result<(), TransientCleanupVerificationError> {
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(TransientCleanupVerificationError::Unproven)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn failed_cleanup_survives_the_discovery_guard() {
+        let live = YouTubeLiveHandle::default();
+        let guard = live.begin_discovery("discovery".into()).unwrap();
+        let verifier = Arc::new(RetryOnce::default());
+        let weak = Arc::downgrade(&verifier);
+        guard.operation.register_cleanup_verifier(verifier).unwrap();
+        drop(guard);
+        assert!(weak.upgrade().is_some(), "lost cleanup owner");
+        drop(live.begin_discovery("next".into()).unwrap());
+        assert!(
+            weak.upgrade().is_none(),
+            "successful cleanup still retained"
+        );
+    }
+
+    #[test]
+    fn quit_collects_cleanup_registered_by_a_stopping_discovery() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let live = YouTubeLiveHandle::default();
+        let guard = live.begin_discovery("stopping".into()).unwrap();
+        let verifier = Arc::new(RetryOnce::default());
+        live.shutdown();
+        assert!(guard.operation.cancellation_requested());
+        std::thread::scope(|scope| {
+            let (tx, rx) = mpsc::channel();
+            let handle = &live;
+            scope.spawn(move || {
+                handle.finish_shutdown();
+                tx.send(()).unwrap();
+            });
+            assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+            guard.operation.register_cleanup_verifier(verifier.clone()).unwrap();
+            drop(guard);
+            rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        });
+        assert_eq!(verifier.0.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn failed_cleanup_survives_terminal_and_suspended_controls_until_quit() {
+        for suspend in [false, true] {
+            let live = YouTubeLiveHandle::default();
+            let control = live
+                .attach_run("run".into(), "sub".into(), "plan".into(), &[])
+                .unwrap();
+            let verifier = Arc::new(RetryOnce::default());
+            control.register_cleanup_verifier(verifier.clone()).unwrap();
+            if suspend {
+                assert!(matches!(
+                    live.suspend_run("run", None),
+                    SuspendOutcome::Suspended(_)
+                ));
+            } else {
+                live.update_snapshot("run", |snapshot| finish_snapshot(snapshot, false, None));
+            }
+            drop(control);
+            assert_eq!(verifier.0.load(Ordering::SeqCst), 1);
+            live.shutdown();
+            live.finish_shutdown();
+            assert_eq!(verifier.0.load(Ordering::SeqCst), 2);
+        }
+    }
+
+    #[test]
+    fn overflow_cannot_skip_the_retained_verifiers_or_claim_full_cleanup() {
+        let control = TransientRunControl::default();
+        let retained: Vec<_> = (0..MAX_RETAINED_CLEANUP_VERIFIERS)
+            .map(|_| Arc::new(RetryOnce::default()))
+            .collect();
+        for verifier in &retained {
+            control.register_cleanup_verifier(verifier.clone()).unwrap();
+        }
+        assert_eq!(
+            control.register_cleanup_verifier(Arc::new(RetryOnce::default())),
+            Err(TransientRuntimeError::Quarantined)
+        );
+        assert!(!control.retry_cleanup_verifiers());
+        assert!(!control.retry_cleanup_verifiers());
+        assert!(retained.iter().all(|v| v.0.load(Ordering::SeqCst) == 2));
+    }
+
     #[test]
     fn submission_ledger_first_start_is_not_replayed_lookup() {
         let live = YouTubeLiveHandle::default();
@@ -701,10 +882,11 @@ mod tests {
             .lookup_submission("sub-first", "fp-1")
             .unwrap()
             .is_none());
-        live.record_submission(
-            "sub-first".to_string(),
-            "fp-1".to_string(),
+        live.admit_start(
             sample_receipt("sub-first", "run-1"),
+            "fp-1".to_string(),
+            &[],
+            || Ok(()),
         )
         .unwrap();
         let replay = live.lookup_submission("sub-first", "fp-1").unwrap();
@@ -715,12 +897,8 @@ mod tests {
     fn submission_ledger_identical_replay_returns_receipt() {
         let live = YouTubeLiveHandle::default();
         let receipt = sample_receipt("sub-replay", "run-2");
-        live.record_submission(
-            "sub-replay".to_string(),
-            "fp-same".to_string(),
-            receipt.clone(),
-        )
-        .unwrap();
+        live.admit_start(receipt.clone(), "fp-same".to_string(), &[], || Ok(()))
+            .unwrap();
         let again = live
             .lookup_submission("sub-replay", "fp-same")
             .unwrap()
@@ -731,10 +909,11 @@ mod tests {
     #[test]
     fn submission_ledger_fingerprint_mismatch_is_conflict() {
         let live = YouTubeLiveHandle::default();
-        live.record_submission(
-            "sub-conflict".to_string(),
-            "fp-a".to_string(),
+        live.admit_start(
             sample_receipt("sub-conflict", "run-3"),
+            "fp-a".to_string(),
+            &[],
+            || Ok(()),
         )
         .unwrap();
         let error = live
@@ -747,23 +926,36 @@ mod tests {
     fn submission_ledger_caps_at_1024_without_eviction() {
         let live = YouTubeLiveHandle::default();
         for index in 0..MAX_SUBMISSION_LEDGER {
-            live.record_submission(
-                format!("sub-{index}"),
+            let id = format!("run-{index}");
+            live.admit_start(
+                sample_receipt(&format!("sub-{index}"), &id),
                 format!("fp-{index}"),
-                sample_receipt(&format!("sub-{index}"), &format!("run-{index}")),
+                &[],
+                || Ok(()),
             )
             .unwrap();
+            live.clear_run(&id);
         }
         let error = live
             .ensure_submission_capacity("sub-overflow")
             .expect_err("capacity must exhaust");
         assert_eq!(error, TransientRuntimeError::SubmissionCapacity);
+        let rejected = live.admit_start(
+            sample_receipt("sub-overflow", "run"),
+            "fp".into(),
+            &[],
+            || panic!("a full ledger must refuse before submit"),
+        );
+        assert_eq!(
+            rejected.unwrap_err().code,
+            "SUBMISSION_ID_CAPACITY_EXHAUSTED"
+        );
         // No eviction: first entry still present.
         assert!(live.lookup_submission("sub-0", "fp-0").unwrap().is_some());
     }
 
     #[test]
-    fn admit_under_drain_lock_attaches_then_submits() {
+    fn a_delayed_caller_rechecks_the_receipt_after_the_first_run_ends() {
         use crate::app::database::initialize_database;
         use crate::app::database_diagnostics::DatabaseDiagnostics;
         use crate::app::database_writer::DatabaseWriter;
@@ -777,36 +969,44 @@ mod tests {
         let writer = DatabaseWriter::start(db_path, DatabaseDiagnostics::default()).unwrap();
         let runtime = WorkflowRuntime::new(writer);
         let live = YouTubeLiveHandle::default();
-        let run_id = "yt-admit-1".to_string();
-        let items = vec![TransientWorkItem {
-            occurrence_id: "occ-1".to_string(),
-            artifact_fingerprint: "af-1".to_string(),
-            video_id: "vid-1".to_string(),
-            ordinal: 1,
-            title: "t".to_string(),
-            source_url: "https://www.youtube.com/watch?v=vid-1".to_string(),
-        }];
-        runtime.with_drain_lock(|| {
-            live.attach_run(
-                run_id.clone(),
-                "sub-admit-1".to_string(),
-                "plan-fp".to_string(),
-                &items,
-            )
-            .unwrap();
-            runtime
-                .submit_youtube_download(
-                    run_id.clone(),
-                    "vid-1".to_string(),
-                    "{}".to_string(),
-                    ".".to_string(),
-                    90,
-                )
-                .unwrap();
-        });
-        assert!(live.has_active_run(&run_id));
-        let run = runtime.get_run(run_id).unwrap().unwrap();
-        assert_eq!(run.state, crate::workflow::domain::state::RunState::Queued);
+        let items = one_item();
+        let submit = |id: &str, fp: &str| {
+            runtime.with_drain_lock(|| {
+                live.admit_start(sample_receipt("sub", id), fp.into(), &items, || {
+                    assert!(!live.has_active_run(id), "visible before durable commit");
+                    runtime
+                        .submit_youtube_download(
+                            id.into(),
+                            "vid-1".into(),
+                            "{}".into(),
+                            ".".into(),
+                            90,
+                        )
+                        .map_err(|error| YouTubeError::new("SUBMIT_FAILED", error.to_string()))?;
+                    Ok(())
+                })
+            })
+        };
+        // Both callers miss the early lookup. Only the first gets to insert.
+        assert!(live.lookup_submission("sub", "fp").unwrap().is_none());
+        let first = submit("first", "fp").unwrap();
+        assert!(!first.replayed);
+        assert!(live.has_active_run("first"));
+        let mut done = initial_snapshot("first".into(), "sub".into(), "plan-fp".into(), &items);
+        finish_snapshot(&mut done, false, None);
+        live.publish_snapshot(done);
+        assert!(!live.has_active_run("first"));
+
+        let replay = submit("second", "fp").unwrap();
+        assert!(replay.replayed);
+        assert_eq!(replay.receipt, first.receipt);
+        assert_eq!(
+            submit("third", "other").unwrap_err().code,
+            "SUBMISSION_CONFLICT"
+        );
+        let runs = runtime.list_youtube_runs(10).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].id, "first");
     }
 
     fn one_item() -> Vec<TransientWorkItem> {
@@ -1048,8 +1248,9 @@ mod tests {
                 "fp".to_string(),
                 &items
             )
-            .unwrap_err(),
-            TransientRuntimeError::RunAlreadyActive
+            .unwrap_err()
+            .code,
+            "RUN_ALREADY_ACTIVE"
         );
     }
 
@@ -1132,6 +1333,9 @@ mod tests {
         let writer = DatabaseWriter::start(db_path, DatabaseDiagnostics::default()).unwrap();
         let runtime = WorkflowRuntime::new(writer);
         let live = YouTubeLiveHandle::default();
+        let emitted = Arc::new(AtomicBool::new(false));
+        let seen = emitted.clone();
+        live.set_test_sink(Arc::new(move |_| seen.store(true, Ordering::Release)));
         let run_id = "yt-admit-dup".to_string();
         runtime
             .submit_youtube_download(
@@ -1150,28 +1354,29 @@ mod tests {
             title: "t".to_string(),
             source_url: "https://www.youtube.com/watch?v=vid-1".to_string(),
         }];
-        let submit_error = runtime.with_drain_lock(|| {
-            live.attach_run(
-                run_id.clone(),
-                "sub-dup".to_string(),
-                "plan-fp".to_string(),
+        let result = runtime.with_drain_lock(|| {
+            live.admit_start(
+                sample_receipt("sub-dup", &run_id),
+                "fp".into(),
                 &items,
+                || {
+                    runtime
+                        .submit_youtube_download(
+                            run_id.clone(),
+                            "vid-1".into(),
+                            "{}".into(),
+                            ".".into(),
+                            92,
+                        )
+                        .map_err(|error| YouTubeError::new("SUBMIT_FAILED", error.to_string()))?;
+                    Ok(())
+                },
             )
-            .unwrap();
-            let error = runtime
-                .submit_youtube_download(
-                    run_id.clone(),
-                    "vid-1".to_string(),
-                    "{}".to_string(),
-                    ".".to_string(),
-                    92,
-                )
-                .unwrap_err();
-            live.clear_run(&run_id);
-            error
         });
+        assert_eq!(result.unwrap_err().code, "SUBMIT_FAILED");
         assert!(!live.has_active_run(&run_id));
-        assert!(!submit_error.to_string().is_empty());
+        assert!(live.lookup_submission("sub-dup", "fp").unwrap().is_none());
+        assert!(!emitted.load(Ordering::Acquire), "announced a rejected run");
     }
 }
 
@@ -1193,7 +1398,7 @@ pub struct DiscoveryGuard<'a> {
 
 impl Drop for DiscoveryGuard<'_> {
     fn drop(&mut self) {
-        let _ = self.operation.retry_cleanup_verifiers();
+        self.operation.retry_cleanup_verifiers();
         self.live.clear_discovery(&self.operation_id);
     }
 }
