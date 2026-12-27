@@ -91,3 +91,22 @@ and returns parsed fixture tracks. It verifies 20 launches and identical
 cached replay with zero additional launches. Each median uses seven samples
 after one warm-up. These are synthetic latency measurements, with no live
 provider requests or timing assertions in CI.
+
+## Cloud test-profile sample
+
+Debian 13 x86-64, Rust 1.94.1, bundled SQLite, debug symbols disabled and
+a four-CPU quota. The sample below ran with other unit tests idle while
+Clippy was checking the crate. Repeat on the target system before using
+these timings for capacity planning.
+
+| Median elapsed time | Before | After |
+| --- | ---: | ---: |
+| First 100 history keys | 161.66 ms | 0.029 ms |
+| 100 keys before (500, run-05005) | 83.07 ms | 0.042 ms |
+| 20 synthetic uncached inspections | 213.75 ms | 104.87 ms |
+
+The history fixture measures the part of the read that previously sorted
+candidate keys. Page projection can still dominate end-to-end latency.
+The terminal index and absence of a temporary sort are checked by a separate
+query-plan test. The cursor plan also has to use the creation time as a
+search bound.
