@@ -1453,33 +1453,36 @@ mod tests {
     #[ignore = "paired history timing fixture"]
     fn youtube_perf_history() {
         let (_dir, path) = history_fixture_db(1000, 50);
-        let db = Connection::open(&path).unwrap();
+        // Compare identical closed snapshots with and without the partial index.
+        let baseline = path.with_file_name("before.sqlite3");
+        std::fs::copy(&path, &baseline).unwrap();
+        Connection::open(&baseline)
+            .unwrap()
+            .execute_batch("DROP INDEX idx_workflow_terminal_history")
+            .unwrap();
         let request = ListYouTubeHistoryRequest {
             limit: Some(100),
             before: None,
         };
-        let measure = || {
-            let mut samples = Vec::new();
-            let mut ids = Vec::new();
-            for _ in 0..12 {
-                let start = Instant::now();
-                let page = history_page(&path, &request).unwrap();
-                samples.push(start.elapsed().as_micros());
-                assert_eq!(page.len(), 100);
-                assert!(page.iter().all(|row| row.video_count == 50));
-                ids = page.into_iter().map(|row| row.run_id).collect();
+        let paths = [baseline, path];
+        let mut times = [Vec::new(), Vec::new()];
+        let expected: Vec<_> = (900..1000).rev().map(|i| format!("run-{i:04}")).collect();
+        for iteration in 0..24 {
+            let mode = (iteration / 2 + iteration) % 2;
+            let start = Instant::now();
+            let page = history_page(&paths[mode], &request).unwrap();
+            if iteration >= 2 {
+                times[mode].push(start.elapsed().as_micros());
             }
-            samples.remove(0);
+            assert_eq!(page.len(), 100);
+            assert!(page.iter().all(|row| row.video_count == 50));
+            let ids: Vec<_> = page.into_iter().map(|row| row.run_id).collect();
+            assert_eq!(ids, expected);
+        }
+        let [before, after] = times.map(|mut samples| {
             samples.sort_unstable();
-            (samples[5], ids)
-        };
-        // Same rows, projection and reader, changing only index availability.
-        db.execute_batch("DROP INDEX idx_workflow_terminal_history")
-            .unwrap();
-        let (before, old_ids) = measure();
-        crate::app::database_migrations::install_query_indexes(&db).unwrap();
-        let (after, ids) = measure();
-        assert_eq!(old_ids, ids);
+            samples[5]
+        });
         println!("PAIRED history 100 of 1000 x 50 items median_us before={before} after={after}");
     }
 

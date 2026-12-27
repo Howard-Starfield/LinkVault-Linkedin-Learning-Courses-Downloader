@@ -84,8 +84,11 @@ if ($previous -ge 14) { throw 'Baseline must exercise an older database schema.'
 $marker = Join-Path $data 'upgrade-sentinel.txt'
 Set-Content -LiteralPath $marker -Value 'preserve this user file'
 Install-SmokeCandidate $env:LINKVAULT_SMOKE_INSTALLER '/S /UPDATE'
-if ((Get-FileHash -LiteralPath $exe).Hash -ne (Get-FileHash -LiteralPath 'src-tauri/target/release/linkvault.exe').Hash) {
-    throw 'Installed executable differs from this build.'
+# Cargo can rebuild the loose executable when compiling the signature test.
+# The signed installer must replace the baseline with the unique smoke version.
+$installedVersion = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
+if ($installedVersion -cne $version) {
+    throw "Expected installed product version $version, got $installedVersion."
 }
 $current = Test-SmokeStartup 14
 if ((Get-Content -LiteralPath $marker) -ne 'preserve this user file') { throw 'Upgrade lost user data.' }
