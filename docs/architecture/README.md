@@ -12,6 +12,7 @@ design from whichever provider was implemented most recently.
 - [ADR-002: Newspaper clippings as provider-owned managed assets](adr-002-newspaper-clippings-managed-assets.md)
 - [Frontend/Rust ownership boundary](frontend-rust-ownership-boundary.md)
 - [Newspaper Clippings V1 master PRD](../specs/newspaper-clippings-v1/README.md)
+- [YouTube transcript player roadmap](../specs/youtube-transcript-player-roadmap.md) (proposed)
 - [Unified workflow migration plan](unified-workflow-migration-plan.md)
 - [Phase 0 source-layout migration spec](../specs/phase-0-source-layout-migration.md)
 - [Phase 1 persistence foundation spec](../specs/phase-1-persistence-foundation.md)
