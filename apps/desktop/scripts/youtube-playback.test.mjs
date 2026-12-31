@@ -1,13 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createPlaybackSession, createSerialRunner } from "../src/lib/progress.ts";
 import {
   PROGRESS_SAVE_INTERVAL_MS,
   adjacentPlayableVideo,
   createEndedAdvance,
-  createPlaybackSession,
   createProgressSaver,
   createProgressThrottle,
-  createSerialRunner,
   describeVideoProgress,
   formatPlaybackClock,
   isPlaybackCompleted,
@@ -289,6 +288,46 @@ test("ended advance is invalidated by play, seeking, or a changed ended state", 
   assert.equal(advances, 1);
   await advance.afterSave(Promise.resolve(), () => true);
   assert.equal(advances, 2);
+});
+
+test("close restores a rewind after an intervening commit loses its reply", async () => {
+  let stored;
+  const saver = createProgressSaver({
+    runner: createSerialRunner(),
+    save: async (sample) => {
+      stored = sample.positionSeconds;
+      if (stored === 20) throw new Error("reply lost after commit");
+    }
+  });
+  await saver.request(sampleAt(10), true);
+  await saver.request(sampleAt(20), true);
+  await saver.finalize(sampleAt(10));
+  assert.equal(stored, 10);
+});
+
+test("nearby saves are distinct when completion or duration changed", async () => {
+  const writes = [];
+  const saver = createProgressSaver({
+    runner: createSerialRunner(),
+    save: async value => writes.push(value)
+  });
+  await saver.request(sample(94.9), true);
+  await saver.request(sample(95), true);
+  await saver.finalize(sample(95, "occ-1", 120));
+  assert.deepEqual(writes, [sample(94.9), sample(95), sample(95, "occ-1", 120)]);
+});
+
+test("an outgoing close cannot overtake a save from a reopened player", async () => {
+  const writes = [];
+  const runner = createSerialRunner();
+  const player = () => createProgressSaver({
+    runner: createPlaybackSession(runner).runner,
+    save: async value => writes.push(value.positionSeconds)
+  });
+  const closing = player().finalize(sample(20));
+  const rewind = player().request(sample(10), true);
+  await Promise.all([closing, rewind]);
+  assert.deepEqual(writes, [20, 10]);
 });
 
 test("close retries the final position when the pending save for it fails", async () => {

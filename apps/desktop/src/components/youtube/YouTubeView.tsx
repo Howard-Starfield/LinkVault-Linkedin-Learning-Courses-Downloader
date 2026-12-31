@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type FocusEvent, type KeyboardEvent, type PointerEvent } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { toast } from "sonner";
+import type { Item as LibraryItem } from "../library/home-api";
+import { playableVideos } from "../../lib/youtube/playback";
 import {
   Folder,
   FolderOpen,
@@ -25,6 +27,7 @@ import {
   inspectYouTubeTranscripts,
   isTauriRuntime,
   listYouTubeHistory,
+  listYouTubeRunVideos,
   openYouTubeDownloadFolder,
   pauseYouTubeDownload,
   readActiveYouTubePreviewScan,
@@ -342,10 +345,12 @@ function formatYouTubeWarning(value: unknown): string {
 }
 
 export function YouTubeView({
+  libraryTarget,
   mode = "downloads",
   onRetainQueue,
   onPlayerOpenChange
 }: {
+  libraryTarget?: LibraryItem;
   mode?: "downloads" | "history" | "background";
   onRetainQueue: (retain: boolean) => void;
   /** Reports whether the in-app player is open so the shell can enter cinema mode. */
@@ -471,6 +476,19 @@ export function YouTubeView({
   const [queueSection, setQueueSection] = useState<YouTubeQueueSection>("queue");
   const [player, setPlayer] = useState<YouTubePlayerSession | null>(null);
   const [playerClosedCount, setPlayerClosedCount] = useState(0);
+  useEffect(() => {
+    if (mode !== "history" || !libraryTarget) return;
+    let current = true;
+    const runId = libraryTarget.id;
+    void listYouTubeRunVideos({ runId }).then(videos => {
+      if (!current) return;
+      const playable = playableVideos(videos);
+      const first = libraryTarget.target ? playable.find(v => v.occurrenceId === libraryTarget.target) : playable[0];
+      if (!first) { toast.error("Video unavailable. Check the files in download history."); return; }
+      setPlayer({ runId, videos, title: libraryTarget.title, startOccurrenceId: first.occurrenceId, at: libraryTarget.at });
+    }).catch((error: unknown) => { if (current) toast.error(formatYouTubeInvokeError(error)); });
+    return () => { current = false; };
+  }, [libraryTarget, mode]);
   const sourceInputRef = useRef<HTMLTextAreaElement | null>(null);
   const transcriptInspectionGenerationRef = useRef(0);
   const latestRunIdRef = useRef<string | null>(null);

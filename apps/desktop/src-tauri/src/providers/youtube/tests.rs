@@ -507,6 +507,44 @@ fn database(fixture: &Fixture) -> (PathBuf, Connection) {
 }
 
 #[test]
+fn library_search_reads_transcript_only_and_alternate_tracks() {
+    let fixture = published_fixture();
+    let (_db_path, db) = database(&fixture);
+    let dir = &fixture.item_dir;
+    let french = b"WEBVTT\n\n00:00.000 --> 00:01.000\nbonjour\n";
+    fs::write(dir.join("video.fr.vtt"), french).unwrap();
+    let files = [
+        (ManifestArtifactKind::Vtt, "video.en.vtt"),
+        (ManifestArtifactKind::Vtt, "video.fr.vtt"),
+        (
+            ManifestArtifactKind::TranscriptJson,
+            "video.en.transcript.json",
+        ),
+    ]
+    .into_iter()
+    .map(|(kind, name)| artifact(kind, name, fs::metadata(dir.join(name)).unwrap().len()))
+    .collect();
+    write_manifest(dir, &manifest_for(&fixture.item, files));
+    let search = || {
+        let mut texts = Vec::new();
+        super::playback::visit_search_text(&db, RUN, |_, _, text| {
+            if !text.is_empty() {
+                texts.push(text.to_owned());
+            }
+            true
+        })
+        .unwrap();
+        texts
+    };
+    let texts = search();
+    assert_eq!(texts.len(), 2);
+    assert!(texts[0].contains("hello"));
+    assert!(texts[1].contains("bonjour"));
+    fs::remove_file(dir.join("video.en.transcript.json")).unwrap();
+    assert!(search().iter().any(|text| text.contains("hi")));
+}
+
+#[test]
 fn listing_marks_missing_items_unavailable_instead_of_failing() {
     let fixture = published_fixture();
     let (_db_path, connection) = database(&fixture);
@@ -605,6 +643,27 @@ fn completion_threshold_scales_with_duration() {
     assert!(is_completed(9.8, 10.0));
     assert!(!is_completed(3_000.0, 3_600.0));
     assert!(is_completed(3_595.0, 3_600.0));
+}
+
+#[test]
+fn persistence_gate_replay_youtube_sample_skips_update_but_allows_rewind() {
+    let fixture = published_fixture();
+    let (db_path, connection) = database(&fixture);
+    connection
+        .execute_batch(
+            "CREATE TRIGGER reject_replay BEFORE UPDATE ON youtube_playback_progress
+             WHEN OLD.position_seconds = NEW.position_seconds AND OLD.duration_seconds = NEW.duration_seconds
+             BEGIN SELECT RAISE(ABORT, 'duplicate progress update'); END;",
+        )
+        .unwrap();
+    let writer = DatabaseWriter::start(db_path.clone(), DatabaseDiagnostics::default()).unwrap();
+    let save = |position| save_progress(&db_path, &writer, save_request(position, 120.0)).unwrap();
+    assert!(save(119.0).completed);
+    assert!(save(119.0).completed);
+    assert!(!save(12.0).completed);
+    let videos = list_run_videos(&connection, RUN).unwrap();
+    assert_eq!(videos[0].position_seconds, Some(12.0));
+    writer.shutdown().unwrap();
 }
 
 #[test]

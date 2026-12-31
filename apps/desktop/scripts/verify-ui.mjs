@@ -5,6 +5,7 @@ const app = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
 const view = await readFile(new URL("../src/components/newspaper/NewspaperView.tsx", import.meta.url), "utf8");
 const library = await readFile(new URL("../src/components/newspaper/NewspaperLibrary.tsx", import.meta.url), "utf8");
 const reader = await readFile(new URL("../src/components/newspaper/NewspaperReader.tsx", import.meta.url), "utf8");
+const readerToolbar = await readFile(new URL("../src/components/newspaper/newspaper-reader-toolbar.css", import.meta.url), "utf8");
 const readerPreferences = await readFile(new URL("../src/components/newspaper/newspaper-reader-preferences.ts", import.meta.url), "utf8");
 const newspaperApi = await readFile(new URL("../src/components/newspaper/newspaper-api.ts", import.meta.url), "utf8");
 const css = await readFile(new URL("../src/index.css", import.meta.url), "utf8");
@@ -234,7 +235,10 @@ assert.ok(css.includes("pointer-events: none"), "The page-tone overlay must not 
 assert.ok(css.includes('data-pan-enabled="true"') && css.includes("cursor: grab"), "Zoomed Reader pages must expose the drag hand cursor.");
 assert.ok(css.includes('data-panning="true"') && css.includes("cursor: grabbing"), "Active Reader dragging must expose the closed hand cursor.");
 assert.ok(css.includes("cursor: default"), "The baseline Reader page must retain the arrow cursor.");
-assert.ok(css.includes(".newspaper-reader-control-section") && css.includes("border-left: 1px solid var(--border-soft)"), "Reader option groups need vertical dividers.");
+assert.ok(reader.includes("newspaper-reader-toolbar.css") && readerToolbar.includes("backdrop-filter: blur("),
+  "Reader controls need their translucent toolbar styles.");
+assert.ok(readerToolbar.includes("prefers-reduced-motion: reduce") && readerToolbar.includes("prefers-reduced-transparency: reduce"),
+  "Reader controls must respect reduced motion and transparency preferences.");
 assert.ok(css.includes(".linkedin-library-virtual") && css.includes(".newspaper-library-virtual"), "LinkedIn history and newspaper library need virtual scroll geometry.");
 assert.ok(css.includes("--queue-live:"), "LinkedIn queue live states must use a non-orange live color.");
 assert.ok(css.includes(".queue-detail-overlay"), "LinkedIn video progress must overlay later queue rows.");

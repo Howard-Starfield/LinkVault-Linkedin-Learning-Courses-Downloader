@@ -20,6 +20,46 @@ pub enum StoragePathError {
     Io(#[from] std::io::Error),
 }
 
+/// Publish a synced temporary file in the destination directory.
+#[cfg(windows)]
+pub(crate) fn replace_file_atomic(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    let source_wide = source
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let destination_wide = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    // SAFETY: MoveFileExW is called with NUL-terminated wide paths owned by this
+    // function for the duration of the call; REPLACE_EXISTING + WRITE_THROUGH
+    // are the documented flags for atomic replace on Windows.
+    let result = unsafe {
+        MoveFileExW(
+            source_wide.as_ptr(),
+            destination_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if result == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn replace_file_atomic(source: &Path, destination: &Path) -> std::io::Result<()> {
+    fs::rename(source, destination)
+}
+
 pub fn resolve_db_path() -> Result<PathBuf, StoragePathError> {
     Ok(resolve_data_dir()?.join(DB_FILE_NAME))
 }
@@ -214,7 +254,7 @@ fn probe_name(timestamp: u128) -> String {
     )
 }
 
-fn is_symlink_or_reparse(metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_symlink_or_reparse(metadata: &fs::Metadata) -> bool {
     if metadata.file_type().is_symlink() {
         return true;
     }

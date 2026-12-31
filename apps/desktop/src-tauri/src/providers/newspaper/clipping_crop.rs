@@ -1018,6 +1018,7 @@ mod tests {
 
     fn crop_request(rect: NormalizedCropRect) -> CreateNewspaperClippingRequest {
         CreateNewspaperClippingRequest {
+            annotation: Default::default(),
             operation_id: "7c9e6679-7425-40de-944b-e07fc1f90ae7".to_string(),
             page_id: "page_01".to_string(),
             expected_media_version: 1,

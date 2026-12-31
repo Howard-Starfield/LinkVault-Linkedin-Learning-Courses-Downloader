@@ -966,7 +966,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> ToolchainResult<()> {
         let mut file = fs::File::create(&temporary)?;
         file.write_all(bytes)?;
         file.sync_all()?;
-        replace_file_atomic(&temporary, path)
+        crate::app::storage::replace_file_atomic(&temporary, path)
     })();
     if let Err(error) = result {
         let _ = fs::remove_file(&temporary);
@@ -976,51 +976,6 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> ToolchainResult<()> {
         ));
     }
     Ok(())
-}
-
-#[cfg(windows)]
-fn replace_file_atomic(source: &Path, destination: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-
-    extern "system" {
-        fn MoveFileExW(
-            existing_file_name: *const u16,
-            new_file_name: *const u16,
-            flags: u32,
-        ) -> i32;
-    }
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-    let source_wide = source
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect::<Vec<_>>();
-    let destination_wide = destination
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect::<Vec<_>>();
-    // SAFETY: MoveFileExW is called with NUL-terminated wide paths owned by this
-    // function for the duration of the call; REPLACE_EXISTING + WRITE_THROUGH
-    // are the documented flags for atomic replace on Windows.
-    let result = unsafe {
-        MoveFileExW(
-            source_wide.as_ptr(),
-            destination_wide.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if result == 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-#[cfg(not(windows))]
-fn replace_file_atomic(source: &Path, destination: &Path) -> std::io::Result<()> {
-    fs::rename(source, destination)
 }
 
 // Counts whole-file content passes made on the current thread, so tests can

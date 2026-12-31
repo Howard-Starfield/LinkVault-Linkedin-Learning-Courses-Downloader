@@ -1,3 +1,4 @@
+import { EditionName, standardEditions } from "./EditionName";
 import { type DragEvent as ReactDragEvent, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -127,21 +128,7 @@ type CreateBatchResponse = {
 };
 const PREF_KEY = "linkvault.newspaper.preferences";
 const WEBP_QUALITY_PRESETS: readonly number[] = [92, 86, 74, 55, 45, 35, 25];
-const FALLBACK_CATALOG: NewspaperEdition[] = [
-  ["NY", "紐約", "New York", "daily"],
-  ["LA", "洛杉磯", "Los Angeles", "daily"],
-  ["SF", "舊金山", "San Francisco", "daily"],
-  ["NJ", "新賓", "New Jersey / Pennsylvania", "daily"],
-  ["DC", "大華府", "Washington, D.C.", "daily"],
-  ["BO", "波士頓", "Boston", "daily"],
-  ["AT", "美東南", "Southeast U.S.", "daily"],
-  ["CH", "芝加哥", "Chicago", "daily"],
-  ["TX", "德州", "Texas", "daily"],
-  ["SE", "西雅圖／夏威夷", "Seattle / Hawaii", "daily"],
-  ["NW", "世界周刊（美東）", "Weekly — East", "weekly"],
-  ["LW", "世界周刊（美西南）", "Weekly — Southwest", "weekly"],
-  ["SW", "世界周刊（美西北）", "Weekly — Northwest", "weekly"]
-].map(([code, nameZh, nameEn, kind]) => ({
+const FALLBACK_CATALOG: NewspaperEdition[] = standardEditions.map(([code, nameZh, nameEn, kind]) => ({
   code,
   nameZh,
   nameEn,
@@ -760,6 +747,7 @@ export function NewspaperView({
   if (mode === "library") {
     return (
       <NewspaperLibrary
+        catalog={catalog}
         clippingCapability={{ enabled: true, onCreated: onOpenClipping }}
         onReaderTargetConsumed={onReaderTargetConsumed}
         onReturnClipping={onReturnClipping ?? onOpenClipping}
@@ -790,7 +778,7 @@ export function NewspaperView({
                       if (event.target.checked) next.add(key); else next.delete(key);
                       setSelected(next);
                     }} />
-                    <span>{edition.nameZh}<small>{edition.nameEn}</small></span>
+                    <EditionName name={edition.nameZh} english={edition.nameEn}/>
                     <em>{edition.code}</em>
                   </div>
                 );
@@ -1042,7 +1030,7 @@ export function NewspaperView({
                   >
                     <GripVertical />
                   </button>
-                  <div className="newspaper-progress-edition"><strong>{job.edition_name} · {job.edition_code}</strong><span>{job.publication_date}</span></div>
+                  <div className="newspaper-progress-edition"><strong><EditionName name={job.edition_name} english={catalog.find(e => e.nameZh === job.edition_name)?.nameEn}/> · {job.edition_code}</strong><span>{job.publication_date}</span></div>
                   <div className="newspaper-progress-status">
                     <StatusBadge
                       className={scheduled ? "scheduled-status-pill" : job.status === "completed" ? "is-completed" : undefined}

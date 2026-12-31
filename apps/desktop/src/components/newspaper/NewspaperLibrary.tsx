@@ -1,3 +1,4 @@
+import { EditionName } from "./EditionName";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { FolderOpen, RotateCcw, Search } from "lucide-react";
 import { type CSSProperties, useEffect, useMemo, useRef, useState } from "react";
@@ -27,11 +28,13 @@ import { visibleVirtualIndexes } from "./newspaper-virtualization";
 const PAGE_SIZE = 50;
 const ROW_HEIGHT = 80;
 export function NewspaperLibrary({
+  catalog = [],
   clippingCapability,
   readerTarget,
   onReaderTargetConsumed,
   onReturnClipping
 }: {
+  catalog?: { nameZh: string; nameEn: string }[];
   clippingCapability?: NewspaperClippingCapability;
   readerTarget?: NewspaperReaderSourceTarget | null;
   onReaderTargetConsumed?: (generation: number) => void;
@@ -242,7 +245,7 @@ export function NewspaperLibrary({
   if (openedItem) {
     return (
       <NewspaperReader
-        item={openedItem}
+        item={{ ...openedItem, editionEn: catalog.find(e => e.nameZh === openedItem.editionName)?.nameEn }}
         defaultZoom={readerPreferences.defaultZoom}
         clickZoom={readerPreferences.clickZoom}
         pageTone={readerPreferences.pageTone}
@@ -356,7 +359,7 @@ export function NewspaperLibrary({
                   ) : <span>{item.editionCode}</span>}
                 </div>
                 <div className="newspaper-library-copy">
-                  <strong>{item.editionName}</strong>
+                  <strong><EditionName name={item.editionName} english={catalog.find(e => e.nameZh === item.editionName)?.nameEn}/></strong>
                   <span>{item.editionCode} · {item.publicationDate} · {item.completedCount}/{item.pageCount} pages</span>
                   {item.warning ? <small>{item.warning}</small> : null}
                 </div>

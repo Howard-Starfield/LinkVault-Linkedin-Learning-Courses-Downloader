@@ -1,6 +1,6 @@
 [package]
 name = "linkvault"
-version = "0.2.31"
+version = "0.2.32"
 description = "LinkedVault local archive workspace"
 authors = ["LinkedVault"]
 license = "MIT"
@@ -49,6 +49,19 @@ tauri-build = { version = "2", features = [] }
 aes-gcm = "0.10"
 base64 = "0.22"
 bytes = "1"
+dom_query = "0.30.1"
+lopdf = { version = "0.48", default-features = false }
+getrandom = "0.4"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+if-addrs = "0.16"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "zeroize"] }
+ring = "0.17"
+subtle = "2.6"
+time = "0.3"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 jiff = { version = "0.2.39", features = ["serde"] }
 image = { version = "0.24.9", default-features = false, features = ["jpeg", "png", "webp"] }
 mime = "0.3"
@@ -66,12 +79,13 @@ tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["fs", "rt-multi-thread", "macros", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "net", "rt-multi-thread", "macros", "sync", "time"] }
 url = "2"
 unicode-normalization = "0.1.25"
 webp = "0.3"
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
+  "Win32_Graphics_Dwm",
   "Win32_Security",
   "Win32_Security_Cryptography",
   "Win32_Storage_FileSystem",
@@ -87,6 +101,7 @@ zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls"] }
 
 [dev-dependencies]
+tauri = { version = "2.13.1", features = ["test"] }
 # Reuse the updater's verifier to check disposable CI installer signatures.
 minisign-verify = "0.3.2"
 wiremock = "0.6"

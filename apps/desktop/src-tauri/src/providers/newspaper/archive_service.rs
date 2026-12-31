@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use jiff::{civil::Date, Timestamp};
 use image::GenericImageView;
+use jiff::{civil::Date, Timestamp};
 use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
 
@@ -12,7 +12,10 @@ use super::{
     job_repository, models::RepairNewspaperLibraryResult, naming, optimization_service, storage,
 };
 
-pub(super) fn repair(db_path: &Path) -> Result<RepairNewspaperLibraryResult, String> {
+pub(super) fn repair(
+    db_path: &Path,
+    writer: &crate::app::database_writer::DatabaseWriter,
+) -> Result<RepairNewspaperLibraryResult, String> {
     let connection = crate::cache::open_runtime(db_path).map_err(|error| error.to_string())?;
     let legacy_pages = {
         let mut statement = connection
@@ -108,7 +111,7 @@ pub(super) fn repair(db_path: &Path) -> Result<RepairNewspaperLibraryResult, Str
                 params![job.id],
             )
             .map_err(|error| error.to_string())?;
-        optimization_service::optimize_job(db_path, &job)?;
+        optimization_service::optimize_job(db_path, writer, &job)?;
         storage::finalize_job(&connection, &job.id, Timestamp::now().as_second())
             .map_err(|error| error.to_string())?;
         optimized_jobs = optimized_jobs.saturating_add(1);
@@ -186,14 +189,9 @@ fn remove_redundant_optimized_sources(
             ));
             continue;
         }
-        let source_dimensions = image::image_dimensions(&source);
-        let optimized_dimensions = image::image_dimensions(&optimized);
-        if source_dimensions.is_err()
-            || optimized_dimensions.is_err()
-            || source_dimensions.as_ref().ok() != optimized_dimensions.as_ref().ok()
-        {
+        if !super::optimization_tasks::verified_replacement(&source, &optimized) {
             warnings.push(format!(
-                "Kept source {} because optimized dimensions could not be matched.",
+                "Kept source {} because the optimized WebP could not be verified and synced.",
                 source.display()
             ));
             continue;

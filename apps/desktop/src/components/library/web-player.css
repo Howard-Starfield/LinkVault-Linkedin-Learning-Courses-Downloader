@@ -1,0 +1,21 @@
+.web-player { height:100%; overflow:auto; padding:0 clamp(16px,3vw,48px) 32px; overflow-wrap:anywhere; }
+.web-player header { display:flex; justify-content:space-between; align-items:center; gap:8px; padding:14px 0; border-bottom:1px solid var(--border-soft); color:var(--text-muted); font-size:13px; }
+.web-player header button { min-height:44px; margin-left:-12px; }
+.web-stage { padding:20px 0; }
+.web-stage video { width:100%; background:black; aspect-ratio:16/9; max-height:68dvh; border-radius:10px; }
+.web-stage h1 { margin:16px 0 6px; font-size:clamp(20px,2vw,30px); font-weight:600; line-height:1.25; }
+.web-player p, .web-player small, .web-player h3 { color:var(--text-muted); font-size:14px; }
+.web-player [role=alert] { margin:14px 0; color:var(--danger); }
+.web-player nav { border-top:1px solid var(--border-soft); padding:20px 0; }
+.web-player h2 { font-weight:600; font-size:18px; line-height:1.3; }
+.web-player h3 { font-weight:600; margin:22px 0 6px; }
+.web-player nav button { display:grid; grid-template-columns:22px 1fr; gap:6px; align-items:center; text-align:left; width:100%; font-size:15px; padding:12px 10px; min-height:48px; border-radius:8px; cursor:pointer; }
+.web-player nav button:hover { background:var(--panel-hover); }
+.web-player nav button[aria-current] { background:color-mix(in srgb,var(--accent) 10%,transparent); font-weight:600; }
+.web-player nav svg { color:var(--accent); }
+.web-player nav button span { color:var(--text-muted); font-variant-numeric:tabular-nums; }
+@media(min-width:920px) {
+  .web-player { display:grid; grid-template-columns:minmax(0,1fr) clamp(300px,26vw,416px); grid-template-rows:auto minmax(0,1fr); column-gap:28px; }
+  .web-player header { grid-column:1/-1; }
+  .web-stage, .web-player nav { overflow:auto; border:0; }
+}

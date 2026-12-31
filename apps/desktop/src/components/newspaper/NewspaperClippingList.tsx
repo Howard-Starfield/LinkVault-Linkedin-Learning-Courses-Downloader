@@ -1,3 +1,5 @@
+import { EditionName } from "./EditionName";
+import type { ClippingLabel } from "./newspaper-api";
 import { listen } from "@tauri-apps/api/event";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
@@ -59,7 +61,7 @@ function ClippingEmptyState({ onOpenLibrary }: { onOpenLibrary: () => void }) {
 }
 
 function clippingMeta(item: NewspaperClippingSummary) {
-  return [item.editionName, item.publicationDate, item.pageNumber ? `p. ${item.pageNumber}` : null]
+  return [item.publicationDate, item.pageNumber ? `p. ${item.pageNumber}` : null]
     .filter(Boolean)
     .join(" · ");
 }
@@ -90,6 +92,8 @@ export function NewspaperClippingList({
   const scrollRestoredRef = useRef(false);
   const [viewMode, setViewMode] = useState<ClippingViewMode>(() => readClippingViewMode());
   const [items, setItems] = useState<Array<NewspaperClippingSummary | undefined>>([]);
+  const [labels, setLabels] = useState<ClippingLabel[]>([]);
+  const [filter, setFilter] = useState<ClippingLabel>();
   const [total, setTotal] = useState(0);
   const [error, setError] = useState("");
   const [initialLoading, setInitialLoading] = useState(true);
@@ -125,9 +129,14 @@ export function NewspaperClippingList({
     if (loadingRef.current.has(owner)) return;
     loadingRef.current.add(owner);
     try {
-      const page = await getNewspaperClippingsPage({ query: "", sort: "updated_desc", offset, limit: PAGE_SIZE });
+      const page = await getNewspaperClippingsPage({ label: filter, query: "", sort: "updated_desc", offset, limit: PAGE_SIZE });
       if (generation !== generationRef.current) return;
       setError("");
+      if (filter && page.total === 0) {
+        setFilter(undefined);
+        return;
+      }
+      if (offset === 0) setLabels(page.labels ?? []);
       setTotal(page.total);
       setItems((current) => {
         const next = reset ? new Array<NewspaperClippingSummary | undefined>(page.total) : [...current];
@@ -144,7 +153,7 @@ export function NewspaperClippingList({
       loadingRef.current.delete(owner);
       if (offset === 0 && generation === generationRef.current) setInitialLoading(false);
     }
-  }, []);
+  }, [filter]);
 
   const refresh = useCallback(() => {
     const generation = generationRef.current + 1;
@@ -361,6 +370,18 @@ export function NewspaperClippingList({
       hidden={hidden}
       data-view-mode={viewMode}
     >
+      {(labels.length > 0 || filter) && <label className="clipping-filter">
+        Filter by collection or tag
+        <select value={filter ? JSON.stringify(filter) : ""} onChange={event => {
+          setFilter(labels.find(label => JSON.stringify(label) === event.target.value));
+          if (scrollRef.current) scrollRef.current.scrollTop = 0;
+        }}>
+          <option value="">All clippings</option>
+          {labels.map(label => <option key={JSON.stringify(label)} value={JSON.stringify(label)}>
+            {"tag" in label ? "#" + label.tag : "Collection · " + label.collection}
+          </option>)}
+        </select>
+      </label>}
       <div className="clipping-gallery__scroll" ref={scrollRef} data-testid="newspaper-clipping-list-scroll">
         {error ? <div className="clipping-gallery__message" role="alert">Could not load clippings. {error}</div> : null}
         {!error && initialLoading ? (
@@ -431,7 +452,7 @@ export function NewspaperClippingList({
                       {renderThumb(item, true)}
                       <span className="clipping-list-row__copy">
                         <strong>{item.title}</strong>
-                        <span>{clippingMeta(item)}</span>
+                        <span><EditionName name={item.editionName}/> · {clippingMeta(item)}</span>
                       </span>
                     </>
                   ) : null}

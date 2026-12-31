@@ -49,12 +49,42 @@ pub struct NormalizedCropRect {
     pub height: f64,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct ClippingAnnotation {
+    pub note_markdown: String,
+    pub tags: Vec<String>,
+    pub collections: Vec<String>,
+}
+
+impl ClippingAnnotation {
+    pub fn validate(&self) -> Result<(), ClippingError> {
+        validate_note_markdown(&self.note_markdown).map_err(ClippingError::new)?;
+        for names in [&self.tags, &self.collections] {
+            if names.len() > 16
+                || names.iter().any(|name| {
+                    name.is_empty()
+                        || name.trim() != name
+                        || name.chars().count() > 64
+                        || name.contains([',', '，'])
+                        || name.chars().any(char::is_control)
+                })
+            {
+                return Err(ClippingError::new(ClippingErrorCode::InvalidLabel));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Thin IPC request for the Phase 2 native crop command. All source
 /// provenance and destination paths are deliberately absent: Rust derives
 /// them from the registered Newspaper page record.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateNewspaperClippingRequest {
+    #[serde(default)]
+    pub annotation: ClippingAnnotation,
     pub operation_id: String,
     pub page_id: String,
     pub expected_media_version: i64,
@@ -417,8 +447,16 @@ impl NewspaperClippingSort {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ClippingLabel {
+    Tag(String),
+    Collection(String),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewspaperClippingListQuery {
+    pub label: Option<ClippingLabel>,
     pub query: String,
     pub sort: NewspaperClippingSort,
     pub offset: u32,
@@ -430,6 +468,7 @@ pub struct NewspaperClippingListQuery {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClippingErrorCode {
     InvalidId,
+    InvalidLabel,
     InvalidTitle,
     NoteTooLarge,
     InvalidMarkdown,
@@ -477,6 +516,7 @@ impl ClippingErrorCode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::InvalidId => "CLIPPING_INVALID_ID",
+            Self::InvalidLabel => "CLIPPING_INVALID_LABEL",
             Self::InvalidTitle => "CLIPPING_INVALID_TITLE",
             Self::NoteTooLarge => "CLIPPING_NOTE_TOO_LARGE",
             Self::InvalidMarkdown => "CLIPPING_INVALID_MARKDOWN",
@@ -544,6 +584,7 @@ impl ClippingErrorCode {
             Self::OutputValidationFailed => "The clipping output could not be validated.",
             Self::ServiceUnavailable => "Clipping is temporarily unavailable.",
             Self::InvalidId => "The clipping operation identifier is invalid.",
+            Self::InvalidLabel => "Use up to 16 names per field and 64 characters per name.",
             Self::InvalidTitle => "The clipping title is invalid.",
             Self::NoteTooLarge => "The clipping note is too large.",
             Self::InvalidMarkdown => "The clipping note contains invalid content.",
@@ -742,6 +783,7 @@ pub fn escape_like_pattern(term: &str) -> String {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GetNewspaperClippingsPageRequest {
+    pub label: Option<ClippingLabel>,
     pub query: String,
     pub sort: String,
     pub offset: u32,
@@ -751,6 +793,7 @@ pub struct GetNewspaperClippingsPageRequest {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewspaperClippingsPage {
+    pub labels: Vec<ClippingLabel>,
     pub items: Vec<NewspaperClippingSummary>,
     pub total: u32,
     pub offset: u32,
@@ -760,6 +803,8 @@ pub struct NewspaperClippingsPage {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewspaperClippingDetail {
+    pub tags: Vec<String>,
+    pub collections: Vec<String>,
     pub id: String,
     pub title: String,
     pub note_markdown: String,

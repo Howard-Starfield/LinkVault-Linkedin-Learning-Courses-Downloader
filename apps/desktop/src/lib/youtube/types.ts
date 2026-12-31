@@ -343,6 +343,7 @@ export interface YouTubePlaybackProgress {
 
 /** What the history page hands the player: one run and the video to start on. */
 export interface YouTubePlayerSession {
+  at?: number;
   runId: string;
   title: string;
   videos: YouTubeRunVideo[];

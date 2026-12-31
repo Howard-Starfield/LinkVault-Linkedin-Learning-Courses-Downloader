@@ -63,7 +63,7 @@ assert.equal(clientRectSizesMateriallyDiffer(image, { ...image, height: image.he
 let state = newspaperClippingReducer(initialNewspaperClippingInteraction, { type: "ENTER" });
 assert.equal(state.type, "clip-selecting");
 assert.equal(newspaperClippingReducer(initialNewspaperClippingInteraction, { type: "REJECT_SMALL" }), initialNewspaperClippingInteraction);
-assert.equal(newspaperClippingReducer(state, { type: "REDRAW" }), state);
+assert.equal(newspaperClippingReducer(state, { type: "REFRESHED", announcement: "Page changed" }), state);
 state = newspaperClippingReducer(state, {
   type: "START",
   pointerId: 7,
@@ -76,24 +76,27 @@ state = newspaperClippingReducer(state, {
 assert.equal(state.type, "clip-drawing");
 state = newspaperClippingReducer(state, { type: "CONFIRM", rect: expected, estimatedSize: { width: 100, height: 100 } });
 assert.equal(state.type, "clip-confirming");
+const resize = { type:"ADJUST",rect:{x:0.1,y:0.2,width:0.4,height:0.3},estimatedSize:{width:400,height:300} };
+state = newspaperClippingReducer(state, resize);
+assert.deepEqual(state.rect,resize.rect);
+assert.equal(state.pageId,"page-1");
+assert.equal(state.expectedMediaVersion,2);
 state = newspaperClippingReducer(state, { type: "SAVE", operationId: "operation-1" });
+assert.equal(newspaperClippingReducer(state, resize), state);
 assert.equal(state.type, "clip-saving");
 state = newspaperClippingReducer(state, { type: "SAVE_FAILED", error: "Retry", retainOperationId: true });
 assert.equal(state.type, "clip-confirming");
 assert.equal(state.operationId, "operation-1");
+assert.equal(newspaperClippingReducer(state, resize), state, "a retry must keep the submitted crop");
 state = newspaperClippingReducer(state, { type: "SAVE", operationId: "operation-1" });
 assert.equal(state.type, "clip-saving");
 state = newspaperClippingReducer(state, {
   type: "REFRESHED",
-  pageId: "page-1",
-  pageIndex: 0,
-  expectedMediaVersion: 3,
-  rect: expected,
-  estimatedSize: { width: 100, height: 100 },
-  announcement: "Redraw required"
+  announcement: "Page changed"
 });
-assert.equal(state.type, "clip-confirming");
-assert.equal(state.requiresRedraw, true);
+assert.equal(state.type, "clip-selecting");
+assert.ok(!("rect" in state), "Stale crop coordinates survived the page refresh");
+assert.equal(newspaperClippingReducer(state, resize), state, "adjusting cannot bypass the media version check");
 assert.equal(newspaperClippingReducer(state, { type: "SAVE", operationId: "operation-2" }), state);
 assert.equal(newspaperClippingReducer(state, { type: "CANCEL" }).type, "browse");
 

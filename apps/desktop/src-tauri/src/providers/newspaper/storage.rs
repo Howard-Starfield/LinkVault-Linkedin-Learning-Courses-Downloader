@@ -302,7 +302,17 @@ CREATE TABLE newspaper_clippings (
 );
 "#;
 
+// v15 adds optional assignments after any legacy clipping table rebuild.
+// Existing clips have no assignments. Roll back with the pre-upgrade backup.
 const CLIPPING_INDEX_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS newspaper_clipping_labels (
+    clipping_id TEXT NOT NULL REFERENCES newspaper_clippings(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK(kind IN ('tag', 'collection')),
+    name TEXT NOT NULL COLLATE NOCASE CHECK(length(name) BETWEEN 1 AND 64),
+    PRIMARY KEY (clipping_id, kind, name)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_clipping_labels_lookup ON newspaper_clipping_labels(kind, name);
+
 CREATE INDEX IF NOT EXISTS idx_newspaper_clippings_updated
     ON newspaper_clippings(updated_at DESC, id DESC);
 
@@ -1215,26 +1225,33 @@ pub fn finalize_job(
     let marker_part = Path::new(&job.0).join(".complete.part");
 
     if status == "completed" {
-        std::fs::create_dir_all(&job.0)?;
-        std::fs::write(
-            &marker_part,
-            format!("validated-pages={page_count}").as_bytes(),
-        )?;
-        std::fs::rename(&marker_part, &marker)?;
-    } else {
-        if marker.exists() {
-            std::fs::remove_file(&marker)?;
+        let expected = format!("validated-pages={page_count}");
+        let current = marker
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() == expected.len() as u64)
+            && std::fs::read(&marker).is_ok_and(|bytes| bytes == expected.as_bytes());
+        if !current {
+            std::fs::create_dir_all(&job.0)?;
+            std::fs::write(&marker_part, expected)?;
+            std::fs::rename(&marker_part, &marker)?;
         }
-        if marker_part.exists() {
-            std::fs::remove_file(&marker_part)?;
-        }
+    } else if marker.exists() {
+        std::fs::remove_file(&marker)?;
+    }
+    if marker_part.exists() {
+        std::fs::remove_file(&marker_part)?;
     }
 
+    // Startup validates every edition. Only a transition into a finished
+    // state is a new completion; correcting counts is just an update.
     connection.execute(
         "UPDATE newspaper_jobs
          SET status = ?2, completed_count = ?3, failed_count = ?4,
-             updated_at = ?5, completed_at = CASE WHEN ?2 IN ('completed', 'partial') THEN ?5 ELSE NULL END
-         WHERE id = ?1",
+             updated_at = ?5,
+             completed_at = CASE WHEN ?2 NOT IN ('completed', 'partial') THEN NULL
+                                 WHEN status = ?2 THEN completed_at ELSE ?5 END
+         WHERE id = ?1 AND (status <> ?2 OR completed_count <> ?3 OR failed_count <> ?4
+             OR (completed_at IS NOT NULL AND ?2 NOT IN ('completed', 'partial')))",
         params![job_id, status, completed_count, failed_count, updated_at],
     )?;
 
@@ -1295,21 +1312,35 @@ pub fn retry_missing_pages(
     job_id: &str,
     updated_at: i64,
 ) -> Result<usize> {
-    let changed = connection.execute(
+    // Retry the edition even when fetching its manifest failed before any pages existed.
+    let queued = connection.execute(
+        "UPDATE newspaper_jobs
+         SET status = 'queued', failed_count = 0, retry_at = NULL, warning = NULL,
+             completed_at = NULL, updated_at = ?2
+         WHERE id = ?1 AND paused = 0 AND dismissed = 0
+           AND EXISTS (SELECT 1 FROM newspaper_batches b WHERE b.id = newspaper_jobs.batch_id
+               AND b.status NOT IN ('paused', 'cancelled')
+               AND (newspaper_jobs.status IN ('partial', 'failed', 'unavailable', 'cancelled')
+                    OR (newspaper_jobs.status = 'queued'
+                        AND b.status IN ('completed', 'completed_with_warnings', 'failed'))))",
+        params![job_id, updated_at],
+    )?;
+    if queued == 0 {
+        return Ok(0);
+    }
+    connection.execute(
+        "UPDATE newspaper_batches
+         SET status = 'queued', scheduled_at = NULL, completed_at = NULL, updated_at = ?2
+         WHERE id = (SELECT batch_id FROM newspaper_jobs WHERE id = ?1)
+           AND status IN ('completed', 'completed_with_warnings', 'failed')",
+        params![job_id, updated_at],
+    )?;
+    connection.execute(
         "UPDATE newspaper_pages
          SET status = 'pending', error = NULL, updated_at = ?2
          WHERE job_id = ?1 AND status IN ('failed', 'cancelled')",
         params![job_id, updated_at],
-    )?;
-    if changed > 0 {
-        connection.execute(
-            "UPDATE newspaper_jobs
-             SET status = 'queued', failed_count = 0, completed_at = NULL, updated_at = ?2
-             WHERE id = ?1 AND status IN ('partial', 'failed', 'cancelled')",
-            params![job_id, updated_at],
-        )?;
-    }
-    Ok(changed)
+    )
 }
 
 #[cfg(test)]
@@ -1380,6 +1411,7 @@ mod tests {
             names,
             vec![
                 "newspaper_batches",
+                "newspaper_clipping_labels",
                 "newspaper_clipping_roots",
                 "newspaper_clipping_search_metadata",
                 "newspaper_clippings",
@@ -2031,6 +2063,17 @@ mod tests {
         assert_eq!(result.status, "completed");
         assert!(directory.path().join(".complete").exists());
         assert!(!directory.path().join(".complete.part").exists());
+
+        let marker = directory.path().join(".complete");
+        let original = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&marker)
+            .unwrap()
+            .set_modified(original)
+            .unwrap();
+        reconcile_after_restart(&connection, 20).unwrap();
+        assert_eq!(marker.metadata().unwrap().modified().unwrap(), original);
     }
 
     #[test]
@@ -2085,20 +2128,72 @@ mod tests {
     }
 
     #[test]
+    fn restart_preserves_completed_and_partial_dates_without_rewriting_jobs() {
+        for last_page in ["completed", "failed"] {
+            let connection = initialized();
+            let directory = tempdir().unwrap();
+            insert_job_with_pages(&connection, directory.path(), &["completed", last_page]);
+            finalize_job(&connection, "finalize-job", 10).unwrap();
+            connection
+                .execute_batch(
+                    "UPDATE newspaper_batches SET status = 'completed';
+                     UPDATE newspaper_jobs SET updated_at = 12;",
+                )
+                .unwrap();
+            let before = connection.total_changes();
+            for now in [20, 30] {
+                reconcile_after_restart(&connection, now).unwrap();
+                assert_eq!(job_dates(&connection), (1, 12, Some(10)));
+                assert_eq!(connection.total_changes(), before);
+            }
+        }
+    }
+
+    fn job_dates(connection: &Connection) -> (i64, i64, Option<i64>) {
+        connection
+            .query_row(
+                "SELECT created_at, updated_at, completed_at FROM newspaper_jobs WHERE id = 'finalize-job'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn restart_repairs_counts_and_marker_without_changing_completion_time() {
+        let connection = initialized();
+        let directory = tempdir().unwrap();
+        insert_job_with_pages(&connection, directory.path(), &["completed"]);
+        finalize_job(&connection, "finalize-job", 10).unwrap();
+        let marker = directory.path().join(".complete");
+        std::fs::remove_file(&marker).unwrap();
+        connection
+            .execute("UPDATE newspaper_jobs SET completed_count = 0", [])
+            .unwrap();
+
+        reconcile_after_restart(&connection, 20).unwrap();
+        assert_eq!(job_dates(&connection), (1, 20, Some(10)));
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "validated-pages=1");
+        assert_eq!(
+            connection
+                .query_row("SELECT completed_count FROM newspaper_jobs", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
     fn restart_reconciliation_removes_stale_marker_and_recovers_missing_files() {
         let connection = initialized();
         let directory = tempdir().unwrap();
         insert_job_with_pages(&connection, directory.path(), &["completed"]);
+        finalize_job(&connection, "finalize-job", 10).unwrap();
         std::fs::remove_file(directory.path().join("A01.jpg")).unwrap();
-        std::fs::write(directory.path().join(".complete"), b"stale").unwrap();
-        connection
-            .execute(
-                "UPDATE newspaper_jobs SET status = 'completed' WHERE id = 'finalize-job'",
-                [],
-            )
-            .unwrap();
 
         assert_eq!(reconcile_after_restart(&connection, 20).unwrap(), 1);
+        assert_eq!(job_dates(&connection), (1, 20, None));
         assert!(!directory.path().join(".complete").exists());
         let status: String = connection
             .query_row(
@@ -2108,6 +2203,15 @@ mod tests {
             )
             .unwrap();
         assert_eq!(status, "queued");
+
+        std::fs::write(directory.path().join("A01.jpg"), b"validated-page-0").unwrap();
+        connection
+            .execute("UPDATE newspaper_pages SET status = 'completed'", [])
+            .unwrap();
+        finalize_job(&connection, "finalize-job", 30).unwrap();
+        assert_eq!(job_dates(&connection), (1, 30, Some(30)));
+        reconcile_after_restart(&connection, 40).unwrap();
+        assert_eq!(job_dates(&connection), (1, 30, Some(30)));
     }
 
     #[test]

@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { saveWebProgress, webManifest } from "../library/web-reader";
 
 export type NewspaperLibraryStatus = "all" | "completed" | "partial" | "optimizing";
 export type NewspaperEditionKind = "all" | "daily" | "weekly" | "special";
@@ -65,7 +66,9 @@ export type NormalizedCropRect = {
   height: number;
 };
 
+export type ClippingAnnotation = { noteMarkdown: string; tags: string[]; collections: string[] };
 export type CreateNewspaperClippingRequest = {
+  annotation?: ClippingAnnotation;
   operationId: string;
   pageId: string;
   expectedMediaVersion: number;
@@ -134,7 +137,9 @@ export type NewspaperClippingSummary = {
   updatedAt: number;
 };
 
+export type ClippingLabel = { tag: string } | { collection: string };
 export type NewspaperClippingsPage = {
+  labels?: ClippingLabel[];
   items: NewspaperClippingSummary[];
   total: number;
   offset: number;
@@ -142,6 +147,8 @@ export type NewspaperClippingsPage = {
 };
 
 export type NewspaperClippingDetail = {
+  tags?: string[];
+  collections?: string[];
   id: string;
   title: string;
   noteMarkdown: string;
@@ -279,12 +286,14 @@ export function ensureThumbnail(jobId: string) {
 export function getReaderManifest(jobId: string) {
   const harness = clippingBrowserHarness()?.getReaderManifest;
   if (harness) return harness(jobId);
+  if (!isTauriRuntime()) return webManifest(jobId);
   return invoke<NewspaperReaderPage[]>("get_newspaper_reader_manifest", { jobId });
 }
 
 export function saveReadingProgress(jobId: string, pageId: string) {
   const harness = clippingBrowserHarness()?.saveReadingProgress;
   if (harness) return harness(jobId, pageId);
+  if (!isTauriRuntime()) return saveWebProgress(jobId, pageId);
   return invoke<NewspaperReadingProgress>("save_newspaper_reading_progress", {
     jobId,
     pageId
@@ -304,6 +313,7 @@ export function getLibraryItem(jobId: string) {
 }
 
 export function getNewspaperClippingsPage(request: {
+  label?: ClippingLabel;
   query: string;
   sort: "updated_desc" | "created_desc" | "publication_desc" | "title_asc";
   offset: number;

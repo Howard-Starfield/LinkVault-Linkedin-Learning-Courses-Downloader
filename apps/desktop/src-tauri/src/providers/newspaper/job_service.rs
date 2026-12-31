@@ -10,10 +10,34 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use super::{batch_service, clipping_repository, storage};
 
-pub(super) fn retry(db_path: &Path, job_id: &str) -> Result<usize, String> {
-    let connection = crate::cache::open_runtime(db_path).map_err(|error| error.to_string())?;
-    storage::retry_missing_pages(&connection, job_id, Timestamp::now().as_second())
+use crate::app::database_diagnostics::DatabaseProvider;
+use crate::app::database_writer::{DatabaseWriteContext, DatabaseWriteError, DatabaseWriter};
+
+pub(super) fn write<T: Send + 'static>(
+    writer: &DatabaseWriter,
+    operation: &'static str,
+    change: impl FnOnce(&mut Connection) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let context = DatabaseWriteContext {
+        operation,
+        provider: DatabaseProvider::Newspaper,
+        workflow_id: None,
+    };
+    writer
+        .execute(context, move |db| {
+            change(db).map_err(DatabaseWriteError::Rejected)
+        })
         .map_err(|error| error.to_string())
+}
+
+pub(super) fn retry(writer: &DatabaseWriter, job_id: String) -> Result<usize, String> {
+    write(writer, "retry_newspaper_job", move |db| {
+        let tx = db.transaction().map_err(|error| error.to_string())?;
+        let count = storage::retry_missing_pages(&tx, &job_id, Timestamp::now().as_second())
+            .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(count)
+    })
 }
 
 pub(super) fn set_pause(
@@ -21,14 +45,18 @@ pub(super) fn set_pause(
     job_id: &str,
     paused: bool,
     updated_at: i64,
-) -> Result<String, String> {
-    let status: String = connection
+) -> Result<Option<String>, String> {
+    let Some(status) = connection
         .query_row(
             "SELECT status FROM newspaper_jobs WHERE id = ?1 AND dismissed = 0",
             params![job_id],
-            |row| row.get(0),
+            |row| row.get::<_, String>(0),
         )
-        .map_err(|_| "Newspaper queue item was not found.".to_string())?;
+        .optional()
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
     if matches!(
         status.as_str(),
         "completed" | "partial" | "failed" | "unavailable" | "cancelled"
@@ -45,16 +73,18 @@ pub(super) fn set_pause(
             params![job_id, paused, updated_at],
         )
         .map_err(|error| error.to_string())?;
-    Ok(status)
+    Ok(Some(status))
 }
 
 pub(super) fn set_pause_for_job(
-    db_path: &Path,
+    writer: &DatabaseWriter,
     job_id: &str,
     paused: bool,
-) -> Result<String, String> {
-    let connection = crate::cache::open_runtime(db_path).map_err(|error| error.to_string())?;
-    set_pause(&connection, job_id, paused, Timestamp::now().as_second())
+) -> Result<Option<String>, String> {
+    let id = job_id.to_owned();
+    write(writer, "set_newspaper_job_pause", move |db| {
+        set_pause(db, &id, paused, Timestamp::now().as_second())
+    })
 }
 
 /// Result of a bulk pause/resume mutation across the visible queue.
@@ -168,33 +198,66 @@ pub(super) fn reorder(
     transaction.commit().map_err(|error| error.to_string())
 }
 
-pub(super) fn reorder_for_jobs(db_path: &Path, job_ids: &[String]) -> Result<(), String> {
-    let mut connection = crate::cache::open_runtime(db_path).map_err(|error| error.to_string())?;
-    reorder(&mut connection, job_ids, Timestamp::now().as_second())
+/// Recursive cleanup belongs on the blocking command thread after commit.
+pub(super) struct Removal {
+    staged: Option<PathBuf>,
+    thumbnail: Option<PathBuf>,
+}
+
+impl Removal {
+    pub(super) fn finish(self) -> Result<(), String> {
+        if let Some(dir) = self.staged {
+            std::fs::remove_dir_all(&dir).map_err(|error| {
+                format!(
+                    "Removed the entry but could not clear {}: {error}",
+                    dir.display()
+                )
+            })?;
+        }
+        if let Some(path) = self.thumbnail {
+            match std::fs::remove_file(path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(format!("Could not delete the newspaper thumbnail: {e}"))
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn delete_with_connection(
     connection: &mut Connection,
     job_id: &str,
-) -> Result<(String, String), String> {
+) -> Result<Option<Removal>, String> {
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| error.to_string())?;
-    let (batch_id, status, output_dir, destination): (String, String, String, String) = transaction
+    let Some((batch_id, status, output_dir, destination)) = transaction
         .query_row(
             "SELECT j.batch_id, j.status, j.output_dir, b.destination
              FROM newspaper_jobs j
              JOIN newspaper_batches b ON b.id = j.batch_id
              WHERE j.id = ?1",
             params![job_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
         )
-        .map_err(|_| "Newspaper queue item was not found.".to_string())?;
+        .optional()
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
     if matches!(status.as_str(), "active" | "optimizing") {
         return Err("Pause the active newspaper download before deleting it.".to_string());
     }
-    remove_output_directory(Path::new(&destination), Path::new(&output_dir))?;
-    remove_cached_thumbnail(&transaction, job_id)?;
+    let thumbnail = cached_thumbnail(&transaction, job_id)?;
     clipping_repository::unlink_sources_for_job(&transaction, job_id)
         .map_err(|error| error.to_string())?;
     transaction
@@ -216,11 +279,28 @@ pub(super) fn delete_with_connection(
             params![batch_id],
         )
         .map_err(|error| error.to_string())?;
-    transaction.commit().map_err(|error| error.to_string())?;
-    Ok((batch_id, status))
+    batch_service::finish_if_terminal(&transaction, &batch_id)?;
+
+    // Only rename on this volume before commit. Retain the recovery path
+    // if restoring the edition after a commit failure also fails.
+    let original = Path::new(&output_dir);
+    let staged = stage_output_directory(Path::new(&destination), original)?;
+    if let Err(error) = transaction.commit() {
+        if let Some(dir) = staged {
+            std::fs::rename(dir.join("edition"), original).map_err(|restore| {
+                format!(
+                    "Commit failed ({error}). Restore {} manually: {restore}",
+                    dir.display()
+                )
+            })?;
+            let _ = std::fs::remove_dir(dir);
+        }
+        return Err(error.to_string());
+    }
+    Ok(Some(Removal { staged, thumbnail }))
 }
 
-fn remove_cached_thumbnail(connection: &Connection, job_id: &str) -> Result<(), String> {
+fn cached_thumbnail(connection: &Connection, job_id: &str) -> Result<Option<PathBuf>, String> {
     let cache_path = connection
         .query_row(
             "SELECT cache_path FROM newspaper_thumbnail_cache WHERE job_id = ?1",
@@ -230,10 +310,10 @@ fn remove_cached_thumbnail(connection: &Connection, job_id: &str) -> Result<(), 
         .optional()
         .map_err(|error| error.to_string())?;
     let Some(cache_path) = cache_path.map(PathBuf::from) else {
-        return Ok(());
+        return Ok(None);
     };
     if !cache_path.exists() {
-        return Ok(());
+        return Ok(None);
     }
     let database_path: String = connection
         .query_row(
@@ -250,18 +330,21 @@ fn remove_cached_thumbnail(connection: &Connection, job_id: &str) -> Result<(), 
         .map_err(|_| "The newspaper thumbnail cache could not be verified.".to_string())?;
     let resolved_cache_path = std::fs::canonicalize(&cache_path)
         .map_err(|_| "The newspaper thumbnail file could not be verified.".to_string())?;
-    if !resolved_cache_path.starts_with(&resolved_cache_root) {
-        return Ok(());
-    }
-    std::fs::remove_file(cache_path)
-        .map_err(|error| format!("Could not delete the newspaper thumbnail: {error}"))
+    Ok(resolved_cache_path
+        .starts_with(&resolved_cache_root)
+        .then_some(cache_path))
 }
 
-fn remove_output_directory(destination: &Path, output_dir: &Path) -> Result<(), String> {
-    if !output_dir.exists() {
-        return Ok(());
-    }
-    if !output_dir.is_dir() {
+fn stage_output_directory(
+    destination: &Path,
+    output_dir: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let metadata = match std::fs::symlink_metadata(output_dir) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Could not verify newspaper folder: {e}")),
+    };
+    if !metadata.is_dir() || crate::app::media_range::is_symlink_or_reparse(&metadata) {
         return Err("The newspaper output path is not a directory.".to_string());
     }
     let resolved_destination = std::fs::canonicalize(destination)
@@ -289,29 +372,21 @@ fn remove_output_directory(destination: &Path, output_dir: &Path) -> Result<(), 
     if targets_snapshots {
         return Err("Refusing to delete the protected Newspaper snapshots folder.".to_string());
     }
-    std::fs::remove_dir_all(PathBuf::from(output_dir))
-        .map_err(|error| format!("Could not delete the downloaded newspaper files: {error}"))
-}
-
-pub(super) fn delete(db_path: &Path, job_id: &str) -> Result<String, String> {
-    let mut connection = crate::cache::open_runtime(db_path).map_err(|error| error.to_string())?;
-    let (batch_id, status) = delete_with_connection(&mut connection, job_id)?;
-    if connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM newspaper_batches WHERE id = ?1)",
-            params![batch_id],
-            |row| row.get::<_, bool>(0),
-        )
-        .unwrap_or(false)
-    {
-        batch_service::finish_if_terminal(&connection, &batch_id)?;
-    }
-    Ok(status)
+    let parent = resolved_output
+        .parent()
+        .ok_or("Missing newspaper parent folder.")?;
+    let stage = tempfile::Builder::new()
+        .prefix(".linkedvault-removing-")
+        .tempdir_in(parent)
+        .map_err(|e| format!("Could not stage newspaper removal: {e}"))?;
+    std::fs::rename(&resolved_output, stage.path().join("edition"))
+        .map_err(|e| format!("Could not move newspaper for removal: {e}"))?;
+    Ok(Some(stage.keep()))
 }
 
 /// Wipe the entire newspaper thumbnail cache directory.
 ///
-/// Mirrors the safety pattern of `remove_cached_thumbnail`: canonicalize the
+/// Mirrors the safety pattern of `cached_thumbnail`: canonicalize the
 /// candidate path and verify it lives under the database's parent directory
 /// before recursing. The directory may not exist yet — that is treated as
 /// success. The caller is responsible for pausing active downloads first.

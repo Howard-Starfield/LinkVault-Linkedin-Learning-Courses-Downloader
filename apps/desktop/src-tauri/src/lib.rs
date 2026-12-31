@@ -1,5 +1,4 @@
 #![deny(unused)]
-
 mod app;
 #[cfg(feature = "crop-baseline")]
 pub use app::newspaper_clipping_crop_baseline as crop_baseline;
@@ -8,8 +7,10 @@ pub use app::newspaper_clipping_note_durability_baseline as durability_baseline;
 mod providers;
 pub mod workflow;
 use app::cooperative_exit::{CooperativeExit, ExitReason, WaitOutcome};
-use app::updates as app_updates;
 use app::window_activation::{activate_existing_instance, restore_main_window, show_main_window};
+use newspaper::{
+    clipping_service::ClippingService, commands::NewspaperState, thumbnails::ThumbnailCoordinator,
+};
 pub use app::{database as cache, dpapi, managed_process, security, shell, storage};
 pub use providers::linkedin::{
     artifact_downloader, auth, browser_cookies, course, download_orchestrator, exercise_archive,
@@ -17,10 +18,7 @@ pub use providers::linkedin::{
 };
 use providers::linkedin::{commands, learning_url as linkedin};
 pub use providers::{coursera, newspaper, youtube};
-
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-use tauri::{Emitter, Manager};
-
+use tauri::{menu::{Menu, MenuItem, PredefinedMenuItem}, Emitter, Manager};
 #[tauri::command]
 fn resolve_cooperative_exit(
     state: tauri::State<'_, CooperativeExit>,
@@ -75,31 +73,17 @@ fn request_cooperative_exit(app: &tauri::AppHandle, reason: ExitReason) {
 
 pub fn run() {
     let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            activate_existing_instance(app);
-        }))
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| activate_existing_instance(app)))
         .register_asynchronous_uri_scheme_protocol(
             "newspaper-media",
             |context, request, responder| {
                 let app = context.app_handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    let db_path = app
-                        .state::<newspaper::commands::NewspaperState>()
-                        .db_path()
-                        .to_path_buf();
-                    let cache_root = app
-                        .state::<newspaper::thumbnails::ThumbnailCoordinator>()
-                        .cache_root()
-                        .to_path_buf();
-                    let clipping_service = app
-                        .state::<newspaper::clipping_service::ClippingService>()
-                        .inner()
-                        .clone();
                     let response = tauri::async_runtime::spawn_blocking(move || {
                         newspaper::media_protocol::handle_request(
-                            &db_path,
-                            &cache_root,
-                            &clipping_service,
+                            app.state::<NewspaperState>().db_path(),
+                            app.state::<ThumbnailCoordinator>().cache_root(),
+                            app.state::<ClippingService>().inner(),
                             &request,
                         )
                     })
@@ -162,11 +146,24 @@ pub fn run() {
         )
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .manage(app::library_web::Browser::default())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
-            app_updates::check_for_app_update,
-            app_updates::install_app_update,
+            app::window_activation::style_main_window,
+            app::updates::check_for_app_update,
+            app::updates::install_app_update,
             resolve_cooperative_exit,
+            app::library::get_library_home, app::library::save_library_sections,
+            app::library::discovery::library_discovery,
+            app::library::discovery::books::open_library_book,
+            app::library::discovery::books::book_places,
+            app::library::annotations::book_annotations,
+            app::library::notebook::library_notebook,
+            app::library::ocr::library_ocr,
+            app::library::search::search_library,
+            app::library::collections::library_collections,
+            app::library_web::library_browser,
+            app::library_web::network::library_network,
             commands::bootstrap_state,
             commands::linkedin_queue_busy,
             commands::cancel_active_download,
@@ -259,7 +256,9 @@ pub fn run() {
             newspaper::commands::get_newspaper_library_item,
             newspaper::commands::get_newspaper_activity_snapshot,
             newspaper::commands::get_newspaper_reader_manifest,
+            newspaper::commands::newspaper_reading_state,
             newspaper::commands::save_newspaper_reading_progress,
+            newspaper::commands::get_newspaper_cover,
             newspaper::commands::ensure_newspaper_thumbnail,
             newspaper::commands::get_newspaper_clippings_page,
             newspaper::commands::get_newspaper_clipping,

@@ -80,8 +80,16 @@ function Test-SmokeStartup([int]$minimumSchema) {
 }
 
 Install-SmokeCandidate $baseline '/S'
-$previous = Test-SmokeStartup 1
-if ($previous -ge 14) { throw 'Baseline must exercise an older database schema.' }
+$previous = Test-SmokeStartup 13
+if ($previous -ne 13) { throw 'Expected schema 13 from the published 0.2.30 installer.' }
+# Seed only this temporary VM's stopped baseline, before the installer upgrade.
+node --disable-warning=ExperimentalWarning --input-type=module -e '
+    import { DatabaseSync } from "node:sqlite";
+    const db = new DatabaseSync(process.argv[1]);
+    db.prepare("INSERT INTO settings (key,value_json,updated_at) VALUES (?,?,?)").run("upgrade.test", "42", 123);
+    db.close();
+' $db
+if ($LASTEXITCODE) { throw 'Could not seed baseline preference.' }
 $marker = Join-Path $data 'upgrade-sentinel.txt'
 Set-Content -LiteralPath $marker -Value 'preserve this user file'
 Install-SmokeCandidate $env:LINKVAULT_SMOKE_INSTALLER '/S /UPDATE'
@@ -91,7 +99,9 @@ $installedVersion = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
 if ($installedVersion -cne $version) {
     throw "Expected installed product version $version, got $installedVersion."
 }
-$current = Test-SmokeStartup 14
+$current = Test-SmokeStartup 18
+if ($current -ne 18) { throw 'Expected schema 18 in the upgraded library.' }
+if ((Test-SmokeStartup 18) -ne $current) { throw 'Schema changed again on restart.' }
 if ((Get-Content -LiteralPath $marker) -ne 'preserve this user file') { throw 'Upgrade lost user data.' }
 $backup = @(Get-ChildItem -LiteralPath $data -Filter "linkvault.sqlite3.pre-migration-v${previous}-to-v${current}-*.bak")
 if ($backup.Count -ne 1) { throw 'Expected exactly one migration backup.' }
@@ -102,7 +112,11 @@ node --disable-warning=ExperimentalWarning --input-type=module -e '
         const db = new DatabaseSync(path, {readOnly:true});
         assert.equal(db.prepare("PRAGMA user_version").get().user_version, expected);
         assert.equal(db.prepare("PRAGMA quick_check").get().quick_check, "ok");
-        if (expected >= 14) assert.ok(db.prepare("SELECT name FROM sqlite_schema WHERE name = ?").get("idx_workflow_terminal_history"));
+        assert.equal(db.prepare("SELECT value_json FROM settings WHERE key=? AND updated_at=123").get("upgrade.test")?.value_json,"42");
+        assert.equal(db.prepare("PRAGMA foreign_key_check").get(), undefined);
+        for (const name of ["idx_workflow_terminal_history","newspaper_clipping_labels","library_collections","library_labels","library_files","library_folders","library_ocr"]) {
+            assert.equal(!!db.prepare("SELECT name FROM sqlite_schema WHERE name=?").get(name),expected === 18,name);
+        }
         db.close();
     }
 ' $db $backup[0].FullName $current $previous

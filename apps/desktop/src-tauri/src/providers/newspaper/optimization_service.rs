@@ -9,11 +9,12 @@ use std::{
     time::Instant,
 };
 
+use crate::app::database_writer::DatabaseWriter;
 use jiff::Timestamp;
 use rusqlite::params;
 
 use super::{
-    job_repository,
+    job_repository, job_service,
     models::{NewspaperJob, OptimizationRunOptions, OptimizationRuntimeStatus},
     naming,
     optimization_tasks::{self, FailureDisposition},
@@ -36,22 +37,21 @@ fn eligible_job_ids(
          FROM newspaper_jobs j JOIN newspaper_batches b ON b.id = j.batch_id
          JOIN newspaper_pages p ON p.job_id = j.id
          LEFT JOIN newspaper_optimization_tasks t ON t.page_id = p.id
-         WHERE (?4 = 1 OR j.status IN ('optimizing', 'completed', 'partial'))
+         WHERE (?3 = 1 OR j.status IN ('optimizing', 'completed', 'partial'))
            AND j.status != 'cancelled' AND j.paused = 0 AND j.dismissed = 0
            AND b.optimize_images = 1 AND b.status NOT IN ('paused', 'cancelled')
            AND p.status = 'completed' AND p.original_path IS NOT NULL
-           AND p.optimized_path IS NULL AND (?3 IS NULL OR j.id = ?3)
-           AND (t.page_id IS NULL OR (t.attempts < ?2 AND
-                ((t.status = 'pending' AND COALESCE(t.retry_at, ?1) <= ?1)
-                 OR (t.status = 'running' AND COALESCE(t.lease_expires_at, ?1) <= ?1))))
+           AND p.optimized_path IS NULL AND (?2 IS NULL OR j.id = ?2)
+           AND (t.page_id IS NULL
+                OR (t.status = 'pending' AND COALESCE(t.retry_at, ?1) <= ?1)
+                OR (t.status = 'running' AND COALESCE(t.lease_expires_at, ?1) <= ?1))
          ORDER BY j.created_at",
         )
         .map_err(|error| error.to_string())?;
     let result = statement
-        .query_map(
-            params![now, optimization_tasks::MAX_ATTEMPTS, job_id, allow_queued],
-            |row| row.get::<_, String>(0),
-        )
+        .query_map(params![now, job_id, allow_queued], |row| {
+            row.get::<_, String>(0)
+        })
         .map_err(|error| error.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| error.to_string());
@@ -68,9 +68,15 @@ fn job_enabled(connection: &rusqlite::Connection, job_id: &str) -> Result<bool, 
 }
 
 #[cfg(test)]
+pub(super) fn test_writer(path: &Path) -> DatabaseWriter {
+    DatabaseWriter::start(path.to_owned(), Default::default()).unwrap()
+}
+
+#[cfg(test)]
 pub(super) async fn process_queue(db_path: &Path) -> Result<Vec<NewspaperJob>, String> {
     process_queue_with_options(
         db_path,
+        test_writer(db_path),
         OptimizationRunOptions::default(),
         Arc::new(AtomicBool::new(false)),
         Arc::new(|_| {}),
@@ -80,6 +86,7 @@ pub(super) async fn process_queue(db_path: &Path) -> Result<Vec<NewspaperJob>, S
 
 pub(super) async fn process_queue_with_options(
     db_path: &Path,
+    writer: DatabaseWriter,
     options: OptimizationRunOptions,
     cancelled: Arc<AtomicBool>,
     reporter: RuntimeReporter,
@@ -88,7 +95,7 @@ pub(super) async fn process_queue_with_options(
     // Keep discovery, each job's workers, and finalization on one blocking
     // thread. SQLite waits must not occupy the async runtime between jobs.
     tauri::async_runtime::spawn_blocking(move || {
-        process_queue_blocking(&db_path, options, cancelled, reporter)
+        process_queue_blocking(&db_path, &writer, options, cancelled, reporter)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -96,6 +103,7 @@ pub(super) async fn process_queue_with_options(
 
 fn process_queue_blocking(
     db_path: &Path,
+    writer: &DatabaseWriter,
     options: OptimizationRunOptions,
     cancelled: Arc<AtomicBool>,
     reporter: RuntimeReporter,
@@ -122,6 +130,7 @@ fn process_queue_blocking(
         };
         let changed = optimize_job_with_options(
             db_path,
+            writer,
             &job,
             options.clone(),
             cancelled.clone(),
@@ -140,9 +149,14 @@ fn process_queue_blocking(
     Ok(processed)
 }
 
-pub(super) fn optimize_job(db_path: &Path, job: &NewspaperJob) -> Result<(), String> {
+pub(super) fn optimize_job(
+    db_path: &Path,
+    writer: &DatabaseWriter,
+    job: &NewspaperJob,
+) -> Result<(), String> {
     optimize_job_with_options(
         db_path,
+        writer,
         job,
         OptimizationRunOptions::default(),
         Arc::new(AtomicBool::new(false)),
@@ -153,6 +167,7 @@ pub(super) fn optimize_job(db_path: &Path, job: &NewspaperJob) -> Result<(), Str
 
 fn optimize_job_with_options(
     db_path: &Path,
+    writer: &DatabaseWriter,
     job: &NewspaperJob,
     options: OptimizationRunOptions,
     cancelled: Arc<AtomicBool>,
@@ -160,6 +175,7 @@ fn optimize_job_with_options(
 ) -> Result<bool, String> {
     optimize_job_with_governor(
         db_path,
+        writer,
         job,
         ResourceGovernor::new(options),
         cancelled,
@@ -169,6 +185,7 @@ fn optimize_job_with_options(
 
 fn optimize_job_with_governor(
     db_path: &Path,
+    writer: &DatabaseWriter,
     job: &NewspaperJob,
     mut governor: ResourceGovernor,
     cancelled: Arc<AtomicBool>,
@@ -196,9 +213,42 @@ fn optimize_job_with_governor(
         return Ok(false);
     }
     let started_at = Timestamp::now().as_second();
-    optimization_tasks::ensure_for_job(&connection, &job.id, started_at)
+    let prepared = optimization_tasks::prepare_for_job(&connection, &job.id)
         .map_err(|error| error.to_string())?;
-    optimization_tasks::reconcile(&connection, started_at).map_err(|error| error.to_string())?;
+    let job_id = job.id.clone();
+    let stop = Arc::clone(&cancelled);
+    let ready = job_service::write(writer, "prepare_newspaper_optimization", move |db| {
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        if stop.load(Ordering::SeqCst) || !job_enabled(&tx, &job_id)? {
+            return Ok(false);
+        }
+        if prepared
+            .apply(&tx, started_at)
+            .map_err(|error| error.to_string())?
+            .is_none()
+        {
+            return Err(
+                "Newspaper pages changed during optimization setup. Retry the edition.".into(),
+            );
+        }
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(true)
+    })?;
+    if !ready {
+        return Ok(false);
+    }
+    // Discovery includes expired final attempts for recovery. Only claim_next can
+    // issue a new attempt, and it still enforces MAX_ATTEMPTS.
+    let recovery = optimization_tasks::reconcile_files(&connection, started_at, Some(&job.id))
+        .map_err(|error| error.to_string())?;
+    for page_id in recovery.exhausted {
+        job_service::write(writer, "recover_newspaper_optimization", move |db| {
+            optimization_tasks::finish_interrupted(db, &page_id, started_at)
+                .map_err(|error| error.to_string())
+        })?;
+    }
     if cancelled.load(Ordering::SeqCst) || !job_enabled(&connection, &job.id)? {
         return Ok(false);
     }
@@ -392,6 +442,7 @@ mod tests {
         let processing = tokio::spawn(async move {
             process_queue_with_options(
                 &db_path,
+                fixture.writer,
                 OptimizationRunOptions::default(),
                 Arc::new(AtomicBool::new(false)),
                 Arc::new(|_| {}),
@@ -411,6 +462,7 @@ mod tests {
     }
 
     struct SwarmFixture {
+        writer: DatabaseWriter,
         _directory: TempDir,
         db_path: PathBuf,
         job: NewspaperJob,
@@ -471,10 +523,34 @@ mod tests {
         let job = job_repository::find(&connection, "job").unwrap().unwrap();
         drop(connection);
         SwarmFixture {
+            writer: test_writer(&db_path),
             _directory: directory,
             db_path,
             job,
         }
+    }
+
+    #[test]
+    fn persistence_gate_optimization_setup_rolls_back_the_whole_edition() {
+        let fixture = swarm_fixture(2);
+        let connection = Connection::open(&fixture.db_path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TRIGGER reject_second_task BEFORE INSERT ON newspaper_optimization_tasks
+             WHEN NEW.page_id = 'page-0001' BEGIN SELECT RAISE(ABORT, 'second task'); END;",
+            )
+            .unwrap();
+        let error = optimize_job(&fixture.db_path, &fixture.writer, &fixture.job).unwrap_err();
+        assert!(error.contains("second task"), "{error}");
+        assert_eq!(fixture.writer.stats().failed, 1);
+        let count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM newspaper_optimization_tasks",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
     }
 
     #[test]
@@ -500,6 +576,7 @@ mod tests {
         let observed = Arc::clone(&reports);
         let processed = process_queue_blocking(
             &fixture.db_path,
+            &fixture.writer,
             OptimizationRunOptions::default(),
             Arc::new(AtomicBool::new(false)),
             Arc::new(move |_| {
@@ -529,6 +606,7 @@ mod tests {
             .unwrap();
         let processed = process_queue_blocking(
             &fixture.db_path,
+            &fixture.writer,
             OptimizationRunOptions::default(),
             Arc::new(AtomicBool::new(false)),
             Arc::new(|_| {}),
@@ -537,6 +615,7 @@ mod tests {
         assert_eq!(processed.len(), 1);
         assert!(process_queue_blocking(
             &fixture.db_path,
+            &fixture.writer,
             OptimizationRunOptions::default(),
             Arc::new(AtomicBool::new(false)),
             Arc::new(|_| {})
@@ -563,6 +642,7 @@ mod tests {
         ).unwrap();
         let processed = process_queue_blocking(
             &fixture.db_path,
+            &fixture.writer,
             OptimizationRunOptions::default(),
             Arc::new(AtomicBool::new(false)),
             Arc::new(|_| {}),
@@ -594,7 +674,7 @@ mod tests {
                 _ => "UPDATE newspaper_batches SET status = 'cancelled'",
             };
             connection.execute(sql, []).unwrap();
-            optimize_job(&fixture.db_path, &fixture.job).unwrap();
+            optimize_job(&fixture.db_path, &fixture.writer, &fixture.job).unwrap();
             assert!(
                 optimization_tasks::claim_next(
                     &mut connection,
@@ -621,7 +701,7 @@ mod tests {
     }
 
     #[test]
-    fn optimization_discovery_respects_live_lease_and_attempt_ceiling() {
+    fn optimization_discovery_wakes_for_recovery_only_after_lease_expiry() {
         let fixture = swarm_fixture(1);
         let connection = Connection::open(&fixture.db_path).unwrap();
         let now = Timestamp::now().as_second();
@@ -645,9 +725,76 @@ mod tests {
                 [optimization_tasks::MAX_ATTEMPTS],
             )
             .unwrap();
-        assert!(eligible_job_ids(&connection, now + 3600, None, false)
+        assert!(eligible_job_ids(&connection, now, None, false)
             .unwrap()
             .is_empty());
+        assert_eq!(
+            eligible_job_ids(&connection, now + 3600, None, false).unwrap(),
+            vec!["job"]
+        );
+    }
+
+    #[test]
+    fn persistence_gate_final_lease_expires_after_restart_without_a_fourth_attempt() {
+        let fixture = swarm_fixture(1);
+        let mut db = Connection::open(&fixture.db_path).unwrap();
+        let now = Timestamp::now().as_second();
+        optimization_tasks::ensure_for_job(&db, "job", now).unwrap();
+        db.execute(
+            "UPDATE newspaper_optimization_tasks SET attempts = ?1",
+            [optimization_tasks::MAX_ATTEMPTS - 1],
+        )
+        .unwrap();
+        let task = optimization_tasks::claim_next(&mut db, "job", "crashed", now)
+            .unwrap()
+            .unwrap();
+        let expiry: i64 = db
+            .query_row(
+                "SELECT lease_expires_at FROM newspaper_optimization_tasks",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        drop(db);
+
+        let db = Connection::open(&fixture.db_path).unwrap();
+        storage::reconcile_after_restart(&db, now + 1).unwrap();
+        assert!(eligible_job_ids(&db, now + 1, None, false)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            crate::newspaper::supervisor::optimization_deadline(&db, now + 1).unwrap(),
+            Some(expiry)
+        );
+        db.execute(
+            "UPDATE newspaper_optimization_tasks SET lease_expires_at = ?1",
+            [now - 1],
+        )
+        .unwrap();
+        let jobs = process_queue_blocking(
+            &fixture.db_path,
+            &fixture.writer,
+            OptimizationRunOptions::default(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(|status| assert_eq!(status.active_workers, 0)),
+        )
+        .unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].status, "completed");
+        let recovered: bool = db.query_row(
+            "SELECT t.status = 'failed' AND t.attempts = ?1 AND t.lease_owner IS NULL AND t.recovered = 1
+             AND p.optimized_path = p.original_path AND p.error IS NOT NULL
+             FROM newspaper_optimization_tasks t JOIN newspaper_pages p ON p.id = t.page_id",
+            [optimization_tasks::MAX_ATTEMPTS], |row| row.get(0)).unwrap();
+        assert!(recovered);
+        assert!(task.source_path.is_file());
+        assert!(eligible_job_ids(&db, expiry, None, false)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            crate::newspaper::supervisor::optimization_deadline(&db, expiry).unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -659,6 +806,7 @@ mod tests {
         // even on a busy CI host. Low-memory admission has its own regression.
         optimize_job_with_governor(
             &fixture.db_path,
+            &fixture.writer,
             &fixture.job,
             ResourceGovernor::for_swarm_test(OptimizationRunOptions {
                 mode: "manual".to_string(),
@@ -701,6 +849,7 @@ mod tests {
         let cancellation_signal = cancelled.clone();
         optimize_job_with_options(
             &fixture.db_path,
+            &fixture.writer,
             &fixture.job,
             OptimizationRunOptions {
                 mode: "manual".to_string(),

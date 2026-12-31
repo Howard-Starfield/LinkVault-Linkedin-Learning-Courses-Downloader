@@ -1,0 +1,74 @@
+.book-nav .book-ocr { position:absolute; left:clamp(4px,2cqw,22px); padding-inline:8px; }
+@container book (width < 580px) {
+  .book-ocr span { display:none; }
+}
+@container book (width < 380px) {
+  .book-nav:has(.book-ocr) { padding-inline:44px; gap:2px; font-size:13px; }
+  .book-nav:has(.book-ocr) input { width:4ch; }
+}
+.ocr-view {
+  --inset:clamp(16px,4vw,36px);
+  position:fixed; inset:0; margin:auto; padding:0;
+  width:min(760px,96vw); height:min(900px,92dvh);
+  max-width:100%; max-height:100dvh; overflow:hidden;
+  background:var(--workspace-bg); color:var(--text-main);
+  border-radius:17px; box-shadow:0 18px 80px #12151e40;
+  font-size:14px; text-align:left; user-select:auto;
+}
+.ocr-view[open] { display:flex; flex-direction:column; }
+.ocr-view::backdrop { background:rgb(17 18 23 / .46); }
+.ocr-title,.ocr-actions,.ocr-footer,.ocr-find {
+  display:flex; align-items:center; flex-shrink:0; gap:8px; padding-inline:var(--inset);
+}
+.ocr-title { justify-content:space-between; padding-block:14px; border-bottom:1px solid var(--border-soft); }
+.ocr-title > div { min-width:0; }
+.ocr-title h2 { font-size:19px; font-weight:625; letter-spacing:-.02em; }
+.ocr-title p { color:var(--text-muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.ocr-actions { flex-wrap:wrap; padding-top:16px; }
+.ocr-actions select { background:var(--panel-raised); padding:6px 10px; border:1px solid var(--border-strong); border-radius:9px; color:inherit; }
+.ocr-actions select,.ocr-view button,.ocr-find { min-height:40px; }
+.ocr-actions button:has(svg) { background:var(--text-main); color:var(--workspace-bg); }
+.ocr-actions button:has(svg):hover { background:color-mix(in srgb,var(--text-main) 86%,var(--workspace-bg)); }
+.ocr-title button,.ocr-find button,.ocr-footer button { min-width:40px; }
+.ocr-find { background:var(--surface-subtle); margin:12px var(--inset) 0; padding-inline:10px 0; color:var(--text-muted); border:1px solid var(--border-soft); border-radius:9px; }
+.ocr-find > svg { width:17px; }
+.ocr-find input { min-width:0; flex:1; font-size:16px; color:var(--text-main); border:none; outline:none; background:transparent; }
+.ocr-find:focus-within { border-color:var(--accent); }
+.ocr-status { color:var(--text-muted); padding:12px var(--inset); line-height:1.45; font-size:13px; }
+.ocr-status[role=alert] { color:var(--danger); }
+.ocr-prompt { max-width:40ch; align-self:center; margin:auto; text-align:center; padding:16px; overflow:auto; }
+.ocr-prompt svg { width:36px; height:36px; stroke-width:1.45; margin:0 auto 16px; color:var(--accent); }
+.ocr-prompt h3 { font-size:18px; font-weight:600; }
+.ocr-prompt p { color:var(--text-muted); margin-top:6px; line-height:1.55; }
+.ocr-text {
+  flex:1; min-height:0; padding:20px var(--inset) 10vh; overflow:auto; overscroll-behavior:contain;
+  background:var(--panel-raised); user-select:text; -webkit-user-select:text; cursor:text;
+  font:clamp(18px,1.4vw,21px)/1.75 Georgia,"Microsoft JhengHei","PingFang TC",serif;
+  white-space:pre-wrap; overflow-wrap:anywhere;
+}
+.ocr-text:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
+::highlight(ocr-find) { background-color:#fecc59; color:#302310; }
+.ocr-footer { justify-content:center; margin-top:auto; border-top:1px solid var(--border-soft); padding-block:8px; font-variant-numeric:tabular-nums; }
+.ocr-view .book-notes-button { position:absolute; bottom:8px; right:12px; min-width:40px; }
+@media (max-width:560px), (max-height:580px) {
+  .ocr-view { width:100vw; height:100dvh; border-radius:0; padding-top:env(safe-area-inset-top); padding-bottom:env(safe-area-inset-bottom); }
+  .ocr-actions { padding-top:8px; gap:4px; }
+  .ocr-actions :is(select,button) { padding-inline:8px; }
+  .ocr-actions select { font-size:16px; }
+  .ocr-title { padding-block:8px; }
+  .ocr-view button { min-height:44px; }
+  .ocr-view .book-notes-button { bottom:calc(8px + env(safe-area-inset-bottom)); }
+}
+@media (max-width:370px) {
+  .ocr-actions select { flex:1 0 100%; }
+  .ocr-actions button { flex:1; }
+}
+@media (prefers-reduced-motion:reduce) {
+  .ocr-actions .lv-button-spinner { animation:none; }
+}
+@media (max-height:480px) {
+  .ocr-title p,.ocr-prompt svg { display:none; }
+  .ocr-title,.ocr-status { padding-block:4px; }
+  .ocr-view { overflow-y:auto; }
+  .ocr-text { min-height:4em; }
+}

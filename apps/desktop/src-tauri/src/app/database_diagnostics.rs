@@ -49,6 +49,7 @@ pub enum DatabaseErrorClass {
     Io,
     Migration,
     Recovery,
+    Rejected,
     Sqlite,
     TaskPanicked,
     UnsupportedSchema,

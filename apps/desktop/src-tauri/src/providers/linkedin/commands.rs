@@ -92,11 +92,11 @@ impl LinkVaultState {
         self.download.clone()
     }
 
-    fn set_download_paused(&self, paused: bool) {
+    pub(crate) fn set_download_paused(&self, paused: bool) {
         self.download.paused.store(paused, Ordering::SeqCst);
     }
 
-    fn is_download_paused(&self) -> bool {
+    pub(crate) fn is_download_paused(&self) -> bool {
         self.download.paused.load(Ordering::SeqCst)
     }
 
@@ -1728,6 +1728,36 @@ fn queue_download_jobs_with_expander(
         request.video_wait_min_seconds,
         request.video_wait_max_seconds,
     );
+    submit_courses(runtime, connection, &request, created_at, courses, expansion)
+}
+
+// Quick Add uses only the PC's saved options. It must not write preferences
+// or expand a single pasted link into a path or topic download.
+pub(crate) fn queue_web_course(
+    runtime: &WorkflowRuntime,
+    connection: &Connection,
+    url: &str,
+) -> Result<(), String> {
+    let row = get_setting(connection, "download.preferences")
+        .map_err(|e| e.to_string())?.ok_or("Missing desktop preferences")?;
+    let mut saved: serde_json::Value = serde_json::from_str(&row.value_json).map_err(|e| e.to_string())?;
+    saved.as_object_mut().ok_or("Invalid preferences")?.insert("courseUrls".into(), url.into());
+    let request: StartDownloadRequest = serde_json::from_value(saved).map_err(|e| e.to_string())?;
+    let classified = classify_learning_urls(url).map_err(|e| e.to_string())?;
+    if !std::path::Path::new(&request.output_dir).is_absolute() || classified.course_count != 1 || classified.refs.len() != 1 {
+        return Err("Choose one course and configure desktop downloads first".into());
+    }
+    let result = submit_courses(runtime, connection, &request, now_unix_timestamp(), classified.course_urls(), None)?;
+    if result.jobs.is_empty() {
+        return Err("Already in library or queue".into());
+    }
+    Ok(())
+}
+
+fn submit_courses(
+    runtime: &WorkflowRuntime, connection: &Connection, request: &StartDownloadRequest,
+    created_at: i64, courses: Vec<CourseUrl>, expansion: Option<ExpansionSummary>,
+) -> Result<StartDownloadResponse, String> {
     let scheduled_times =
         scheduled_download_times(request.schedule.as_ref(), &courses, created_at)?;
 

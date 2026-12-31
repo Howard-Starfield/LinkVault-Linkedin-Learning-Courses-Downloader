@@ -1,22 +1,23 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Captions, CaptionsOff, Pause, Play, SkipBack, SkipForward, Volume2, VolumeX } from "lucide-react";
 import { saveYouTubePlaybackProgress } from "../../lib/youtube/ipc";
+import { createPlaybackSession, createSerialRunner, type PlaybackSession } from "../../lib/progress";
 import {
   adjacentPlayableVideo,
   createEndedAdvance,
-  createPlaybackSession,
   createProgressSaver,
   formatPlaybackClock,
   isPlaybackCompleted,
   progressOfVideo,
   resumePositionSeconds,
-  type PlaybackSample,
-  type PlaybackSession
+  type PlaybackSample
 } from "../../lib/youtube/playback";
 import type { YouTubePlaybackProgress, YouTubePlayerSession, YouTubeRunVideo } from "../../lib/youtube/types";
+import { MomentButton } from "../library/MediaBookmark";
 
 const CHROME_HIDE_MS = 2000;
 const CLOCK_UI_MS = 250;
+const videoSaves = createSerialRunner();
 /** Captions sit this far down (percent of the video height) so the control bar never covers them. */
 const CAPTION_LINE_PERCENT = 80;
 
@@ -53,7 +54,7 @@ export function YouTubePlayerPane({ session, onClose }: YouTubePlayerPaneProps) 
   const progressRef = useRef(new Map<string, YouTubePlaybackProgress>());
   // One save queue and one closing flag for the whole session, shared by the
   // pane of every video, so switching videos cannot escape a close.
-  const playbackRef = useRef(createPlaybackSession());
+  const playbackRef = useRef(createPlaybackSession(videoSaves));
   const flushRef = useRef<(() => Promise<void>) | null>(null);
 
   const video = session.videos.find((item) => item.occurrenceId === currentId) ?? null;
@@ -75,7 +76,7 @@ export function YouTubePlayerPane({ session, onClose }: YouTubePlayerPaneProps) 
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !event.defaultPrevented) {
         event.preventDefault();
         void close();
       }
@@ -89,7 +90,8 @@ export function YouTubePlayerPane({ session, onClose }: YouTubePlayerPaneProps) 
   }, []);
 
   if (!video || !video.available || !video.mediaUrl) return null;
-  const resumeSeconds = resumePositionSeconds(
+  const bookmark = currentId === session.startOccurrenceId && !progressRef.current.has(currentId) ? session.at : undefined;
+  const resumeSeconds = bookmark !== undefined ? bookmark / 1000 : resumePositionSeconds(
     progressRef.current.get(video.occurrenceId) ?? progressOfVideo(video)
   );
   const index = session.videos.findIndex((item) => item.occurrenceId === currentId);
@@ -101,6 +103,7 @@ export function YouTubePlayerPane({ session, onClose }: YouTubePlayerPaneProps) 
       video={video}
       positionLabel={session.videos.length > 1 ? `${index + 1} of ${session.videos.length}` : null}
       resumeSeconds={resumeSeconds}
+      preview={bookmark !== undefined}
       captionsOn={captionsOn}
       onToggleCaptions={() => setCaptionsOn((value) => !value)}
       playback={playbackRef.current}
@@ -132,6 +135,7 @@ type PlayerPaneProps = {
   video: YouTubeRunVideo;
   positionLabel: string | null;
   resumeSeconds: number;
+  preview: boolean;
   captionsOn: boolean;
   onToggleCaptions: () => void;
   playback: PlaybackSession;
@@ -147,6 +151,7 @@ function PlayerPane({
   video,
   positionLabel,
   resumeSeconds,
+  preview,
   captionsOn,
   onToggleCaptions,
   playback,
@@ -261,7 +266,10 @@ function PlayerPane({
       return saver.request(sample, force);
     }
 
+    // A notebook seek is a preview until the user explicitly starts playback.
+    let previewing = preview;
     function sampleFrom(target: HTMLVideoElement) {
+      if (previewing) return;
       if (Number.isFinite(target.currentTime) && Number.isFinite(target.duration) && target.duration > 0) {
         lastSample = {
           occurrenceId: video.occurrenceId,
@@ -294,8 +302,9 @@ function PlayerPane({
       if (primed) return;
       if (!Number.isFinite(target.duration) || target.duration <= 0) return;
       primed = true;
-      target.currentTime = resumeSeconds > 0 && resumeSeconds < target.duration ? resumeSeconds : 0;
+      target.currentTime = resumeSeconds > 0 && resumeSeconds <= target.duration ? resumeSeconds : 0;
       syncClock(target, true);
+      if (previewing) return;
       void target.play().catch(() => {
         setPaused(true);
       });
@@ -304,6 +313,7 @@ function PlayerPane({
     function onTimeUpdate(event: Event) {
       const target = event.currentTarget;
       if (!(target instanceof HTMLVideoElement) || !primed) return;
+      if (event.type === "play") previewing = false;
       syncClock(target);
       sampleFrom(target);
       void persist(false);
@@ -450,6 +460,7 @@ function PlayerPane({
             Back
           </button>
           <h2>{video.title}</h2>
+          <MomentButton kind="youtube" source={runId} track={video.occurrenceId} video={videoRef}/>
           {positionLabel ? <span className="youtube-player-position">{positionLabel}</span> : null}
         </div>
         <div className="linkedin-player-bottom">

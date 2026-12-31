@@ -1,12 +1,29 @@
 import { useVirtualizer, type Range } from "@tanstack/react-virtual";
+import { ClippingAnnotationDialog } from "./ClippingAnnotationDialog";
+import { postClipping, storeDraft } from "../library/clipping-drafts";
+import { ReadingPlaces } from "../library/ReadingPlaces";
+import { PageRail } from "./PageRail";
+import { EditionName } from "./EditionName";
+import { OcrReader, type TextAccess } from "../library/OcrReader";
+import { offline, useOffline, type Places } from "../library/offline";
+import { readPlaces, record } from "../library/reading-sync";
+import type { Item } from "../library/home-api";
+import { LibraryImage } from "../library/browser-session";
 import {
   ArrowLeft,
   ChevronLeft,
   ChevronRight,
+  Contrast,
   FolderOpen,
   Maximize2,
+  Moon,
   RotateCcw,
-  Scissors,
+  ScanText,
+  Crop,
+  X,
+  SlidersHorizontal,
+  Sun,
+  SunDim,
   ZoomIn,
   ZoomOut
 } from "lucide-react";
@@ -14,6 +31,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useReducer,
   useRef,
@@ -22,11 +40,14 @@ import {
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { toast } from "sonner";
+import { createSerialRunner } from "../../lib/progress";
 import { Button, Select } from "../primitives";
 import {
   createNewspaperClipping,
   getReaderManifest,
+  isTauriRuntime,
   saveReadingProgress,
+  type ClippingAnnotation,
   type CreateNewspaperClippingFailure,
   type NewspaperLibraryItem,
   type NewspaperReaderPage,
@@ -58,9 +79,14 @@ import { NewspaperSourceHighlight } from "./NewspaperSourceHighlight";
 import type { NewspaperReaderSourceTarget } from "./newspaper-navigation";
 import { useNewspaperSourceHighlight } from "./useNewspaperSourceHighlight";
 import { threePageRange } from "./newspaper-virtualization";
+import "./newspaper-reader-toolbar.css";
 
 const PAGE_GAP = 2;
 const PAN_DRAG_THRESHOLD = 5;
+const toneIcons = { original: Sun, soft: SunDim, dim: Moon, inverted: Contrast };
+const toneLabels = { original: "Tone", soft: "Soft", dim: "Dim", inverted: "Invert" };
+// A retry belongs to the original save, even if the reader is reopened.
+const readingSaves = createSerialRunner();
 
 type ZoomAnchor = {
   pageIndex: number;
@@ -95,6 +121,7 @@ type ClippingDrawingGesture = {
 };
 
 export type NewspaperClippingCapability = {
+  web?: boolean;
   enabled: boolean;
   onCreated?: (clippingId: string) => void;
 };
@@ -119,6 +146,9 @@ function clippingFailure(value: unknown): CreateNewspaperClippingFailure | null 
 
 export function NewspaperReader({
   item,
+  offlineItem,
+  syncProgress = true,
+  textAccess,
   defaultZoom,
   clickZoom,
   pageTone,
@@ -127,8 +157,11 @@ export function NewspaperReader({
   sourceTarget,
   onClose
 }: {
-  item: NewspaperLibraryItem;
+  item: Pick<NewspaperLibraryItem, "jobId" | "editionName" | "publicationDate" | "lastPageId" | "lastPageIndex"> & { editionEn?: string; outputDir?: string; initialPageId?: string; ocrMatch?:string; annotation?:string };
+  textAccess?:TextAccess;
   defaultZoom: number;
+  offlineItem?: Item;
+  syncProgress?: boolean;
   clickZoom: number;
   pageTone: NewspaperPageTone;
   onPageToneChange: (tone: NewspaperPageTone) => void;
@@ -136,9 +169,21 @@ export function NewspaperReader({
   sourceTarget?: NewspaperReaderSourceTarget | null;
   onClose: (progress?: NewspaperReadingProgress) => void;
 }) {
+  const [places, setPlaces] = useState<Places>();
+  const local = useOffline()?.reading.get(item.jobId);
+  const current = local ?? places;
+  const initialResume = useRef<string | null>(null);
   const baselineZoom = clampNewspaperReaderZoom(defaultZoom);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const headerRef = useRef<HTMLElement>(null);
+  const toolsRef = useRef<HTMLDivElement>(null);
+  const headerHeight = useRef(0);
+  const [toolsHidden, setToolsHidden] = useState(false);
+  const scrollAnchor = useRef(0);
+  const clipAnchor = useRef({ x: 1, y: 1 });
+  const resizeTop = useRef<number | null>(null);
   const progressTimerRef = useRef<number | null>(null);
+  const closingRef = useRef(false);
   const latestProgressRef = useRef<NewspaperReadingProgress | undefined>(undefined);
   const pendingPageRef = useRef<NewspaperReaderPage | null>(null);
   const initialScrollDoneRef = useRef(false);
@@ -151,6 +196,8 @@ export function NewspaperReader({
   const clippingFrameRef = useRef<number | null>(null);
   const clippingSaveRef = useRef<Promise<void> | null>(null);
   const clippingWaitTimerRef = useRef<number | null>(null);
+  const [annotation, setAnnotation] = useState<ClippingAnnotation>();
+  const [editingClip, setEditingClip] = useState(false);
   const [clippingInteraction, dispatchClipping] = useReducer(
     newspaperClippingReducer,
     initialNewspaperClippingInteraction
@@ -158,6 +205,9 @@ export function NewspaperReader({
   const clippingInteractionRef = useRef<NewspaperClippingInteraction>(clippingInteraction);
   const sourceRevealKeyRef = useRef<string | null>(null);
   const [pages, setPages] = useState<NewspaperReaderPage[]>([]);
+  const input=useMemo(()=>({pages,jobId:item.jobId}),[pages,item.jobId]);
+  const [showText,setShowText]=useState(!!(item.ocrMatch || item.annotation));
+  const [initialText,setInitialText]=useState(true);
   const [activeIndex, setActiveIndex] = useState(0);
   const activeIndexRef = useRef(0);
   const [zoom, setZoom] = useState(baselineZoom);
@@ -195,9 +245,12 @@ export function NewspaperReader({
       setFailedImages(new Set());
     }
     setLoading(true);
-    void getReaderManifest(item.jobId)
-      .then((manifest) => {
+    void Promise.all([
+      getReaderManifest(item.jobId),
+      syncProgress && !sourceTarget ? readPlaces(item.jobId).catch(() => undefined) : undefined
+    ]).then(([manifest, state]) => {
         if (stale) return;
+        setPlaces(state);
         setPages(manifest);
         const targetIndex = sourceTarget
           ? manifest.findIndex((page) => page.id === sourceTarget.pageId && page.status === "completed")
@@ -209,14 +262,21 @@ export function NewspaperReader({
           void onCloseRef.current();
           return;
         }
-        const savedIndex = item.lastPageId
-          ? manifest.findIndex((page) => page.id === item.lastPageId && page.status === "completed")
+        const resume = item.initialPageId ?? state?.progress?.lastPageId ?? item.lastPageId;
+        const savedIndex = resume
+          ? manifest.findIndex((page) => page.id === resume && page.status === "completed")
           : -1;
+        const fallback = item.lastPageIndex ?? -1;
         const firstCompleted = manifest.findIndex((page) => page.status === "completed");
         const nextIndex = targetIndex >= 0
           ? targetIndex
-          : savedIndex >= 0 ? savedIndex : Math.max(0, firstCompleted);
+          : savedIndex >= 0 ? savedIndex
+          : !item.lastPageId && manifest[fallback]?.status === "completed" ? fallback : Math.max(0, firstCompleted);
         const targetPage = targetIndex >= 0 ? manifest[targetIndex] : null;
+        // Landing on a search result or notebook entry is a preview. Save
+        // normally once the reader moves to a different page.
+        initialResume.current = item.initialPageId || item.annotation
+          ? manifest[nextIndex]?.id ?? null : offline() ? resume ?? null : null;
         setSourceMediaChanged(Boolean(
           targetPage && sourceTarget
           && targetPage.mediaVersion !== sourceTarget.sourceMediaVersionSnapshot
@@ -237,15 +297,31 @@ export function NewspaperReader({
 
   useEffect(() => {
     const element = scrollRef.current;
-    if (!element) return;
-    const observer = new ResizeObserver(([entry]) => {
-      setContainerWidth(Math.max(320, entry.contentRect.width));
+    const header = headerRef.current;
+    if (!element || !header) return;
+    // Only notices need the toolbar inset. The page canvas starts at the top.
+    const observer = new ResizeObserver(entries => {
+      for (const entry of entries) {
+        if (entry.target === element) {
+          // Scroll offsets are rounded to pixels. Re-anchor an aligned page by
+          // index so successive rotations don't magnify that rounding error.
+          const page = element.querySelector(`[data-index="${activeIndexRef.current}"]`);
+          const aligned = page && Math.abs(page.getBoundingClientRect().top - element.getBoundingClientRect().top) < 1;
+          resizeTop.current = initialScrollDoneRef.current && !aligned ? element.scrollTop : null;
+          setContainerWidth(Math.max(280, entry.contentRect.width));
+        } else {
+          headerHeight.current = header.offsetHeight;
+          element.parentElement?.style.setProperty("--reader-inset", `${headerHeight.current}px`);
+        }
+      }
     });
     observer.observe(element);
+    observer.observe(header, { box: "border-box" });
     return () => observer.disconnect();
   }, []);
 
   const pageWidth = Math.max(280, containerWidth * zoom);
+  const previousWidth = useRef(pageWidth);
   const estimatePageSize = useCallback((index: number) => {
     const page = pages[index];
     const width = page?.pixelWidth ?? 2500;
@@ -267,16 +343,15 @@ export function NewspaperReader({
     rangeExtractor,
     onChange: (instance) => {
       if (zoomingRef.current) return;
-      if (sourceTarget && !initialScrollDoneRef.current) return;
+      if (!initialScrollDoneRef.current) return;
       const measurements = instance.measurementsCache;
       if (measurements.length === 0) return;
-      const center = (instance.scrollOffset ?? 0) + (instance.scrollRect?.height ?? 0) / 2;
-      let nextIndex = measurements.findIndex((measurement) =>
-        center >= measurement.start && center < measurement.end
-      );
-      if (nextIndex < 0) {
-        nextIndex = center < measurements[0].start ? 0 : measurements.length - 1;
-      }
+      // Use the viewport midpoint, capped inside the page on tall phones.
+      const midpoint = Math.min((instance.scrollRect?.height ?? 0) / 2, measurements[0].size - 1);
+      const center = (scrollRef.current?.scrollTop ?? 0) + midpoint;
+      // The viewport center can land in the gap between pages.
+      const atCenter = measurements.findIndex(page => center < page.end + PAGE_GAP / 2);
+      const nextIndex = atCenter < 0 ? measurements.length - 1 : atCenter;
       if (nextIndex !== activeIndexRef.current) {
         activeIndexRef.current = nextIndex;
         setActiveIndex(nextIndex);
@@ -284,21 +359,42 @@ export function NewspaperReader({
     }
   });
 
-  useEffect(() => {
-    virtualizer.measure();
-  }, [estimatePageSize, virtualizer]);
+  useLayoutEffect(() => {
+    const oldWidth = previousWidth.current;
+    previousWidth.current = pageWidth;
+    if (oldWidth === pageWidth || !initialScrollDoneRef.current || zoomingRef.current) return;
+    // A rotation rescales the page images, but the gaps stay fixed. Leaving
+    // scrollTop in the old pixels can save a different page without a scroll.
+    const gap = activeIndexRef.current * PAGE_GAP;
+    const top = resizeTop.current;
+    if (top === null) virtualizer.scrollToIndex(activeIndexRef.current, { align: "start" });
+    else virtualizer.scrollToOffset(gap + (top - gap) * pageWidth / oldWidth);
+    scrollAnchor.current = scrollRef.current?.scrollTop ?? 0;
+  }, [pageWidth, virtualizer]);
 
   useEffect(() => {
     if (loading || pages.length === 0 || initialScrollDoneRef.current) return;
     // Keep viewport callbacks gated until we actually scroll. A resize before
     // the first frame otherwise overwrites the manifest target with page one.
-    const targetIndex = activeIndexRef.current;
     const frame = requestAnimationFrame(() => {
-      virtualizer.scrollToIndex(targetIndex, { align: "start", behavior: "auto" });
+      virtualizer.scrollToIndex(activeIndexRef.current, { align: "start", behavior: "auto" });
+      scrollAnchor.current = scrollRef.current?.scrollTop ?? 0;
       initialScrollDoneRef.current = true;
     });
     return () => cancelAnimationFrame(frame);
   }, [loading, pages, virtualizer]);
+
+  const goToPage = useCallback((index: number) => {
+    if (index < 0 || index >= pages.length) return;
+    // A selection before first paint replaces the pending resume target.
+    if (!initialScrollDoneRef.current) {
+      activeIndexRef.current = index;
+      setActiveIndex(index);
+      return;
+    }
+    virtualizer.scrollToIndex(index, { align: "start" });
+    scrollAnchor.current = scrollRef.current?.scrollTop ?? 0;
+  }, [pages.length, virtualizer]);
 
   const flushProgress = useCallback(async () => {
     if (progressTimerRef.current !== null) {
@@ -306,28 +402,44 @@ export function NewspaperReader({
       progressTimerRef.current = null;
     }
     const page = pendingPageRef.current;
-    if (!page || page.status !== "completed") return latestProgressRef.current;
     pendingPageRef.current = null;
-    try {
-      const saved = await saveReadingProgress(item.jobId, page.id);
-      latestProgressRef.current = saved;
-      return saved;
-    } catch (error) {
-      await new Promise((resolve) => window.setTimeout(resolve, 250));
-      try {
-        const saved = await saveReadingProgress(item.jobId, page.id);
-        latestProgressRef.current = saved;
-        return saved;
-      } catch (retryError) {
-        toast.error("Could not save reading progress", { description: String(retryError) });
-        return latestProgressRef.current;
-      }
+    if (page) {
+      await readingSaves.run(async () => {
+        const save = async () => {
+          if (offline()) return (await record(page.jobId, { page }))?.progress ?? undefined;
+          const progress = await saveReadingProgress(page.jobId, page.id);
+          setPlaces(state => state && { ...state, progress });
+          return progress;
+        };
+        try {
+          latestProgressRef.current = await save().catch(async () => {
+            await new Promise(resolve => window.setTimeout(resolve, 250));
+            return save();
+          });
+        } catch (error) {
+          toast.error("Could not save reading progress", { description: String(error) });
+        }
+      });
+    } else {
+      // A blur or debounce may already have taken the page being closed.
+      await readingSaves.drain();
     }
-  }, [item.jobId]);
+    return latestProgressRef.current;
+  }, []);
+
+  const closeReader = useCallback(() => {
+    if (closingRef.current) return;
+    closingRef.current = true;
+    void flushProgress().then(onCloseRef.current);
+  }, [flushProgress]);
+
+  useEffect(() => () => { void flushProgress(); }, [flushProgress]);
 
   useEffect(() => {
     const page = pages[activeIndex];
-    if (!page || page.status !== "completed") return;
+    if (!syncProgress || closingRef.current || !page || page.status !== "completed") return;
+    if (initialResume.current === page.id) return;
+    initialResume.current = null;
     pendingPageRef.current = page;
     if (progressTimerRef.current !== null) window.clearTimeout(progressTimerRef.current);
     progressTimerRef.current = window.setTimeout(() => {
@@ -340,7 +452,7 @@ export function NewspaperReader({
         progressTimerRef.current = null;
       }
     };
-  }, [activeIndex, flushProgress, pages]);
+  }, [activeIndex, flushProgress, pages, syncProgress]);
 
   const clearPanGesture = useCallback(() => {
     const gesture = panGestureRef.current;
@@ -382,6 +494,9 @@ export function NewspaperReader({
     }
     clearPanGesture();
     clearSourceHighlight();
+    setToolsHidden(false);
+    setAnnotation(undefined);
+    setEditingClip(false);
     dispatchClipping({ type: "ENTER" });
     scrollRef.current?.focus({ preventScroll: true });
   }, [clearPanGesture, clearSourceHighlight, clippingCapability?.enabled, pages]);
@@ -394,7 +509,9 @@ export function NewspaperReader({
       }
     };
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented) return;
+      if (event.defaultPrevented || event.target instanceof Element && event.target.closest("dialog")) return;
+      if (toolsRef.current?.matches(":popover-open")) return;
+      if (event.key === "Tab") setToolsHidden(false);
       const interaction = clippingInteractionRef.current;
       if (event.key === "Escape") {
         clearSourceHighlight();
@@ -404,7 +521,7 @@ export function NewspaperReader({
           cancelClipping();
           return;
         }
-        void flushProgress().then(onClose);
+        closeReader();
         return;
       }
       if (isEditableKeyboardTarget(event.target)) return;
@@ -433,19 +550,24 @@ export function NewspaperReader({
       }
       if (event.key === "ArrowLeft") {
         event.preventDefault();
-        virtualizer.scrollToIndex(Math.max(0, activeIndexRef.current - 1), { align: "start" });
+        goToPage(activeIndexRef.current - 1);
       } else if (event.key === "ArrowRight") {
         event.preventDefault();
-        virtualizer.scrollToIndex(Math.min(pages.length - 1, activeIndexRef.current + 1), { align: "start" });
+        goToPage(activeIndexRef.current + 1);
       }
     };
+    const hide = () => { if (document.hidden) void flushProgress(); };
+    document.addEventListener("visibilitychange", hide);
+    window.addEventListener("pagehide", handleBlur);
     window.addEventListener("blur", handleBlur);
     window.addEventListener("keydown", handleKeyDown);
     return () => {
+      document.removeEventListener("visibilitychange", hide);
+      window.removeEventListener("pagehide", handleBlur);
       window.removeEventListener("blur", handleBlur);
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [cancelClipping, clearSourceHighlight, clippingCapability?.enabled, enterClipMode, flushProgress, onClose, pages.length, virtualizer]);
+  }, [cancelClipping, clearSourceHighlight, clippingCapability?.enabled, closeReader, enterClipMode, flushProgress, goToPage]);
 
   useEffect(() => () => {
     releaseClippingPointer();
@@ -453,6 +575,7 @@ export function NewspaperReader({
   }, [releaseClippingPointer]);
 
   const changeZoom = (nextZoom: number, anchor?: ZoomAnchor) => {
+    setToolsHidden(false);
     clearSourceHighlight();
     const bounded = clampNewspaperReaderZoom(nextZoom);
     const element = scrollRef.current;
@@ -474,13 +597,11 @@ export function NewspaperReader({
           if (element) element.scrollLeft = Math.max(0, (element.scrollWidth - element.clientWidth) / 2);
           virtualizer.scrollToIndex(targetIndex, { align: "center", behavior: "auto" });
         }
-        requestAnimationFrame(() => {
-          requestAnimationFrame(() => {
-            zoomingRef.current = false;
-            if (element) element.style.scrollBehavior = previousScrollBehavior;
-            virtualizer.measure();
-          });
-        });
+        // Once the anchor is in place, the next pointer down can start a pan.
+        scrollAnchor.current = element?.scrollTop ?? 0;
+        zoomingRef.current = false;
+        if (element) element.style.scrollBehavior = previousScrollBehavior;
+        virtualizer.measure();
       });
     });
   };
@@ -518,9 +639,24 @@ export function NewspaperReader({
     return gesture;
   };
 
+  // Only scrolls initiated in the canvas should tuck the tools. Page jumps,
+  // zoom and reflow change the same scroll offset programmatically.
+  function trackScroll(canvas: HTMLDivElement) {
+    const start = scrollAnchor.current;
+    if (!initialScrollDoneRef.current || clipping || zoomingRef.current || toolsRef.current?.matches(":popover-open")) return;
+    const top = Math.max(0, canvas.scrollTop);
+    if (top && Math.abs(top - start) < 10) return;
+    scrollAnchor.current = top;
+    if (toolsHidden !== (top > start)) setToolsHidden(top > start);
+  }
+
   const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     clearSourceHighlight();
     if (!event.isPrimary || event.button !== 0 || zoomingRef.current) return;
+    if (toolsHidden && !clipping && event.clientY <= Math.max(64, headerHeight.current)) {
+      setToolsHidden(false);
+      return;
+    }
     const target = event.target;
     if (!(target instanceof Element)) return;
     const image = target.closest<HTMLImageElement>('[data-testid="newspaper-reader-page-image"]');
@@ -653,6 +789,10 @@ export function NewspaperReader({
         dispatchClipping({ type: "REJECT_SMALL" });
         return;
       }
+      clipAnchor.current = {
+        x: Number(drawing.current.x >= drawing.start.x),
+        y: Number(drawing.current.y >= drawing.start.y)
+      };
       dispatchClipping({ type: "CONFIRM", rect, estimatedSize });
       return;
     }
@@ -670,9 +810,9 @@ export function NewspaperReader({
     finishPanGesture(event.currentTarget, event.pointerId);
   };
 
-  const saveClipping = useCallback(() => {
+  const saveClipping = useCallback((keep?: ClippingAnnotation) => {
     const interaction = clippingInteractionRef.current;
-    if (interaction.type !== "clip-confirming" || interaction.requiresRedraw || clippingSaveRef.current) return;
+    if (!clippingCapability?.enabled || interaction.type !== "clip-confirming" || clippingSaveRef.current) return;
     const operationId = interaction.operationId ?? crypto.randomUUID();
     const target: ClippingTarget = interaction;
     dispatchClipping({ type: "SAVE", operationId });
@@ -683,12 +823,25 @@ export function NewspaperReader({
 
     const task = (async () => {
       try {
-        const response = await createNewspaperClipping({
-          operationId,
-          pageId: target.pageId,
-          expectedMediaVersion: target.expectedMediaVersion,
-          rect: target.rect
-        });
+        const request = {
+          operationId, pageId: target.pageId, expectedMediaVersion: target.expectedMediaVersion,
+          rect: target.rect, annotation: keep ?? annotation
+        };
+        if (clippingCapability.web) {
+          let announcement = "Clipping saved on PC";
+          if (offline()?.grant.createClippings) {
+            const title = [item.editionName, item.publicationDate, pages[target.pageIndex]?.pageNumber].join(" · ");
+            await storeDraft({ job: item.jobId, request, title, queued: !keep });
+            announcement = keep ? "Draft kept in Offline editions" : "Clipping queued for sync";
+          } else {
+            if (keep) throw new Error("Device storage is unavailable.");
+            await postClipping(item.jobId, request);
+          }
+          dispatchClipping({ type: "SAVED", announcement });
+          toast.success(announcement);
+          return;
+        }
+        const response = await createNewspaperClipping(request);
         dispatchClipping({
           type: "SAVED",
           announcement: `Clipping saved from ${response.editionName}, ${response.publicationDate}, page ${response.pageNumber}.`
@@ -712,19 +865,10 @@ export function NewspaperReader({
               toast.error("Source page unavailable");
               return;
             }
-            dispatchClipping({
-              type: "REFRESHED",
-              pageId: target.pageId,
-              pageIndex: manifest.findIndex((page) => page.id === target.pageId),
-              expectedMediaVersion: refreshedPage.mediaVersion,
-              rect: target.rect,
-              estimatedSize: estimateSourceCropSize(
-                target.rect,
-                refreshedPage.pixelWidth,
-                refreshedPage.pixelHeight
-              ),
-              announcement: "The page changed. Click Redraw before saving again."
-            });
+            const announcement = "The page changed. Select a new area to clip.";
+            dispatchClipping({ type: "REFRESHED", announcement });
+            scrollRef.current?.focus({ preventScroll: true });
+            toast.error(announcement);
             return;
           } catch {
             cancelClipping("The source page could not be refreshed.");
@@ -753,7 +897,7 @@ export function NewspaperReader({
         }
         dispatchClipping({
           type: "SAVE_FAILED",
-          error: failure?.safeMessage ?? "The save result is unknown. Retry uses the same operation safely.",
+          error: failure?.safeMessage ?? (clippingCapability.web && error instanceof Error ? error.message : "The save result is unknown. Retry uses the same operation safely."),
           retainOperationId: true
         });
       } finally {
@@ -767,7 +911,11 @@ export function NewspaperReader({
     void task.finally(() => {
       if (clippingSaveRef.current === task) clippingSaveRef.current = null;
     });
-  }, [cancelClipping, clippingCapability, item.jobId]);
+  }, [annotation, cancelClipping, clippingCapability, item, pages]);
+
+  useEffect(() => {
+    if (!clippingCapability?.enabled && clippingInteractionRef.current.type !== "browse") cancelClipping();
+  }, [cancelClipping, clippingCapability?.enabled]);
 
   const clippingLocksGeometry = clippingInteraction.type === "clip-drawing"
     || clippingInteraction.type === "clip-confirming"
@@ -821,6 +969,22 @@ export function NewspaperReader({
   }, [cancelClipping, clippingInteraction, pages]);
 
   const activePage = pages[activeIndex];
+  const pcPage = current?.progress && pages[current.progress.lastPageIndex];
+  const offer = current?.offer;
+  const offered = offer && pages.find(page => page.id === offer.pageId);
+  async function resolve(accept: boolean) {
+    if (!offer) return;
+    try {
+      await flushProgress();
+      const next = await readPlaces(item.jobId, { action: "resolve", eventId: offer.eventId, accept });
+      setPlaces(next);
+      if (next.progress) {
+        latestProgressRef.current = next.progress;
+        initialResume.current = next.progress.lastPageId;
+        goToPage(next.progress.lastPageIndex);
+      }
+    } catch { toast.error("Reconnect to choose a reading position."); }
+  }
   const clippingConfirmation = clippingInteraction.type === "clip-confirming"
     || clippingInteraction.type === "clip-saving"
     ? clippingInteraction
@@ -846,9 +1010,10 @@ export function NewspaperReader({
       const highlightCenter = sourceTarget.highlight.y + sourceTarget.highlight.height / 2;
       scroller.scrollTo({
         top: Math.max(0, scroller.scrollTop + imageRect.top - scrollerRect.top
-          + imageRect.height * highlightCenter - scroller.clientHeight / 2),
+          + imageRect.height * highlightCenter - (scroller.clientHeight + headerHeight.current) / 2),
         behavior: "auto"
       });
+      scrollAnchor.current = scroller.scrollTop;
       window.requestAnimationFrame(() => showSourceHighlight(pageId));
     });
   }, [showSourceHighlight, sourceTarget]);
@@ -862,6 +1027,10 @@ export function NewspaperReader({
     }
   }, [loading, revealSourceHighlight, sourceTarget]);
 
+  const ToneIcon = toneIcons[pageTone];
+  const compactTools = containerWidth <= 984;
+  const clipping = clippingInteraction.type !== "browse";
+  const backLabel = sourceTarget ? "Back to clipping" : "Back to library";
   return createPortal(
     <section
       className="newspaper-reader"
@@ -872,57 +1041,75 @@ export function NewspaperReader({
       data-panning={isPanning ? "true" : "false"}
       data-clipping-mode={clippingModeName(clippingInteraction)}
     >
-      <header className="newspaper-reader-header">
-        <div className="newspaper-reader-identity">
+      <header ref={headerRef} className="newspaper-reader-header" data-tucked={toolsHidden && !clipping && !showText}>
+        <div className="newspaper-reader-identity reader-glass">
           <Button
-            className="newspaper-reader-back"
+            className="newspaper-reader-back reader-tool"
+            aria-label={backLabel}
+            title={backLabel}
             size="xs"
             variant="ghost"
             disabled={clippingLocksGeometry}
-            onClick={() => void flushProgress().then(onClose)}
+            onClick={closeReader}
           >
-            <ArrowLeft /> {sourceTarget ? "Back to clipping" : "Back to library"}
+            <ArrowLeft /><span className="reader-tool-label" aria-hidden="true">Back</span>
           </Button>
           <div>
-            <strong>{item.editionName}</strong>
+            <EditionName name={item.editionName} english={item.editionEn}/>
             <span>{item.publicationDate} · {activePage?.pageNumber ?? "Loading"}</span>
           </div>
+          {activePage && !sourceTarget && <ReadingPlaces item={offlineItem} pages={pages} active={activePage}
+            edition={item}
+            places={syncProgress ? current : undefined} saved={setPlaces} jump={goToPage} disabled={clippingLocksGeometry}/>}
         </div>
-        <div className="newspaper-reader-pagination" aria-label="Newspaper page navigation">
+        <div className="newspaper-reader-pagination reader-glass" aria-label="Newspaper page navigation">
           <Button
             size="xs"
             variant="ghost"
             aria-label="Previous page"
+            title="Previous page"
             disabled={clippingLocksGeometry || activeIndex <= 0}
-            onClick={() => virtualizer.scrollToIndex(Math.max(0, activeIndex - 1), { align: "start" })}
+            onClick={() => goToPage(activeIndex - 1)}
           >
             <ChevronLeft />
           </Button>
           <Select
             className="newspaper-reader-page-select"
             value={String(activeIndex)}
-            onChange={(event) => virtualizer.scrollToIndex(Number(event.target.value), { align: "start" })}
+            onChange={(event) => goToPage(Number(event.target.value))}
             aria-label="Select newspaper page"
+            title={pages.length ? `Page ${activeIndex + 1} of ${pages.length}` : undefined}
             disabled={clippingLocksGeometry}
           >
             {pages.map((page, index) => (
               <option key={page.id} value={index}>{page.pageNumber}</option>
             ))}
           </Select>
-          <span aria-live="polite">{pages.length ? activeIndex + 1 : 0} / {pages.length}</span>
+          <span className="reader-page-count" aria-live="polite">{pages.length ? activeIndex + 1 : 0} / {pages.length}</span>
           <Button
             size="xs"
             variant="ghost"
             aria-label="Next page"
+            title="Next page"
             disabled={clippingLocksGeometry || activeIndex >= pages.length - 1}
-            onClick={() => virtualizer.scrollToIndex(Math.min(pages.length - 1, activeIndex + 1), { align: "start" })}
+            onClick={() => goToPage(activeIndex + 1)}
           >
             <ChevronRight />
           </Button>
         </div>
-        <div className="newspaper-reader-controls">
-          <div className="newspaper-reader-zoom-controls">
-            <Button size="xs" variant="ghost" aria-label="Zoom out 20 percent" disabled={clippingLocksGeometry} onClick={() => changeZoomFromControls(zoom - .2)}>
+        {compactTools && (
+          <div className="reader-glass reader-more">
+            <Button size="xs" variant="ghost" aria-label="Reader tools"
+              title="Reader tools" popoverTarget="newspaper-tools"
+              disabled={clippingLocksGeometry}>
+              <SlidersHorizontal />
+            </Button>
+          </div>
+        )}
+        <div className="newspaper-reader-controls" id="newspaper-tools" ref={toolsRef}
+          popover={compactTools ? "auto" : undefined}>
+          <div className="newspaper-reader-zoom-controls reader-glass">
+            <Button size="xs" variant="ghost" aria-label="Zoom out 20 percent" title="Zoom out" disabled={clippingLocksGeometry} onClick={() => changeZoomFromControls(zoom - .2)}>
               <ZoomOut />
             </Button>
             <label className="newspaper-reader-zoom">
@@ -938,49 +1125,71 @@ export function NewspaperReader({
               />
               <output>{Math.round(zoom * 100)}%</output>
             </label>
-            <Button size="xs" variant="ghost" aria-label="Zoom in 20 percent" disabled={clippingLocksGeometry} onClick={() => changeZoomFromControls(zoom + .2)}>
+            <Button size="xs" variant="ghost" aria-label="Zoom in 20 percent" title="Zoom in" disabled={clippingLocksGeometry} onClick={() => changeZoomFromControls(zoom + .2)}>
               <ZoomIn />
             </Button>
           </div>
-          <div className="newspaper-reader-control-section">
-            <Button size="xs" variant="ghost" aria-label="Fit page width" disabled={clippingLocksGeometry} onClick={() => changeZoomFromControls(1)}>
-              <Maximize2 /> Fit
+          <div className="newspaper-reader-tools reader-glass">
+            <Button className="reader-tool" size="xs" variant="ghost" aria-label="Fit page width" title="Fit page width"
+              disabled={clippingLocksGeometry} onClick={() => changeZoomFromControls(1)}>
+              <Maximize2 /><span className="reader-tool-label" aria-hidden="true">Fit</span>
             </Button>
-          </div>
-          {clippingCapability?.enabled ? (
-            <div className="newspaper-reader-control-section">
-              <Button
-                size="xs"
-                variant={clippingInteraction.type === "browse" ? "ghost" : "primary"}
-                aria-label="Clip part of this newspaper page"
-                aria-pressed={clippingInteraction.type !== "browse"}
-                data-testid="newspaper-reader-clip"
-                disabled={clippingLocksGeometry || activePage?.status !== "completed" || !activePage.mediaUrl}
-                onClick={() => {
-                  if (clippingInteraction.type === "browse") enterClipMode();
-                  else cancelClipping();
-                }}
+            <Button className="reader-tool" size="xs" variant="ghost" title="Page text (local OCR)" aria-label="Page text"
+              disabled={clippingLocksGeometry || clippingInteraction.type !== "browse" || !activePage}
+              onClick={() => {
+                if (compactTools) toolsRef.current?.hidePopover();
+                setShowText(true);
+              }}>
+              <ScanText /><span className="reader-tool-label" aria-hidden="true">Text</span>
+            </Button>
+            <div className="reader-tool reader-tone" title="Newspaper page tone" data-active={pageTone !== "original"}>
+              <ToneIcon aria-hidden="true" />
+              <span className="reader-tool-label" aria-hidden="true">{toneLabels[pageTone]}</span>
+              <Select
+                className="newspaper-reader-tone-select"
+                value={pageTone}
+                onChange={(event) => onPageToneChange(event.target.value as NewspaperPageTone)}
+                aria-label="Newspaper page tone"
+                disabled={clippingLocksGeometry}
               >
-                <Scissors /> Clip
-              </Button>
+                <option value="original">Original</option>
+                <option value="soft">Soft paper</option>
+                <option value="dim">Dim paper</option>
+                <option value="inverted">Inverted</option>
+              </Select>
             </div>
-          ) : null}
-          <div className="newspaper-reader-control-section">
-            <Select
-              className="newspaper-reader-tone-select"
-              value={pageTone}
-              onChange={(event) => onPageToneChange(event.target.value as NewspaperPageTone)}
-              aria-label="Newspaper page tone"
-              disabled={clippingLocksGeometry}
-            >
-              <option value="original">Original</option>
-              <option value="soft">Soft paper</option>
-              <option value="dim">Dim paper</option>
-              <option value="inverted">Inverted</option>
-            </Select>
           </div>
         </div>
+        {syncProgress && offered && !local?.pending && !clippingLocksGeometry && <div className="reading-offer reader-glass">
+          <Button size="xs" onClick={() => void resolve(true)}>Resume from {offer.device} · {offered.pageNumber}</Button>
+          <Button variant="ghost" size="xs" onClick={() => void resolve(false)}>
+            Keep PC position{pcPage && " · " + pcPage.pageNumber}
+          </Button>
+        </div>}
       </header>
+      {!showText && !loading && !clipping && pages.length > 1 && activePage &&
+        <PageRail pages={pages} active={activeIndex} jump={goToPage}/>}
+      {!showText && clippingCapability?.enabled && !clippingLocksGeometry && (
+        <button type="button" className="newspaper-reader-clip reader-glass"
+          aria-label="Clip part of this newspaper page" aria-pressed={clipping}
+          title={clipping ? "Cancel crop" : "Crop page (C)"}
+          data-testid="newspaper-reader-clip"
+          disabled={!clipping && (activePage?.status !== "completed" || !activePage.mediaUrl)}
+          onClick={() => clipping ? cancelClipping() : enterClipMode()}>
+          {clipping ? <X/> : <Crop/>}
+          <span className="reader-tool-label" aria-hidden="true">{clipping ? "Cancel" : "Crop"}</span>
+        </button>
+      )}
+      {showText && !loading && activePage && <OcrReader
+        item={{id:"paper-"+item.jobId,title:item.editionName+" · "+item.publicationDate,
+          fileType:"newspaper",annotation:initialText?item.annotation:undefined}}
+        input={input} target={{position:activeIndex+1,match:initialText?item.ocrMatch:undefined}}
+        onTurn={position=>goToPage(position-1)}
+        access={textAccess ?? {read:isTauriRuntime(),save:isTauriRuntime(),annotate:isTauriRuntime(),labels:isTauriRuntime()}}
+        close={position=>{
+          setShowText(false); setInitialText(false);
+          if (position!==activeIndex+1) goToPage(position-1);
+        }}/>}
       {sourceMediaChanged ? (
         <div className="newspaper-source-version-notice" role="status">
           This page image has changed since the clipping was saved.
@@ -995,6 +1204,7 @@ export function NewspaperReader({
         data-testid="newspaper-reader-scroll"
         tabIndex={-1}
         onWheel={clearSourceHighlight}
+        onScroll={event => trackScroll(event.currentTarget)}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
@@ -1038,7 +1248,7 @@ export function NewspaperReader({
               >
                 {page.status === "completed" && page.mediaUrl && !failed ? (
                   <div className="newspaper-reader-page-media">
-                    <img
+                    <LibraryImage
                       src={page.mediaUrl}
                       alt={`Page ${page.pageNumber}`}
                       draggable={false}
@@ -1056,8 +1266,13 @@ export function NewspaperReader({
                     ) : null}
                     {clippingForPage && clippingForPage.rect.width > 0 && clippingForPage.rect.height > 0 ? (
                       <NewspaperClippingSelectionOverlay
+                        anchor={clipAnchor}
                         rect={clippingForPage.rect}
                         estimatedSize={clippingForPage.estimatedSize}
+                        lens={clippingForPage.type === "clip-drawing" && clippingDrawingRef.current
+                          ? { image: clippingDrawingRef.current.image, ...clippingDrawingRef.current.current } : undefined}
+                        adjust={clippingForPage.type === "clip-confirming" && !clippingForPage.operationId
+                          ? (rect, estimatedSize) => dispatchClipping({ type: "ADJUST", rect, estimatedSize }) : undefined}
                       />
                     ) : null}
                   </div>
@@ -1073,9 +1288,9 @@ export function NewspaperReader({
                           return next;
                         });
                       }}><RotateCcw /> Retry</Button>
-                      <Button size="xs" variant="ghost" onClick={() => void invoke("open_newspaper_download_folder", { path: item.outputDir })}>
+                      {item.outputDir && <Button size="xs" variant="ghost" onClick={() => void invoke("open_newspaper_download_folder", { path: item.outputDir })}>
                         <FolderOpen /> Folder
-                      </Button>
+                      </Button>}
                     </div>
                   </div>
                 )}
@@ -1084,14 +1299,22 @@ export function NewspaperReader({
           })}
         </div>
       </div>
+      {editingClip && clippingConfirmation && <ClippingAnnotationDialog value={annotation}
+        close={() => setEditingClip(false)} done={next => { setAnnotation(next); setEditingClip(false); }}
+        keep={clippingCapability?.web && offline()?.grant.createClippings ? next => {
+          setEditingClip(false);
+          setAnnotation(next);
+          saveClipping(next);
+        } : undefined}/>}
       {clippingConfirmation ? (
         <NewspaperClippingConfirmationControls
+          anchor={clipAnchor}
           saving={clippingConfirmation.type === "clip-saving"}
           waiting={clippingConfirmation.type === "clip-saving" && clippingConfirmation.waiting}
-          saveDisabled={clippingConfirmation.type === "clip-confirming" && Boolean(clippingConfirmation.requiresRedraw)}
           error={clippingConfirmation.type === "clip-confirming" ? clippingConfirmation.error : undefined}
-          onSave={saveClipping}
-          onRedraw={() => dispatchClipping({ type: "REDRAW" })}
+          onDetails={clippingConfirmation.type === "clip-confirming" && !clippingConfirmation.operationId
+            ? () => setEditingClip(true) : undefined}
+          onSave={() => saveClipping()}
           onCancel={() => cancelClipping()}
         />
       ) : null}

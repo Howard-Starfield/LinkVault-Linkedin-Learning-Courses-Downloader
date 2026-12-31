@@ -45,15 +45,16 @@ use super::{
 use crate::app::database_writer::DatabaseWriter;
 use crate::cache::{clear_newspaper_provider_data, NewspaperResetCounts};
 use crate::workflow::application::runtime::WorkflowRuntime;
+use crate::workflow::domain::types::{RunRecord, WorkflowType};
 
 pub use super::state::NewspaperState;
 
 /// UI mutations can wait for SQLite or touch files; run them away from the
 /// event loop using the application's existing shared owners.
-async fn run_mutation<T: Send + 'static>(
-    app: tauri::AppHandle,
+async fn run_mutation<R: tauri::Runtime, T: Send + 'static>(
+    app: tauri::AppHandle<R>,
     work: impl FnOnce(
-            &tauri::AppHandle,
+            &tauri::AppHandle<R>,
             &NewspaperState,
             &DatabaseWriter,
             &WorkflowRuntime,
@@ -104,8 +105,8 @@ pub async fn refresh_newspaper_catalog(
 }
 
 #[tauri::command]
-pub async fn create_newspaper_batch(
-    app: tauri::AppHandle,
+pub async fn create_newspaper_batch<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     writer: State<'_, DatabaseWriter>,
     runtime: State<'_, WorkflowRuntime>,
     request: CreateNewspaperBatchRequest,
@@ -317,6 +318,7 @@ pub(super) async fn run_optimization_pass(
     });
     let result = optimization_service::process_queue_with_options(
         state.db_path(),
+        app.state::<DatabaseWriter>().inner().clone(),
         options,
         state.cancelled.clone(),
         reporter,
@@ -387,7 +389,7 @@ pub async fn pause_newspaper_batch(
 }
 
 #[tauri::command]
-pub async fn cancel_newspaper_batch(app: tauri::AppHandle, batch_id: String) -> Result<(), String> {
+pub async fn cancel_newspaper_batch<R: tauri::Runtime>(app: tauri::AppHandle<R>, batch_id: String) -> Result<(), String> {
     run_mutation(app, move |app, state, writer, runtime| {
         batch_service::cancel(writer, &batch_id)?;
         cancel_newspaper_workflow_runs(runtime, &batch_id)?;
@@ -400,9 +402,9 @@ pub async fn cancel_newspaper_batch(app: tauri::AppHandle, batch_id: String) -> 
 }
 
 #[tauri::command]
-pub async fn retry_newspaper_job(app: tauri::AppHandle, job_id: String) -> Result<usize, String> {
-    run_mutation(app, move |app, state, _writer, runtime| {
-        let result = job_service::retry(state.db_path(), &job_id)?;
+pub async fn retry_newspaper_job<R: tauri::Runtime>(app: tauri::AppHandle<R>, job_id: String) -> Result<usize, String> {
+    run_mutation(app, move |app, _state, writer, runtime| {
+        let result = job_service::retry(writer, job_id)?;
         super::supervisor::rearm_if_idle(app);
         super::supervisor::invalidate_activity(app);
         runtime.wake();
@@ -412,18 +414,17 @@ pub async fn retry_newspaper_job(app: tauri::AppHandle, job_id: String) -> Resul
 }
 
 #[tauri::command]
-pub async fn set_newspaper_job_pause(
-    app: tauri::AppHandle,
+pub async fn set_newspaper_job_pause<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     job_id: String,
     paused: bool,
 ) -> Result<(), String> {
     run_mutation(app, move |app, state, writer, runtime| {
-        let existing = runtime
-            .get_run(job_id.clone())
-            .map_err(|error| error.to_string())?;
-        let status = match job_service::set_pause_for_job(state.db_path(), &job_id, paused) {
-            Ok(status) => status,
-            Err(error) => match &existing {
+        let existing = newspaper_run(runtime, &job_id)?;
+        let missing = "Newspaper queue item was not found.";
+        let status = match job_service::set_pause_for_job(writer, &job_id, paused)? {
+            Some(status) => status,
+            None => match &existing {
                 Some(run) if !run.state.is_terminal() => {
                     let request =
                         serde_json::from_str::<super::projection::NewspaperWorkflowRequest>(
@@ -431,9 +432,9 @@ pub async fn set_newspaper_job_pause(
                         )
                         .map_err(|error| error.to_string())?;
                     super::executor::materialize_job(writer, run, &request)?;
-                    job_service::set_pause_for_job(state.db_path(), &job_id, paused)?
+                    job_service::set_pause_for_job(writer, &job_id, paused)?.ok_or(missing)?
                 }
-                _ => return Err(error),
+                _ => return Err(missing.to_string()),
             },
         };
         if existing.is_some() {
@@ -458,11 +459,10 @@ pub async fn set_all_newspaper_jobs_paused(
     app: tauri::AppHandle,
     paused: bool,
 ) -> Result<Vec<String>, String> {
-    run_mutation(app, move |app, state, _writer, runtime| {
-        let mut connection =
-            crate::cache::open_runtime(state.db_path()).map_err(|error| error.to_string())?;
-        let mut outcome =
-            job_service::set_all_paused(&mut connection, paused, Timestamp::now().as_second())?;
+    run_mutation(app, move |app, state, writer, runtime| {
+        let mut outcome = job_service::write(writer, "set_all_newspaper_jobs_paused", move |db| {
+            job_service::set_all_paused(db, paused, Timestamp::now().as_second())
+        })?;
         for run in runtime
             .list_newspaper_runs(-1)
             .map_err(|error| error.to_string())?
@@ -495,7 +495,7 @@ pub async fn set_all_newspaper_jobs_paused(
 pub async fn reset_newspaper_database(
     app: tauri::AppHandle,
 ) -> Result<NewspaperResetCounts, String> {
-    run_mutation(app, move |app, state, _writer, runtime| {
+    run_mutation(app, move |app, state, writer, runtime| {
         // The UI is expected to call set_all_newspaper_jobs_paused(true) first
         // so the worker unwinds at a safe boundary. Defensive re-arm of every
         // in-memory flag here keeps a stale request from writing after the wipe
@@ -512,10 +512,9 @@ pub async fn reset_newspaper_database(
             .delete_newspaper_runs()
             .map_err(|error| error.to_string())?;
 
-        let connection =
-            crate::cache::open_runtime(state.db_path()).map_err(|error| error.to_string())?;
-        let counts =
-            clear_newspaper_provider_data(&connection).map_err(|error| error.to_string())?;
+        let counts = job_service::write(writer, "reset_newspaper_database", |db| {
+            clear_newspaper_provider_data(db).map_err(|error| error.to_string())
+        })?;
 
         // Wipe the on-disk thumbnail cache (canonicalize + starts_with safety
         // pattern, same as remove_cached_thumbnail). Failure here is not fatal —
@@ -553,8 +552,10 @@ pub async fn reorder_newspaper_jobs(
     app: tauri::AppHandle,
     job_ids: Vec<String>,
 ) -> Result<(), String> {
-    run_mutation(app, move |app, state, _writer, runtime| {
-        job_service::reorder_for_jobs(state.db_path(), &job_ids)?;
+    run_mutation(app, move |app, _state, writer, runtime| {
+        job_service::write(writer, "reorder_newspaper_jobs", move |db| {
+            job_service::reorder(db, &job_ids, Timestamp::now().as_second())
+        })?;
         super::supervisor::invalidate_activity(app);
         runtime.wake();
         Ok(())
@@ -564,34 +565,33 @@ pub async fn reorder_newspaper_jobs(
 
 #[tauri::command]
 pub async fn remove_newspaper_job(app: tauri::AppHandle, job_id: String) -> Result<(), String> {
-    run_mutation(app, move |app, state, _writer, runtime| {
-        let status = match job_service::delete(state.db_path(), &job_id) {
-            Ok(status) => status,
-            Err(error) => {
-                if runtime
-                    .get_run(job_id.clone())
-                    .map_err(|error| error.to_string())?
-                    .is_some()
-                {
-                    cancel_or_delete_newspaper_run(runtime, &job_id)?;
-                    let _ = app.emit(
-                        "newspaper://clipping-invalidated",
-                        serde_json::json!({ "reason": "source_changed", "jobId": job_id }),
-                    );
-                    return Ok(());
-                }
-                return Err(error);
+    run_mutation(app, move |app, _state, writer, runtime| {
+        let run = newspaper_run(runtime, &job_id)?;
+        let id = job_id.clone();
+        let removed = job_service::write(writer, "remove_newspaper_job", move |db| {
+            job_service::delete_with_connection(db, &id)
+        })?;
+        // A workflow can exist before its executor creates the job. Only
+        // a confirmed absence is eligible for workflow-only removal.
+        if removed.is_none() && run.is_none() {
+            return Err("Newspaper queue item was not found.".into());
+        }
+        let cleanup = removed.map(job_service::Removal::finish).transpose();
+        if let Some(run) = run {
+            if !run.state.is_terminal() {
+                runtime
+                    .cancel_run(job_id.clone(), Timestamp::now().as_second())
+                    .map_err(|error| error.to_string())?;
             }
-        };
-        cancel_or_delete_newspaper_run(runtime, &job_id)?;
-        if matches!(status.as_str(), "active" | "optimizing") {
-            state.cancelled.store(true, Ordering::SeqCst);
+            runtime
+                .delete_run_if_terminal(job_id.clone())
+                .map_err(|error| error.to_string())?;
         }
         let _ = app.emit(
             "newspaper://clipping-invalidated",
             serde_json::json!({ "reason": "source_changed", "jobId": job_id }),
         );
-        Ok(())
+        cleanup.map(|_| ())
     })
     .await
 }
@@ -664,17 +664,43 @@ pub async fn get_newspaper_reader_manifest(
 }
 
 #[tauri::command]
+pub(crate) async fn newspaper_reading_state(
+    state: State<'_, NewspaperState>,
+    writer: State<'_, DatabaseWriter>,
+    job_id: String,
+    change: Option<reader_service::Change>,
+) -> Result<serde_json::Value, String> {
+    let db_path = state.db_path.clone();
+    let writer = writer.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || match change {
+        Some(input) => reader_service::update_reading(&writer, job_id, input, "Desktop".into()),
+        None => reader_service::load_reading(&db_path, &job_id),
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn save_newspaper_reading_progress(
     writer: State<'_, DatabaseWriter>,
     job_id: String,
     page_id: String,
 ) -> Result<NewspaperReadingProgress, String> {
     let writer = writer.inner().clone();
+    let requested_at = Timestamp::now().as_second();
     tauri::async_runtime::spawn_blocking(move || {
-        reader_service::save_progress(&writer, &job_id, &page_id, Timestamp::now().as_second())
+        reader_service::save_progress(&writer, &job_id, &page_id, requested_at)
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn get_newspaper_cover(
+    state: State<'_, ThumbnailCoordinator>,
+    job_id: String,
+) -> Result<String, String> {
+    state.cover(job_id).await
 }
 
 #[tauri::command]
@@ -1037,9 +1063,11 @@ pub async fn repair_newspaper_library(
     state: State<'_, NewspaperState>,
 ) -> Result<RepairNewspaperLibraryResult, String> {
     let db_path = state.db_path.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || archive_service::repair(&db_path))
-        .await
-        .map_err(|error| error.to_string())?;
+    let writer = app.state::<DatabaseWriter>().inner().clone();
+    let result =
+        tauri::async_runtime::spawn_blocking(move || archive_service::repair(&db_path, &writer))
+            .await
+            .map_err(|error| error.to_string())?;
     if result.is_ok() {
         library_events::after_archive_change(&app, &state)?;
     }
@@ -1065,19 +1093,12 @@ fn cancel_newspaper_workflow_runs(runtime: &WorkflowRuntime, batch_id: &str) -> 
     Ok(())
 }
 
-fn cancel_or_delete_newspaper_run(runtime: &WorkflowRuntime, job_id: &str) -> Result<(), String> {
-    if let Some(run) = runtime
-        .get_run(job_id.to_string())
-        .map_err(|error| error.to_string())?
-    {
-        if !run.state.is_terminal() {
-            runtime
-                .cancel_run(job_id.to_string(), Timestamp::now().as_second())
-                .map_err(|error| error.to_string())?;
-        }
-        let _ = runtime.delete_run_if_terminal(job_id.to_string());
+fn newspaper_run(runtime: &WorkflowRuntime, job_id: &str) -> Result<Option<RunRecord>, String> {
+    let run = runtime.get_run(job_id.to_string()).map_err(|e| e.to_string())?;
+    if run.as_ref().is_some_and(|r| r.workflow_type != WorkflowType::newspaper_download()) {
+        return Err("This is not a newspaper download.".into());
     }
-    Ok(())
+    Ok(run)
 }
 
 #[cfg(test)]

@@ -1,3 +1,4 @@
+import { EditionName } from "./EditionName";
 import { FileSearch, LoaderCircle, SearchX } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import {
@@ -111,7 +112,7 @@ function SearchResult({ result, onOpen }: { result: NewspaperClippingSearchResul
     <button className="clipping-search-row" onClick={() => onOpen(result.clipping.id)} type="button">
       <span className="clipping-search-row__meta">
         <strong>{result.clipping.title}</strong>
-        <span>{result.clipping.editionName} · {result.clipping.publicationDate} · page {result.clipping.pageNumber}</span>
+        <span><EditionName name={result.clipping.editionName}/> · {result.clipping.publicationDate} · page {result.clipping.pageNumber}</span>
       </span>
       <span className="clipping-search-row__tags" aria-label="Matched fields">
         {result.matchedFields.map((field) => <span key={field}>{field === "note" ? "Note" : field[0].toUpperCase() + field.slice(1)}</span>)}

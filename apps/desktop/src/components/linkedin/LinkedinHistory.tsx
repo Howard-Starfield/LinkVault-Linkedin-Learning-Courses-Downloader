@@ -11,6 +11,8 @@ import {
   linkedinOpenCourseFolder
 } from "../../lib/linkedin/ipc";
 import { reduceLibraryNav } from "../../lib/linkedin/nav";
+import { asCourseSlug } from "../../lib/linkedin/types";
+import type { Item as LibraryItem } from "../library/home-api";
 import { nextPlayableVideo } from "../../lib/linkedin/playback";
 import type {
   CatalogEntry,
@@ -28,6 +30,7 @@ import { LinkedinPlayerPane } from "./LinkedinPlayerPane";
 import { CatalogCourseMedia, HistoryProgressRing } from "./MiniCourseArt";
 
 type LinkedinHistoryProps = {
+  libraryTarget?: LibraryItem;
   historyRevision: string;
   onPlayerOpenChange?: (open: boolean) => void;
 };
@@ -48,7 +51,7 @@ type HistoryMenu =
       sourceUrl: string;
     };
 
-export function LinkedinHistory({ historyRevision, onPlayerOpenChange }: LinkedinHistoryProps) {
+export function LinkedinHistory({ historyRevision, onPlayerOpenChange, libraryTarget }: LinkedinHistoryProps) {
   const [catalog, setCatalog] = useState<CatalogEntry[]>([]);
   const [nav, setNav] = useState<LibraryNav>({ level: "catalog" });
   const [playback, setPlayback] = useState<CoursePlayback | null>(null);
@@ -56,6 +59,20 @@ export function LinkedinHistory({ historyRevision, onPlayerOpenChange }: Linkedi
   const [loadError, setLoadError] = useState<string | null>(null);
   const [menu, setMenu] = useState<HistoryMenu | null>(null);
   const browseRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!libraryTarget) return;
+    let current = true;
+    const course = asCourseSlug(libraryTarget.id);
+    void linkedinOpenCourse(course).then(next => {
+      if (!current) return;
+      setNav({ level: "course", course, via: { kind: "standalone" } });
+      setPlayback(next);
+      const lesson = next.chapters.flatMap(c => c.videos).find(v => v.video === libraryTarget.target && v.mediaUrl);
+      if (lesson) setSession({ course, video: lesson.video, at: libraryTarget.at });
+    }).catch(() => { if (current) setLoadError("Could not open the downloaded course."); });
+    return () => { current = false; };
+  }, [libraryTarget]);
 
   useEffect(() => {
     if (session) return;
@@ -171,7 +188,7 @@ export function LinkedinHistory({ historyRevision, onPlayerOpenChange }: Linkedi
 
   function onProgress(video: VideoPlayback, progress: VideoProgress) {
     setPlayback((current) => {
-      if (!current) return current;
+      if (!current || current.course !== playback?.course) return current;
       return {
         ...current,
         chapters: current.chapters.map((chapter) => ({

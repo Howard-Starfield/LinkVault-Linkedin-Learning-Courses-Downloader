@@ -3,6 +3,9 @@
 //! This module returns metadata and protocol URLs only. It must not decode or scan
 //! newspaper page files while opening the reader.
 
+mod sync;
+pub(crate) use sync::{key as reading_key, load_reading, reading_state, update_reading, Change};
+
 use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -23,8 +26,25 @@ enum ReadingProgressError {
     Validation(String),
 }
 
+pub(crate) fn require_visible(db: &Connection, job: &str) -> Result<(), String> {
+    db.query_row(
+        "SELECT 1 FROM newspaper_jobs WHERE id=?1 AND dismissed=0
+         AND status IN ('completed','partial') AND completed_count>0",
+        [job],
+        |_| Ok(()),
+    )
+    .map_err(|_| "Edition unavailable.".to_owned())
+}
+
 pub(super) fn manifest(db_path: &Path, job_id: &str) -> Result<Vec<NewspaperPage>, String> {
     let connection = crate::cache::open_runtime(db_path).map_err(|error| error.to_string())?;
+    manifest_on(&connection, job_id)
+}
+
+pub(crate) fn manifest_on(
+    connection: &Connection,
+    job_id: &str,
+) -> Result<Vec<NewspaperPage>, String> {
     let mut statement = connection
         .prepare(
             "SELECT id, job_id, page_number, section_name, source_url,
@@ -70,7 +90,7 @@ pub(super) fn manifest(db_path: &Path, job_id: &str) -> Result<Vec<NewspaperPage
         .collect())
 }
 
-pub(super) fn save_progress(
+pub(crate) fn save_progress(
     writer: &DatabaseWriter,
     job_id: &str,
     page_id: &str,
@@ -81,7 +101,7 @@ pub(super) fn save_progress(
     // Preserve validation messages while allowing the writer to classify and
     // count SQLite failures from the entire read-mark/progress transaction.
     writer
-        .execute(
+        .execute_grouped(
             DatabaseWriteContext {
                 operation: "save_newspaper_reading_progress",
                 provider: DatabaseProvider::Newspaper,
@@ -98,53 +118,62 @@ pub(super) fn save_progress(
         .map_err(|error| error.to_string())?
 }
 
+fn mark_read(
+    transaction: &Connection,
+    job_id: &str,
+    page_id: &str,
+    updated_at: i64,
+) -> Result<u32, ReadingProgressError> {
+    let page_index: u32 = transaction
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM newspaper_pages earlier
+                 WHERE earlier.job_id = p.job_id AND earlier.page_number < p.page_number)
+         FROM newspaper_pages p WHERE p.id = ?2 AND p.job_id = ?1 AND p.status = 'completed'",
+            params![job_id, page_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| {
+            ReadingProgressError::Validation(
+                "Reading progress can only be saved for a completed page in this newspaper."
+                    .to_string(),
+            )
+        })?;
+    transaction.execute(
+        "INSERT OR IGNORE INTO newspaper_read_pages (job_id, page_id, page_index, viewed_at)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![job_id, page_id, page_index, updated_at],
+    )?;
+    Ok(page_index)
+}
+
 fn save_progress_with_connection(
-    connection: &Connection,
+    transaction: &Connection,
     job_id: &str,
     page_id: &str,
     updated_at: i64,
 ) -> Result<NewspaperReadingProgress, ReadingProgressError> {
-    let page_index = canonical_page_index(connection, job_id, page_id)?;
-    let transaction = connection.unchecked_transaction()?;
-    let viewed = transaction.execute(
-        "INSERT OR IGNORE INTO newspaper_read_pages (job_id, page_id, page_index, viewed_at)
-             SELECT ?1, ?2, ?3, ?4
-             WHERE EXISTS (
-                 SELECT 1 FROM newspaper_pages
-                 WHERE id = ?2 AND job_id = ?1 AND status = 'completed'
-             )",
+    let page_index = mark_read(transaction, job_id, page_id, updated_at)?;
+    // Preserve distinct coverage even when an earlier save arrives late.
+    // Repeated flushes of the same position do not bump recency on every retry.
+    transaction.execute(
+        "INSERT INTO newspaper_reading_progress
+          (job_id, last_page_id, last_page_index, furthest_page_index, updated_at)
+         VALUES (?1, ?2, ?3, ?3, ?4)
+         ON CONFLICT(job_id) DO UPDATE SET
+            last_page_id = CASE WHEN excluded.updated_at >= updated_at
+                                THEN excluded.last_page_id ELSE last_page_id END,
+            last_page_index = CASE WHEN excluded.updated_at >= updated_at
+                                   THEN excluded.last_page_index ELSE last_page_index END,
+            furthest_page_index = MAX(furthest_page_index, excluded.furthest_page_index),
+            updated_at = MAX(updated_at, excluded.updated_at)
+         WHERE excluded.furthest_page_index > furthest_page_index
+            OR (excluded.updated_at >= updated_at
+                AND (last_page_id != excluded.last_page_id OR last_page_index != excluded.last_page_index
+                     OR excluded.updated_at >= updated_at + 60))",
         params![job_id, page_id, page_index, updated_at],
     )?;
-    let changed = transaction.execute(
-        "INSERT INTO newspaper_reading_progress (
-                job_id, last_page_id, last_page_index, furthest_page_index, updated_at
-             )
-             SELECT ?1, ?2, ?3, ?3, ?4
-             WHERE EXISTS (
-                 SELECT 1 FROM newspaper_pages
-                 WHERE id = ?2 AND job_id = ?1 AND status = 'completed'
-             )
-             ON CONFLICT(job_id) DO UPDATE SET
-                 last_page_id = excluded.last_page_id,
-                 last_page_index = excluded.last_page_index,
-                 furthest_page_index = MAX(
-                     newspaper_reading_progress.furthest_page_index,
-                     excluded.furthest_page_index
-                 ),
-                 updated_at = excluded.updated_at",
-        params![job_id, page_id, page_index, updated_at],
-    )?;
-    if changed == 0 && viewed == 0 {
-        return Err(ReadingProgressError::Validation(
-            "Reading progress can only be saved for a completed page in this newspaper."
-                .to_string(),
-        ));
-    }
-    let progress = progress_for_job(&transaction, job_id)?.ok_or_else(|| {
-        ReadingProgressError::Validation("Reading progress was not saved.".to_string())
-    })?;
-    transaction.commit()?;
-    Ok(progress)
+    progress_for_job(transaction, job_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows.into())
 }
 
 pub(super) fn list_progress(
@@ -165,24 +194,6 @@ pub(super) fn list_progress(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| error.to_string());
     result
-}
-
-fn canonical_page_index(
-    connection: &Connection,
-    job_id: &str,
-    page_id: &str,
-) -> rusqlite::Result<u32> {
-    connection.query_row(
-        "SELECT COUNT(*)
-             FROM newspaper_pages
-             WHERE job_id = ?1
-               AND page_number < (
-                   SELECT page_number FROM newspaper_pages
-                   WHERE id = ?2 AND job_id = ?1 AND status = 'completed'
-               )",
-        params![job_id, page_id],
-        |row| row.get::<_, u32>(0),
-    )
 }
 
 fn progress_for_job(

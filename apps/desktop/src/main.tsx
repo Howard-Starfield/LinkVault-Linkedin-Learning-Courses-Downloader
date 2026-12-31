@@ -1,8 +1,13 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import { Toaster } from "sonner";
-import App from "./App";
 import "./index.css";
+
+const App = React.lazy(() => import("./App"));
+const WebLibrary = React.lazy(() => import("./components/library/LibraryHome"));
+const localPreview = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname)
+  && new URLSearchParams(location.search).has("preview");
+const desktop = "__TAURI_INTERNALS__" in window || localPreview;
 
 document.addEventListener("contextmenu", (event) => {
   const target = event.target;
@@ -18,7 +23,9 @@ document.addEventListener("contextmenu", (event) => {
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
-    <App />
+    <React.Suspense fallback={null}>
+      {desktop ? <App /> : <main className="library-web"><WebLibrary/></main>}
+    </React.Suspense>
     <Toaster
       theme="dark"
       visibleToasts={5}

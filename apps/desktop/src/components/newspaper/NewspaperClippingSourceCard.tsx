@@ -1,3 +1,4 @@
+import { EditionName } from "./EditionName";
 import { AlignCenter, AlignLeft, AlignRight, ExternalLink, ImageOff, LoaderCircle, RotateCcw, X, ZoomIn } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { Button } from "../primitives";
@@ -57,7 +58,7 @@ export function NewspaperClippingSourceCard({
   const caption = (
     <figcaption>
       <div>
-        <strong>{detail.editionName}</strong>
+        <strong><EditionName name={detail.editionName}/></strong>
         <span aria-hidden="true">·</span>
         <span>{detail.publicationDate}</span>
         <span aria-hidden="true">·</span>
@@ -73,6 +74,8 @@ export function NewspaperClippingSourceCard({
           Your clipping and note are still saved.
         </p>
       )}
+      {!!detail.collections?.length && <span className="clip-labels">Collections · {detail.collections.join(", ")}</span>}
+      {!!detail.tags?.length && <span className="clip-labels">{detail.tags.map(tag => "#" + tag).join("  ")}</span>}
     </figcaption>
   );
 

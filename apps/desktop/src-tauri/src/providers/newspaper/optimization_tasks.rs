@@ -24,8 +24,9 @@ pub(super) enum FailureDisposition {
     Failed,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct ReconcileStats {
+    pub exhausted: Vec<String>,
     pub reset_leases: usize,
     pub adopted_outputs: usize,
     pub removed_parts: usize,
@@ -57,131 +58,228 @@ pub(super) fn ensure_for_job(
     job_id: &str,
     updated_at: i64,
 ) -> Result<usize> {
-    let pages = connection
-        .prepare(
-            "SELECT id, original_path, optimized_path, checksum, original_bytes, final_bytes
-             FROM newspaper_pages
-             WHERE job_id = ?1
-               AND status = 'completed'
-               AND original_path IS NOT NULL",
-        )?
-        .query_map(params![job_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, Option<i64>>(4)?,
-                row.get::<_, Option<i64>>(5)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>>>()?;
-    let mut inserted = 0;
+    // Schema backfill can already be inside the initialization transaction.
+    let prepared = prepare_for_job(connection, job_id)?;
+    let tx = connection
+        .is_autocommit()
+        .then(|| connection.unchecked_transaction())
+        .transpose()?;
+    let count = prepared
+        .apply(connection, updated_at)?
+        .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    if let Some(tx) = tx {
+        tx.commit()?;
+    }
+    Ok(count)
+}
 
-    for (page_id, source, optimized, checksum, original_bytes, final_bytes) in pages {
-        let source_path = PathBuf::from(&source);
-        let output_path = intended_output_path(&source_path);
-        let (source_size, source_modified_at) = source_identity(&source_path);
-        let desired_status = match optimized.as_deref() {
-            Some(path) if paths_equal(Path::new(path), &source_path) => "kept_original",
-            Some(_) => "succeeded",
-            None => "pending",
-        };
-        let existing = connection
-            .query_row(
-                "SELECT status, source_checksum, source_size, source_modified_at
-                 FROM newspaper_optimization_tasks WHERE page_id = ?1",
-                params![page_id],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, Option<i64>>(2)?,
-                        row.get::<_, Option<i64>>(3)?,
-                    ))
-                },
-            )
-            .optional()?;
+#[derive(PartialEq)]
+struct Page {
+    id: String,
+    source: String,
+    optimized: Option<String>,
+    checksum: Option<String>,
+    original_bytes: Option<i64>,
+    final_bytes: Option<i64>,
+    media_version: i64,
+}
 
-        if let Some((existing_status, existing_checksum, existing_size, existing_modified_at)) =
-            existing
-        {
-            let source_changed = existing_checksum != checksum
-                || existing_size != source_size
-                || existing_modified_at != source_modified_at;
-            let reset_failed = existing_status == "failed" && source_changed && optimized.is_none();
-            let terminal_page = desired_status != "pending";
-            connection.execute(
-                "UPDATE newspaper_optimization_tasks
-                 SET job_id = ?2,
-                     status = CASE
-                         WHEN ?3 = 1 THEN ?4
-                         WHEN ?5 = 1 THEN 'pending'
-                         ELSE status
-                     END,
-                     attempts = CASE WHEN ?5 = 1 THEN 0 ELSE attempts END,
-                     lease_owner = CASE WHEN ?3 = 1 OR ?5 = 1 THEN NULL ELSE lease_owner END,
-                     lease_expires_at = CASE WHEN ?3 = 1 OR ?5 = 1 THEN NULL ELSE lease_expires_at END,
-                     retry_at = CASE WHEN ?3 = 1 OR ?5 = 1 THEN NULL ELSE retry_at END,
-                     recovered = CASE WHEN ?5 = 1 THEN 0 ELSE recovered END,
-                     completed_at = CASE WHEN ?3 = 1 THEN ?6 WHEN ?5 = 1 THEN NULL ELSE completed_at END,
-                     source_path = ?7,
-                     source_size = ?8,
-                     source_modified_at = ?9,
-                     source_checksum = ?10,
-                     output_path = ?11,
-                     source_bytes = COALESCE(?12, source_bytes),
-                     output_bytes = CASE WHEN ?3 = 1 THEN COALESCE(?13, output_bytes) ELSE output_bytes END,
-                     updated_at = ?6
-                 WHERE page_id = ?1",
-                params![
-                    page_id,
-                    job_id,
-                    terminal_page,
-                    desired_status,
-                    reset_failed,
-                    updated_at,
-                    source,
-                    source_size,
-                    source_modified_at,
-                    checksum,
-                    optimized.as_deref().unwrap_or_else(|| output_path.to_str().unwrap_or(&source)),
-                    original_bytes,
-                    final_bytes,
-                ],
-            )?;
-            continue;
+fn pages_for_job(connection: &Connection, job_id: &str) -> Result<Vec<Page>> {
+    let mut statement = connection.prepare(
+        "SELECT id, original_path, optimized_path, checksum, original_bytes, final_bytes, media_version
+         FROM newspaper_pages WHERE job_id = ?1 AND status = 'completed'
+           AND original_path IS NOT NULL ORDER BY id",
+    )?;
+    let rows = statement.query_map([job_id], |row| {
+        Ok(Page {
+            id: row.get(0)?,
+            source: row.get(1)?,
+            optimized: row.get(2)?,
+            checksum: row.get(3)?,
+            original_bytes: row.get(4)?,
+            final_bytes: row.get(5)?,
+            media_version: row.get(6)?,
+        })
+    })?;
+    rows.collect()
+}
+
+pub(super) struct PreparedTasks {
+    job_id: String,
+    pages: Vec<Page>,
+    identities: Vec<(Option<i64>, Option<i64>)>,
+}
+
+// Finish the query before touching files. A slow folder must not occupy the writer.
+pub(super) fn prepare_for_job(connection: &Connection, job_id: &str) -> Result<PreparedTasks> {
+    let pages = pages_for_job(connection, job_id)?;
+    let identities = pages
+        .iter()
+        .map(|page| source_identity(Path::new(&page.source)))
+        .collect();
+    Ok(PreparedTasks {
+        job_id: job_id.to_owned(),
+        pages,
+        identities,
+    })
+}
+
+impl PreparedTasks {
+    /// Called inside one transaction. Discard stale input before touching any task.
+    pub(super) fn apply(self, connection: &Connection, updated_at: i64) -> Result<Option<usize>> {
+        if pages_for_job(connection, &self.job_id)? != self.pages {
+            return Ok(None);
         }
+        let mut inserted = 0;
+        for (page, identity) in self.pages.into_iter().zip(self.identities) {
+            inserted += usize::from(ensure_page(
+                connection,
+                &self.job_id,
+                page,
+                identity,
+                updated_at,
+            )?);
+        }
+        Ok(Some(inserted))
+    }
+}
 
+fn ensure_page(
+    connection: &Connection,
+    job_id: &str,
+    page: Page,
+    (source_size, source_modified_at): (Option<i64>, Option<i64>),
+    updated_at: i64,
+) -> Result<bool> {
+    let Page {
+        id: page_id,
+        source,
+        optimized,
+        checksum,
+        original_bytes,
+        final_bytes,
+        ..
+    } = page;
+    let source_path = Path::new(&source);
+    let output_path = intended_output_path(source_path);
+    let desired_status = match optimized.as_deref() {
+        Some(path) if paths_equal(Path::new(path), source_path) => "kept_original",
+        Some(_) => "succeeded",
+        None => "pending",
+    };
+    let existing = connection
+        .query_row(
+            "SELECT status, source_checksum, source_size, source_modified_at
+             FROM newspaper_optimization_tasks WHERE page_id = ?1",
+            params![page_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    if let Some((existing_status, existing_checksum, existing_size, existing_modified_at)) =
+        existing
+    {
+        let source_changed = existing_checksum != checksum
+            || existing_size != source_size
+            || existing_modified_at != source_modified_at;
+        let reset_failed = existing_status == "failed" && source_changed && optimized.is_none();
+        let terminal_page = desired_status != "pending";
         connection.execute(
-            "INSERT INTO newspaper_optimization_tasks
-             (page_id, job_id, status, attempts, source_path, source_size,
-              source_modified_at, source_checksum, output_path, source_bytes,
-              output_bytes, completed_at, updated_at)
-             VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-                     CASE WHEN ?3 IN ('succeeded', 'kept_original') THEN ?11 END, ?11)",
+            "UPDATE newspaper_optimization_tasks
+             SET job_id = ?2,
+                 status = CASE
+                     WHEN ?3 = 1 THEN ?4
+                     WHEN ?5 = 1 THEN 'pending'
+                     ELSE status
+                 END,
+                 attempts = CASE WHEN ?5 = 1 THEN 0 ELSE attempts END,
+                 lease_owner = CASE WHEN ?3 = 1 OR ?5 = 1 THEN NULL ELSE lease_owner END,
+                 lease_expires_at = CASE WHEN ?3 = 1 OR ?5 = 1 THEN NULL ELSE lease_expires_at END,
+                 retry_at = CASE WHEN ?3 = 1 OR ?5 = 1 THEN NULL ELSE retry_at END,
+                 recovered = CASE WHEN ?5 = 1 THEN 0 ELSE recovered END,
+                 completed_at = CASE WHEN ?3 = 1 THEN ?6 WHEN ?5 = 1 THEN NULL ELSE completed_at END,
+                 source_path = ?7,
+                 source_size = ?8,
+                 source_modified_at = ?9,
+                 source_checksum = ?10,
+                 output_path = ?11,
+                 source_bytes = COALESCE(?12, source_bytes),
+                 output_bytes = CASE WHEN ?3 = 1 THEN COALESCE(?13, output_bytes) ELSE output_bytes END,
+                 updated_at = ?6
+             WHERE page_id = ?1 AND status != 'running'
+               AND (job_id IS NOT ?2 OR source_path IS NOT ?7 OR source_size IS NOT ?8
+                    OR source_modified_at IS NOT ?9 OR source_checksum IS NOT ?10
+                    OR output_path IS NOT ?11 OR (?12 IS NOT NULL AND source_bytes IS NOT ?12)
+                    OR ?5 OR (?3 AND (status IS NOT ?4 OR completed_at IS NULL
+                        OR lease_owner IS NOT NULL OR lease_expires_at IS NOT NULL
+                        OR retry_at IS NOT NULL OR (?13 IS NOT NULL AND output_bytes IS NOT ?13))))",
             params![
                 page_id,
                 job_id,
+                terminal_page,
                 desired_status,
+                reset_failed,
+                updated_at,
                 source,
                 source_size,
                 source_modified_at,
                 checksum,
-                optimized
-                    .as_deref()
-                    .unwrap_or_else(|| output_path.to_str().unwrap_or(&source)),
+                optimized.as_deref().unwrap_or_else(|| output_path.to_str().unwrap_or(&source)),
                 original_bytes,
                 final_bytes,
-                updated_at,
             ],
         )?;
-        inserted += 1;
+        return Ok(false);
     }
-    Ok(inserted)
+
+    connection.execute(
+        "INSERT INTO newspaper_optimization_tasks
+         (page_id, job_id, status, attempts, source_path, source_size,
+          source_modified_at, source_checksum, output_path, source_bytes,
+          output_bytes, completed_at, updated_at)
+         VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+                 CASE WHEN ?3 IN ('succeeded', 'kept_original') THEN ?11 END, ?11)",
+        params![
+            page_id,
+            job_id,
+            desired_status,
+            source,
+            source_size,
+            source_modified_at,
+            checksum,
+            optimized
+                .as_deref()
+                .unwrap_or_else(|| output_path.to_str().unwrap_or(&source)),
+            original_bytes,
+            final_bytes,
+            updated_at,
+        ],
+    )?;
+    Ok(true)
 }
 
 pub(super) fn reconcile(connection: &Connection, updated_at: i64) -> Result<ReconcileStats> {
+    // Startup recovery runs before the application writer starts.
+    let stats = reconcile_files(connection, updated_at, None)?;
+    for page_id in &stats.exhausted {
+        finish_interrupted(connection, page_id, updated_at)?;
+    }
+    Ok(stats)
+}
+
+// Runtime recovery must leave other editions eligible for their own finalization.
+pub(super) fn reconcile_files(
+    connection: &Connection,
+    updated_at: i64,
+    job_id: Option<&str>,
+) -> Result<ReconcileStats> {
     let reset_leases = connection.execute(
         "UPDATE newspaper_optimization_tasks
          SET status = 'pending', lease_owner = NULL, lease_expires_at = NULL,
@@ -193,8 +291,8 @@ pub(super) fn reconcile(connection: &Connection, updated_at: i64) -> Result<Reco
              END,
              error_kind = 'interrupted', updated_at = ?1
          WHERE status = 'running'
-           AND COALESCE(lease_expires_at, 0) <= ?1",
-        params![updated_at],
+           AND COALESCE(lease_expires_at, 0) <= ?1 AND (?2 IS NULL OR job_id = ?2)",
+        params![updated_at, job_id],
     )?;
     let mut stats = ReconcileStats {
         reset_leases,
@@ -206,15 +304,14 @@ pub(super) fn reconcile(connection: &Connection, updated_at: i64) -> Result<Reco
             "SELECT t.page_id, t.status, t.source_path, t.output_path,
                     t.source_size, t.source_modified_at,
                     p.optimized_path, p.original_bytes,
-                    b.keep_original_jpg
+                    b.keep_original_jpg, t.attempts
              FROM newspaper_optimization_tasks t
              JOIN newspaper_pages p ON p.id = t.page_id
              JOIN newspaper_jobs j ON j.id = t.job_id
              JOIN newspaper_batches b ON b.id = j.batch_id
-             WHERE t.status IN ('pending', 'succeeded')
-                OR (t.status = 'running' AND COALESCE(t.lease_expires_at, 0) <= ?1)",
+             WHERE t.status IN ('pending', 'succeeded') AND (?1 IS NULL OR t.job_id = ?1)",
         )?
-        .query_map(params![updated_at], |row| {
+        .query_map([job_id], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -225,6 +322,7 @@ pub(super) fn reconcile(connection: &Connection, updated_at: i64) -> Result<Reco
                 row.get::<_, Option<String>>(6)?,
                 row.get::<_, Option<i64>>(7)?,
                 row.get::<_, bool>(8)?,
+                row.get::<_, u32>(9)?,
             ))
         })?
         .collect::<Result<Vec<_>>>()?;
@@ -239,6 +337,7 @@ pub(super) fn reconcile(connection: &Connection, updated_at: i64) -> Result<Reco
         committed_output,
         original_bytes,
         keep_original,
+        attempts,
     ) in tasks
     {
         let source_path = PathBuf::from(&source);
@@ -311,6 +410,8 @@ pub(super) fn reconcile(connection: &Connection, updated_at: i64) -> Result<Reco
                 )? {
                     stats.removed_originals += 1;
                 }
+            } else if attempts >= MAX_ATTEMPTS {
+                stats.exhausted.push(page_id);
             }
         } else if status == "succeeded"
             && cleanup_original(
@@ -479,13 +580,57 @@ pub(super) fn complete_failure(
 
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     verify_task_owner(&transaction, task)?;
+    record_failure(
+        &transaction,
+        &task.page_id,
+        message,
+        error_kind,
+        elapsed_ms,
+        updated_at,
+    )?;
+    transaction.commit()?;
+    Ok(FailureDisposition::Failed)
+}
+
+pub(super) fn finish_interrupted(connection: &Connection, page_id: &str, now: i64) -> Result<()> {
+    let tx = Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
+    // Recheck after the filesystem scan. An active lease or a committed output wins.
+    let exhausted: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM newspaper_optimization_tasks t
+         JOIN newspaper_pages p ON p.id = t.page_id
+         WHERE t.page_id = ?1 AND t.status = 'pending' AND t.attempts >= ?2
+           AND p.status = 'completed' AND p.optimized_path IS NULL)",
+        params![page_id, MAX_ATTEMPTS],
+        |row| row.get(0),
+    )?;
+    if exhausted {
+        record_failure(
+            &tx,
+            page_id,
+            "Final optimization attempt was interrupted. Kept the original image.",
+            "interrupted",
+            0,
+            now,
+        )?;
+    }
+    tx.commit()
+}
+
+fn record_failure(
+    transaction: &Transaction<'_>,
+    page_id: &str,
+    message: &str,
+    error_kind: &str,
+    elapsed_ms: u64,
+    updated_at: i64,
+) -> Result<()> {
     transaction.execute(
         "UPDATE newspaper_pages
          SET optimized_path = original_path,
              final_bytes = COALESCE(original_bytes, final_bytes),
              error = ?2, updated_at = ?3
          WHERE id = ?1",
-        params![task.page_id, message, updated_at],
+        params![page_id, message, updated_at],
     )?;
     transaction.execute(
         "UPDATE newspaper_optimization_tasks
@@ -494,10 +639,9 @@ pub(super) fn complete_failure(
              completed_at = ?3, last_error = ?4, error_kind = ?5,
              updated_at = ?3
          WHERE page_id = ?1",
-        params![task.page_id, elapsed_ms, updated_at, message, error_kind],
+        params![page_id, elapsed_ms, updated_at, message, error_kind],
     )?;
-    transaction.commit()?;
-    Ok(FailureDisposition::Failed)
+    Ok(())
 }
 
 pub(super) fn cleanup_completed_source(
@@ -612,7 +756,7 @@ fn cleanup_original(
     if keep_original
         || paths_equal(source_path, output_path)
         || !source_path.exists()
-        || !output_path.is_file()
+        || !verified_replacement(source_path, output_path)
     {
         return Ok(false);
     }
@@ -644,18 +788,37 @@ fn valid_orphan_output(
     if expected_source_modified_at.is_some() && source_modified_at != expected_source_modified_at {
         return false;
     }
-    let Ok(source_dimensions) = image::image_dimensions(source_path) else {
-        return false;
-    };
-    let Ok(output_dimensions) = image::image_dimensions(output_path) else {
-        return false;
-    };
+
     let Ok(output_size) = std::fs::metadata(output_path).map(|value| value.len() as i64) else {
         return false;
     };
-    source_dimensions == output_dimensions
-        && output_size > 0
+    output_size > 0
         && source_size.is_some_and(|value| output_size < value)
+        && verified_replacement(source_path, output_path)
+}
+
+// A header alone can survive an interrupted write. Decode the actual WebP
+// and flush it before recovery or repair can discard the only good source.
+pub(super) fn verified_replacement(source: &Path, output: &Path) -> bool {
+    if !std::fs::symlink_metadata(output)
+        .is_ok_and(|meta| meta.is_file() && !super::clipping_assets::is_symlink_or_reparse(&meta))
+    {
+        return false;
+    }
+    let Ok(dimensions) = image::image_dimensions(source) else {
+        return false;
+    };
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(output)
+    else {
+        return false;
+    };
+    let Ok(image) = image::load(std::io::BufReader::new(&file), image::ImageFormat::WebP) else {
+        return false;
+    };
+    (image.width(), image.height()) == dimensions && file.sync_all().is_ok()
 }
 
 fn source_identity(path: &Path) -> (Option<i64>, Option<i64>) {
@@ -768,6 +931,57 @@ mod tests {
     }
 
     #[test]
+    fn persistence_gate_preparation_skips_unchanged_and_leased_tasks() {
+        let fixture = fixture(true);
+        let db = &fixture.connection;
+        let assert_unchanged = || {
+            let before = db.total_changes();
+            assert_eq!(ensure_for_job(db, "job", 2).unwrap(), 0);
+            assert_eq!(db.total_changes(), before);
+        };
+        assert_unchanged();
+        let prepared = prepare_for_job(db, "job").unwrap();
+        db.execute(
+            "UPDATE newspaper_pages SET media_version = media_version + 1",
+            [],
+        )
+        .unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        assert_eq!(prepared.apply(&tx, 2).unwrap(), None);
+        tx.rollback().unwrap();
+
+        db.execute_batch(
+            "UPDATE newspaper_optimization_tasks SET status = 'running', lease_owner = 'worker',
+                 lease_expires_at = 100, attempts = 2;
+             UPDATE newspaper_pages SET checksum = 'replacement';",
+        )
+        .unwrap();
+        assert_unchanged();
+        db.execute(
+            "UPDATE newspaper_optimization_tasks SET status = 'failed'",
+            [],
+        )
+        .unwrap();
+        ensure_for_job(db, "job", 3).unwrap();
+        let reset: bool = db
+            .query_row(
+                "SELECT status = 'pending' AND attempts = 0 AND source_checksum = 'replacement'
+             AND lease_owner IS NULL FROM newspaper_optimization_tasks",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(reset);
+        db.execute(
+            "UPDATE newspaper_pages SET optimized_path = original_path",
+            [],
+        )
+        .unwrap();
+        ensure_for_job(db, "job", 4).unwrap();
+        assert_unchanged();
+    }
+
+    #[test]
     fn expired_lease_returns_to_pending_and_stale_part_is_removed() {
         let fixture = fixture(true);
         let part = part_path(&fixture.output);
@@ -833,6 +1047,70 @@ mod tests {
     }
 
     #[test]
+    fn persistence_gate_interrupted_final_attempt_keeps_original_on_failure_and_replay() {
+        let fixture = fixture(false);
+        let db = &fixture.connection;
+        db.execute(
+            "UPDATE newspaper_optimization_tasks SET status = 'running', lease_owner = 'crashed',
+            lease_expires_at = 5, attempts = ?1",
+            [MAX_ATTEMPTS],
+        )
+        .unwrap();
+        std::fs::write(part_path(&fixture.output), b"torn write").unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_fallback BEFORE UPDATE OF optimized_path ON newspaper_pages
+            BEGIN SELECT RAISE(ABORT, 'power loss'); END;",
+        )
+        .unwrap();
+        reconcile_files(db, 10, Some("different-edition")).unwrap();
+        assert!(part_path(&fixture.output).exists());
+        assert!(reconcile(db, 10).is_err());
+        assert!(fixture.source.is_file());
+        assert!(!part_path(&fixture.output).exists());
+        assert_eq!(
+            db.query_row(
+                "SELECT status FROM newspaper_optimization_tasks",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            "pending"
+        );
+        db.execute_batch("DROP TRIGGER reject_fallback").unwrap();
+        crate::newspaper::storage::reconcile_after_restart(db, 11).unwrap();
+        reconcile(db, 12).unwrap();
+        let fallback: bool = db.query_row("SELECT t.status = 'failed' AND t.attempts = ?1
+            AND p.optimized_path = p.original_path AND j.status = 'completed' AND t.completed_at = 11
+            FROM newspaper_optimization_tasks t JOIN newspaper_pages p ON p.id = t.page_id
+            JOIN newspaper_jobs j ON j.id = p.job_id", [MAX_ATTEMPTS], |row| row.get(0)).unwrap();
+        assert!(fallback);
+        assert!(fixture.source.is_file());
+    }
+
+    #[test]
+    fn persistence_gate_restart_never_deletes_original_for_damaged_webp() {
+        let mut fixture = fixture(false);
+        let task = claim_next(&mut fixture.connection, "job", "worker", 10)
+            .unwrap()
+            .unwrap();
+        let bytes = crate::newspaper::clipping_assets::encode_test_webp(480, 640);
+        std::fs::write(&fixture.output, &bytes).unwrap();
+        complete_replaced(
+            &mut fixture.connection,
+            &task,
+            &fixture.output,
+            bytes.len() as u64,
+            5,
+            11,
+        )
+        .unwrap();
+        std::fs::write(&fixture.output, vec![0; bytes.len()]).unwrap();
+        let stats = reconcile(&fixture.connection, 12).unwrap();
+        assert!(fixture.source.is_file());
+        assert_eq!(stats.removed_originals, 0);
+    }
+
+    #[test]
     fn valid_output_left_before_database_commit_is_adopted() {
         let fixture = fixture(false);
         let outcome = crate::newspaper::optimizer::optimize_page(&fixture.source, 25).unwrap();
@@ -845,9 +1123,9 @@ mod tests {
             .execute(
                 "UPDATE newspaper_optimization_tasks
                  SET status = 'running', lease_owner = 'crashed-worker',
-                     lease_expires_at = 5
+                     attempts = ?1, lease_expires_at = 5
                  WHERE page_id = 'page'",
-                [],
+                [MAX_ATTEMPTS],
             )
             .unwrap();
 

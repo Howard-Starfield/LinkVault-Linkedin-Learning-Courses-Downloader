@@ -12,7 +12,7 @@ use std::sync::{
     mpsc, Arc, Mutex,
 };
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 const WRITER_RUNNING: u8 = 0;
@@ -22,14 +22,19 @@ const WRITER_CLOSED: u8 = 2;
 type ErasedWriteResult = Result<Box<dyn Any + Send>, DatabaseWriteError>;
 type WriteTask = Box<dyn FnOnce(&mut Connection) -> ErasedWriteResult + Send>;
 
+type SqlTask = Box<dyn FnOnce(&Connection) -> ErasedWriteResult + Send>;
+type Reply = (DatabaseWriteContext, mpsc::SyncSender<ErasedWriteResult>);
+
 enum WriterMessage {
-    Execute {
-        context: DatabaseWriteContext,
-        task: WriteTask,
-        response: mpsc::SyncSender<ErasedWriteResult>,
-    },
+    Execute(WriteTask, Reply),
+    Grouped(SqlTask, Reply),
     Shutdown,
 }
+
+// Bound both the number of requests sharing a commit and the time an idle
+// producer can spend collecting neighbours. Never wait with a transaction open.
+const MAX_GROUP: usize = 8;
+const GROUP_WINDOW: Duration = Duration::from_millis(1);
 
 #[derive(Clone, Debug)]
 pub struct DatabaseWriteContext {
@@ -40,6 +45,8 @@ pub struct DatabaseWriteContext {
 
 #[derive(Debug, Error)]
 pub enum DatabaseWriteError {
+    #[error("{0}")]
+    Rejected(String),
     #[error("WRITER_CLOSED")]
     Closed,
     #[error("WRITER_TASK_PANICKED")]
@@ -48,16 +55,20 @@ pub enum DatabaseWriteError {
     WriterUnavailable,
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
+    #[error("Database transaction failed: {0}")]
+    Transaction(Arc<rusqlite::Error>),
 }
 
 impl DatabaseWriteError {
     fn diagnostic_class(&self) -> DatabaseErrorClass {
         match self {
+            Self::Rejected(_) => DatabaseErrorClass::Rejected,
             Self::Closed => DatabaseErrorClass::Closed,
             Self::TaskPanicked => DatabaseErrorClass::TaskPanicked,
             Self::WriterUnavailable => DatabaseErrorClass::WriterUnavailable,
             Self::Sqlite(error) if is_busy_error(error) => DatabaseErrorClass::Busy,
-            Self::Sqlite(_) => DatabaseErrorClass::Sqlite,
+            Self::Transaction(error) if is_busy_error(error) => DatabaseErrorClass::Busy,
+            Self::Sqlite(_) | Self::Transaction(_) => DatabaseErrorClass::Sqlite,
         }
     }
 }
@@ -69,6 +80,7 @@ pub struct DatabaseWriterStats {
     pub completed: usize,
     pub failed: usize,
     pub max_queue_depth: usize,
+    pub group_commits: usize,
 }
 
 #[derive(Default)]
@@ -78,6 +90,7 @@ struct WriterCounters {
     failed: AtomicUsize,
     queued: AtomicUsize,
     max_queue_depth: AtomicUsize,
+    group_commits: AtomicUsize,
 }
 
 struct DatabaseWriterInner {
@@ -126,14 +139,35 @@ impl DatabaseWriter {
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> Result<T, DatabaseWriteError> + Send + 'static,
     {
+        let task: WriteTask = Box::new(move |db| task(db).map(erase));
+        self.submit(context, |reply| WriterMessage::Execute(task, reply))
+    }
+
+    /// Short SQL-only operations may share a durable commit. Each runs once,
+    /// in FIFO order, inside its own savepoint. Use execute for operations
+    /// that control their own transactions or perform external side effects.
+    pub fn execute_grouped<T, F>(
+        &self,
+        context: DatabaseWriteContext,
+        task: F,
+    ) -> Result<T, DatabaseWriteError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T, DatabaseWriteError> + Send + 'static,
+    {
+        let task: SqlTask = Box::new(move |db| task(db).map(erase));
+        self.submit(context, |reply| WriterMessage::Grouped(task, reply))
+    }
+
+    fn submit<T: Send + 'static>(
+        &self,
+        context: DatabaseWriteContext,
+        message: impl FnOnce(Reply) -> WriterMessage,
+    ) -> Result<T, DatabaseWriteError> {
         if self.inner.state.load(Ordering::SeqCst) != WRITER_RUNNING {
             return Err(DatabaseWriteError::Closed);
         }
-
         let (response, result) = mpsc::sync_channel(1);
-        let erased_task: WriteTask = Box::new(move |connection| {
-            task(connection).map(|value| Box::new(value) as Box<dyn Any + Send>)
-        });
 
         {
             let sender = self
@@ -150,11 +184,7 @@ impl DatabaseWriter {
             if sender
                 .as_ref()
                 .ok_or(DatabaseWriteError::Closed)?
-                .send(WriterMessage::Execute {
-                    context,
-                    task: erased_task,
-                    response,
-                })
+                .send(message((context, response)))
                 .is_err()
             {
                 self.inner.counters.queued.fetch_sub(1, Ordering::SeqCst);
@@ -179,6 +209,7 @@ impl DatabaseWriter {
             completed: self.inner.counters.completed.load(Ordering::SeqCst),
             failed: self.inner.counters.failed.load(Ordering::SeqCst),
             max_queue_depth: self.inner.counters.max_queue_depth.load(Ordering::SeqCst),
+            group_commits: self.inner.counters.group_commits.load(Ordering::SeqCst),
         }
     }
 
@@ -218,55 +249,123 @@ impl DatabaseWriter {
     }
 }
 
+fn erase<T: Send + 'static>(value: T) -> Box<dyn Any + Send> {
+    Box::new(value)
+}
+
+fn run_task(task: impl FnOnce() -> ErasedWriteResult) -> ErasedWriteResult {
+    catch_unwind(AssertUnwindSafe(task)).unwrap_or(Err(DatabaseWriteError::TaskPanicked))
+}
+
+fn commit_group(
+    db: &mut Connection,
+    tasks: Vec<SqlTask>,
+) -> rusqlite::Result<Vec<ErasedWriteResult>> {
+    let mut tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut results = Vec::with_capacity(tasks.len());
+    for task in tasks {
+        let point = tx.savepoint()?;
+        let result = run_task(|| task(&point));
+        if result.is_ok() {
+            point.commit()?;
+        } else {
+            // Explicitly check rollback and release. A broken savepoint
+            // invalidates the whole transaction, including prior successes.
+            point.finish()?;
+        }
+        results.push(result);
+    }
+    tx.commit()?;
+    Ok(results)
+}
+
 fn run_writer(
     mut connection: Connection,
     receiver: mpsc::Receiver<WriterMessage>,
     diagnostics: DatabaseDiagnostics,
     inner: &DatabaseWriterInner,
 ) {
-    while let Ok(message) = receiver.recv() {
+    let mut pending = None;
+    while let Some(message) = pending.take().or_else(|| receiver.recv().ok()) {
+        let started = Instant::now();
+        let complete = |(context, response): Reply, outcome: ErasedWriteResult, queue_depth| {
+            let (diagnostic_outcome, error_class) = match &outcome {
+                Ok(_) => {
+                    inner.counters.completed.fetch_add(1, Ordering::SeqCst);
+                    (DatabaseDiagnosticOutcome::Ok, None)
+                }
+                Err(error) => {
+                    inner.counters.failed.fetch_add(1, Ordering::SeqCst);
+                    (
+                        DatabaseDiagnosticOutcome::Error,
+                        Some(error.diagnostic_class()),
+                    )
+                }
+            };
+            diagnostics.record(DatabaseDiagnosticInput {
+                kind: if error_class == Some(DatabaseErrorClass::Busy) {
+                    DatabaseDiagnosticKind::Contention
+                } else {
+                    DatabaseDiagnosticKind::WriterRequest
+                },
+                operation: context.operation,
+                provider: context.provider,
+                workflow_id: context.workflow_id,
+                elapsed: started.elapsed(),
+                queue_depth,
+                outcome: diagnostic_outcome,
+                error_class,
+            });
+            let _ = response.send(outcome);
+        };
+        let dequeue = |count| {
+            inner
+                .counters
+                .queued
+                .fetch_sub(count, Ordering::SeqCst)
+                .saturating_sub(count)
+        };
         match message {
-            WriterMessage::Execute {
-                context,
-                task,
-                response,
-            } => {
-                let queue_depth = inner
-                    .counters
-                    .queued
-                    .fetch_sub(1, Ordering::SeqCst)
-                    .saturating_sub(1);
-                let started = Instant::now();
-                let outcome = catch_unwind(AssertUnwindSafe(|| task(&mut connection)))
-                    .unwrap_or(Err(DatabaseWriteError::TaskPanicked));
-                let (diagnostic_outcome, error_class) = match &outcome {
-                    Ok(_) => {
-                        inner.counters.completed.fetch_add(1, Ordering::SeqCst);
-                        (DatabaseDiagnosticOutcome::Ok, None)
+            WriterMessage::Execute(task, reply) => {
+                let depth = dequeue(1);
+                complete(reply, run_task(|| task(&mut connection)), depth);
+            }
+            WriterMessage::Grouped(task, reply) => {
+                let mut tasks = vec![task];
+                let mut replies = vec![reply];
+                while tasks.len() < MAX_GROUP {
+                    let wait = GROUP_WINDOW.saturating_sub(started.elapsed());
+                    match receiver.recv_timeout(wait) {
+                        Ok(WriterMessage::Grouped(task, reply)) => {
+                            tasks.push(task);
+                            replies.push(reply);
+                        }
+                        Ok(barrier) => {
+                            pending = Some(barrier);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let depth = dequeue(tasks.len());
+                match commit_group(&mut connection, tasks) {
+                    Ok(results) => {
+                        inner.counters.group_commits.fetch_add(1, Ordering::SeqCst);
+                        for (reply, result) in replies.into_iter().zip(results) {
+                            complete(reply, result, depth);
+                        }
                     }
                     Err(error) => {
-                        inner.counters.failed.fetch_add(1, Ordering::SeqCst);
-                        (
-                            DatabaseDiagnosticOutcome::Error,
-                            Some(error.diagnostic_class()),
-                        )
+                        let error = Arc::new(error);
+                        for reply in replies {
+                            complete(
+                                reply,
+                                Err(DatabaseWriteError::Transaction(Arc::clone(&error))),
+                                depth,
+                            );
+                        }
                     }
-                };
-                diagnostics.record(DatabaseDiagnosticInput {
-                    kind: if error_class == Some(DatabaseErrorClass::Busy) {
-                        DatabaseDiagnosticKind::Contention
-                    } else {
-                        DatabaseDiagnosticKind::WriterRequest
-                    },
-                    operation: context.operation,
-                    provider: context.provider,
-                    workflow_id: context.workflow_id,
-                    elapsed: started.elapsed(),
-                    queue_depth,
-                    outcome: diagnostic_outcome,
-                    error_class,
-                });
-                let _ = response.send(outcome);
+                }
             }
             WriterMessage::Shutdown => {
                 diagnostics.record(DatabaseDiagnosticInput {
@@ -353,6 +452,98 @@ mod tests {
         let diagnostics = DatabaseDiagnostics::default();
         let writer = DatabaseWriter::start(db_path.clone(), diagnostics.clone()).unwrap();
         (directory, db_path, diagnostics, writer)
+    }
+
+    #[test]
+    fn persistence_gate_grouped_sql_isolates_errors_and_panics_in_order() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE marks(n INTEGER PRIMARY KEY)")
+            .unwrap();
+        let results = commit_group(
+            &mut db,
+            vec![
+                Box::new(|db| {
+                    db.execute("INSERT INTO marks VALUES(1)", [])?;
+                    Ok(erase(()))
+                }),
+                Box::new(|db| {
+                    db.execute("INSERT INTO marks VALUES(2)", [])?;
+                    db.execute("INSERT INTO marks VALUES(1)", [])?;
+                    Ok(erase(()))
+                }),
+                Box::new(|db| {
+                    db.execute("INSERT INTO marks VALUES(3)", [])?;
+                    panic!("synthetic grouped panic")
+                }),
+                Box::new(|db| {
+                    // A later request sees only the successful earlier change.
+                    let sum: i64 = db.query_row("SELECT sum(n) FROM marks", [], |r| r.get(0))?;
+                    db.execute("INSERT INTO marks VALUES(4)", [])?;
+                    Ok(erase(sum))
+                }),
+            ],
+        )
+        .unwrap();
+        assert!(results[0].is_ok());
+        assert!(matches!(results[1], Err(DatabaseWriteError::Sqlite(_))));
+        assert!(matches!(results[2], Err(DatabaseWriteError::TaskPanicked)));
+        assert_eq!(results[3].as_ref().unwrap().downcast_ref::<i64>(), Some(&1));
+        let sum: i64 = db
+            .query_row("SELECT sum(n) FROM marks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sum, 5);
+    }
+
+    #[test]
+    fn persistence_gate_failed_group_commit_rejects_every_ack_and_drains_on_shutdown() {
+        let (_dir, path, _, writer) = initialized_writer();
+        // Queue both submissions before releasing the writer. No dependency
+        // on thread scheduling within the short collection window.
+        let (ready, wait) = mpsc::channel();
+        let (release, held) = mpsc::channel();
+        let setup = writer.clone();
+        let barrier = thread::spawn(move || {
+            setup.execute(writer_context("prepare_deferred_constraint"), move |db| {
+                db.execute_batch("CREATE TABLE parent(id INTEGER PRIMARY KEY);
+                  CREATE TABLE child(id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);
+                  INSERT INTO parent VALUES(1);")?;
+                ready.send(()).unwrap();
+                held.recv_timeout(Duration::from_secs(10)).unwrap();
+                Ok(())
+            })
+        });
+        wait.recv().unwrap();
+        let requests = [1, 2].map(|id| {
+            let producer = writer.clone();
+            thread::spawn(move || {
+                producer.execute_grouped(writer_context("deferred_insert"), move |db| {
+                    db.execute("INSERT INTO child VALUES(?1)", [id])?;
+                    Ok(id)
+                })
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while writer.stats().accepted < 3 && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert_eq!(writer.stats().accepted, 3);
+        release.send(()).unwrap();
+        writer.shutdown().unwrap();
+        barrier.join().unwrap().unwrap();
+        for request in requests {
+            assert!(matches!(
+                request.join().unwrap(),
+                Err(DatabaseWriteError::Transaction(_))
+            ));
+        }
+        assert_eq!(writer.stats().failed, 2);
+        assert_eq!(writer.stats().completed, 1);
+        assert_eq!(writer.stats().group_commits, 0);
+        let rows: i64 = open_runtime(&path)
+            .unwrap()
+            .query_row("SELECT count(*) FROM child", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
     }
 
     #[test]
@@ -506,7 +697,7 @@ mod tests {
             producers.push(thread::spawn(move || {
                 for sequence in 0..100 {
                     producer_writer
-                        .execute(
+                        .execute_grouped(
                             writer_context("release_contention_probe"),
                             move |connection| {
                                 connection.execute(
@@ -558,11 +749,10 @@ mod tests {
         writer.shutdown().unwrap();
 
         assert_eq!(snapshot_rows, 800);
+        assert_eq!(contention_stats.accepted, 800);
         assert_eq!(contention_stats.completed, 800);
+        assert!((100..800).contains(&contention_stats.group_commits));
         assert_eq!(contention_stats.failed, 0);
-        assert!(contention_elapsed < Duration::from_secs(10));
-        assert!(snapshot_elapsed < Duration::from_secs(10));
-
         let report = serde_json::json!({
             "schemaVersion": 1,
             "profile": "release",
@@ -574,11 +764,14 @@ mod tests {
             "contentionElapsedMs": contention_elapsed.as_millis(),
             "writesPerSecond": 800_000_u128 / contention_elapsed.as_millis().max(1),
             "maxQueueDepth": contention_stats.max_queue_depth,
+            "groupCommits": contention_stats.group_commits,
             "snapshotRows": snapshot_rows,
             "snapshotReadElapsedMs": snapshot_elapsed.as_millis(),
             "retainedDiagnosticEvents": diagnostics.snapshot().len(),
         });
         println!("LINKVAULT_PERSISTENCE_BASELINE={report}");
+        assert!(contention_elapsed < Duration::from_secs(10));
+        assert!(snapshot_elapsed < Duration::from_secs(10));
     }
 
     #[test]

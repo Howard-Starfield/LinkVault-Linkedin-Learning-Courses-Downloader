@@ -34,7 +34,7 @@ impl NewspaperSupervisor {
     }
 }
 
-pub(super) fn invalidate_activity(app: &tauri::AppHandle) {
+pub(super) fn invalidate_activity<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     let state = app.state::<NewspaperState>();
     let revision = state.invalidate_progress();
     let _ = app.emit(
@@ -43,7 +43,7 @@ pub(super) fn invalidate_activity(app: &tauri::AppHandle) {
     );
 }
 
-pub(super) fn rearm_if_idle(app: &tauri::AppHandle) {
+pub(super) fn rearm_if_idle<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     let state = app.state::<NewspaperState>();
     if !state.download_running.load(Ordering::SeqCst)
         && !state.optimization_running.load(Ordering::SeqCst)
@@ -201,8 +201,8 @@ pub(super) fn optimization_deadline(
            AND j.paused = 0 AND j.dismissed = 0 AND b.optimize_images = 1
            AND b.status NOT IN ('paused', 'cancelled') AND p.status = 'completed'
            AND p.original_path IS NOT NULL AND p.optimized_path IS NULL
-           AND (t.page_id IS NULL OR t.attempts < ?2)",
-        rusqlite::params![now, super::optimization_tasks::MAX_ATTEMPTS],
+           AND (t.page_id IS NULL OR t.status IN ('pending', 'running'))",
+        [now],
         |row| row.get(0),
     )
 }
@@ -212,7 +212,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn optimization_deadline_sleeps_for_retries_and_ignores_paused_or_exhausted_work() {
+    fn optimization_deadline_sleeps_for_retries_and_wakes_for_final_lease_expiry() {
         let connection = Connection::open_in_memory().unwrap();
         connection.execute_batch("CREATE TABLE newspaper_batches(id TEXT, status TEXT, optimize_images INTEGER);
             CREATE TABLE newspaper_jobs(id TEXT, batch_id TEXT, status TEXT, paused INTEGER, dismissed INTEGER);
@@ -252,6 +252,13 @@ mod tests {
         assert_eq!(optimization_deadline(&connection, 100).unwrap(), Some(500));
         connection
             .execute("UPDATE newspaper_optimization_tasks SET attempts=3", [])
+            .unwrap();
+        assert_eq!(optimization_deadline(&connection, 100).unwrap(), Some(500));
+        connection
+            .execute(
+                "UPDATE newspaper_optimization_tasks SET status='failed'",
+                [],
+            )
             .unwrap();
         assert_eq!(optimization_deadline(&connection, 100).unwrap(), None);
     }

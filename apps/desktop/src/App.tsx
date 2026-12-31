@@ -1,7 +1,7 @@
 import { lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { syncWindowAppearance, type AppView } from "./lib/window-appearance";
 import { open } from "@tauri-apps/plugin-dialog";
 import { toast } from "sonner";
 import {
@@ -14,6 +14,7 @@ import {
   Folder,
   FolderOpen,
   History,
+  House,
   LayoutGrid,
   List,
   Moon,
@@ -32,6 +33,8 @@ import {
 } from "lucide-react";
 import { IconBrandLinkedin, IconCertificate, IconMovie } from "@tabler/icons-react";
 import liAtCookieGuide from "./assets/guide.png";
+import type { Item as LibraryItem } from "./components/library/home-api";
+const LibraryHome = lazy(() => import("./components/library/LibraryHome"));
 import {
   Button,
   Checkbox,
@@ -43,6 +46,7 @@ import {
   Field,
   IconButton,
   Input,
+  LibraryBrand,
   Panel,
   Popover,
   Progress,
@@ -189,6 +193,7 @@ const SIDEBAR_MAX_WIDTH = 320;
 const SIDEBAR_DEFAULT_WIDTH = 220;
 const SIDEBAR_WIDTH_STORAGE_KEY = "linkvault.sidebarWidth";
 const SIDEBAR_COLLAPSED_STORAGE_KEY = "linkvault.sidebarCollapsed";
+const PHONE_SIDEBAR_QUERY = "(max-width: 600px)";
 const DOWNLOAD_DELAY_STORAGE_KEY = "linkvault.downloadDelaySeconds";
 const VIDEO_WAIT_MIN_STORAGE_KEY = "linkvault.videoWaitMinSeconds";
 const VIDEO_WAIT_MAX_STORAGE_KEY = "linkvault.videoWaitMaxSeconds";
@@ -198,10 +203,9 @@ const DEFAULT_VIDEO_WAIT_MIN_SECONDS = 20;
 const DEFAULT_VIDEO_WAIT_MAX_SECONDS = 40;
 const TOKEN_GUIDE_DISMISSED_STORAGE_KEY = "linkvault.liAtGuideDismissed";
 const THEME_STORAGE_KEY = "linkvault.theme";
-const APP_VERSION = "0.2.31";
+const APP_VERSION = "0.2.32";
 const UPDATE_TOAST_ID = "linkvault-update";
 type AppTheme = "light" | "dark";
-type AppView = "downloads" | "linkedin-history" | "coursera" | "coursera-history" | "newspaper-download" | "newspaper-library" | "newspaper-clippings" | "youtube" | "youtube-history";
 
 function readInitialTheme(): AppTheme {
   if (typeof window === "undefined") return "dark";
@@ -369,7 +373,9 @@ export default function App() {
   const [emulatorEvents, setEmulatorEvents] = useState<PersistedJobEvent[]>([]);
   const [queueSection, setQueueSection] = useState<DownloadQueueSection>("queue");
   const [retainYouTubeQueue, setRetainYouTubeQueue] = useState(false);
-  const [activeView, setActiveView] = useState<AppView>("downloads");
+  const [activeView, setActiveView] = useState<AppView>(() =>
+    new URLSearchParams(window.location.search).has("preview") ? "downloads" : "home");
+  const [libraryTarget, setLibraryTarget] = useState<LibraryItem | undefined>();
   const [clippingGallerySummary, setClippingGallerySummary] = useState<{
     total: number;
     loading: boolean;
@@ -436,7 +442,7 @@ export default function App() {
 
   const requestNavigation = useCallback((
     nextView: AppView,
-    options: { preserveClippingContext?: boolean } = {}
+    options: { preserveClippingContext?: boolean; target?: LibraryItem } = {}
   ) => {
     let allowed = false;
     const task = navigationQueueRef.current.then(async () => {
@@ -452,6 +458,8 @@ export default function App() {
         setActiveSearchQuery("");
         setIsClippingDetailOpen(false);
       }
+      setLibraryTarget(options.target);
+      if (window.matchMedia(PHONE_SIDEBAR_QUERY).matches) setIsSidebarCollapsed(true);
       setActiveView(nextView);
       allowed = true;
     });
@@ -602,7 +610,11 @@ export default function App() {
     }
     setSidebarWidth(initialWidth);
     liveSidebarWidth.current = initialWidth;
-    setIsSidebarCollapsed(window.localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY) === "true");
+    const narrow = window.matchMedia(PHONE_SIDEBAR_QUERY);
+    const adapt = () => setIsSidebarCollapsed(narrow.matches || window.localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY) === "true");
+    adapt();
+    narrow.addEventListener("change", adapt);
+    return () => narrow.removeEventListener("change", adapt);
   }, []);
 
   useEffect(() => {
@@ -623,19 +635,20 @@ export default function App() {
   }, [sidebarWidth]);
 
   useEffect(() => {
-    window.localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, String(isSidebarCollapsed));
+    if (!window.matchMedia(PHONE_SIDEBAR_QUERY).matches) {
+      window.localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, String(isSidebarCollapsed));
+    }
   }, [isSidebarCollapsed]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
     document.documentElement.style.colorScheme = theme;
     window.localStorage.setItem(THEME_STORAGE_KEY, theme);
-    if (isTauriRuntime()) {
-      void getCurrentWindow().setTheme(theme).catch(() => {
-        /* Title-bar theme sync is best-effort on older WebView2 builds. */
-      });
-    }
   }, [theme]);
+
+  useEffect(() => {
+    if (isTauriRuntime()) return syncWindowAppearance(theme, activeView);
+  }, [activeView, theme]);
 
   useEffect(() => {
     const handleViewMode = (event: Event) => {
@@ -2234,19 +2247,14 @@ export default function App() {
             </IconButton>
           </Tooltip>
         </div>
-        <div className="lv-sidebar-brand border-b border-sidebar-border">
-          <div className="lv-brand-logo" aria-label="LinkedVault">
-            <svg className="lv-archive-mark" viewBox="0 0 28 28" fill="none" aria-hidden="true">
-              <path d="M3 6h5v17H3zM10 3h5v20h-5z" fill="currentColor" />
-              <path d="M17 7l5-1 4 16-5 1z" fill="currentColor" opacity=".72" />
-              <path d="M4 17h3m4-9h3m6 5 3-.8" stroke="var(--sidebar-bg)" strokeWidth="1.6" />
-            </svg>
-            <span className="lv-brand-wordmark">LinkedVault</span>
-          </div>
+        <div className="lv-sidebar-brand">
+          <LibraryBrand/>
           <h1 className="sr-only">LinkedVault</h1>
         </div>
 
         <nav className="grid flex-1 content-start gap-1 px-3 py-3 text-xs">
+          <SidebarItem icon={<House size={18} aria-hidden="true"/>} active={activeView === "home"}
+            aria-current={activeView === "home" ? "page" : undefined} onClick={() => void requestNavigation("home")}>Home</SidebarItem>
           <div className="lv-nav-group">
             <SidebarItem
               icon={<IconBrandLinkedin aria-hidden="true" size={18} />}
@@ -2591,13 +2599,27 @@ export default function App() {
               <YouTubeView
                 mode={activeView === "youtube" ? "downloads" : activeView === "youtube-history" ? "history" : "background"}
                 onRetainQueue={setRetainYouTubeQueue}
+                libraryTarget={libraryTarget?.kind === "youtube" ? libraryTarget : undefined}
                 onPlayerOpenChange={setLinkedinCinema}
               />
             </WorkspaceBoundary>
           )}
           <WorkspaceBoundary key={activeView === "coursera-history" ? "coursera"
             : activeView === "newspaper-library" ? "newspaper-download" : activeView}>
-          {activeView === "newspaper-clippings" && activeSearchQuery && !isClippingDetailOpen && !clippingNavigation.pendingClippingId ? (
+          {activeView === "home" ? (
+            <LibraryHome
+              onAdd={kind => void requestNavigation(kind === "newspaper" ? "newspaper-download"
+                : kind === "linkedin" ? "downloads" : kind === "youtube" ? "youtube" : "coursera")}
+              onClipping={id => void clippingNavigation.openClipping(id)}
+              onOpen={item => {
+                if (item.kind === "clipping") void clippingNavigation.openClipping(item.id);
+                else if (item.kind === "coursera") {
+                  void import("./lib/coursera/ipc").then(api => api.openCourseraDownloadFolder(item.id))
+                    .catch(() => toast.error("Could not open the Coursera folder."));
+                } else void requestNavigation(item.kind === "linkedin" ? "linkedin-history" : "youtube-history", { target: item });
+              }}
+            />
+          ) : activeView === "newspaper-clippings" && activeSearchQuery && !isClippingDetailOpen && !clippingNavigation.pendingClippingId ? (
             <NewspaperClippingSearch query={activeSearchQuery} onOpen={(id) => void clippingNavigation.openClipping(id)} />
           ) : activeView === "coursera" ? (
             <CourseraView />
@@ -2634,6 +2656,7 @@ export default function App() {
             />
           ) : activeView === "linkedin-history" ? (
             <LinkedinHistory
+              libraryTarget={libraryTarget?.kind === "linkedin" ? libraryTarget : undefined}
               historyRevision={queuedJobs.map((job) => `${job.id}:${job.status}:${job.updated_at}`).join("|")}
               onPlayerOpenChange={setLinkedinCinema}
             />

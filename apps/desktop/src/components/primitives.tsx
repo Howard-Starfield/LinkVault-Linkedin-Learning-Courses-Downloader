@@ -445,15 +445,19 @@ export function Dialog({
   open,
   onOpenChange,
   title,
+  titleContent,
   description,
   children,
+  portal,
   className
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   title: string;
+  titleContent?: ReactNode;
   description?: string;
   children: ReactNode;
+  portal?: HTMLElement | null;
   className?: string;
 }) {
   const titleId = useId();
@@ -466,6 +470,7 @@ export function Dialog({
     closeRef.current?.focus();
     function handleKeyDown(event: KeyboardEvent) {
       if (event.key === "Escape") {
+        if (portal) event.preventDefault();
         onOpenChange(false);
       }
     }
@@ -474,7 +479,7 @@ export function Dialog({
       document.removeEventListener("keydown", handleKeyDown);
       previouslyFocused?.focus();
     };
-  }, [onOpenChange, open]);
+  }, [onOpenChange, open, portal]);
 
   if (!open) return null;
 
@@ -501,14 +506,25 @@ export function Dialog({
           <X aria-hidden="true" className="h-4 w-4" />
         </button>
         <div className="pr-10">
-          <h2 id={titleId} className="text-xs font-semibold">{title}</h2>
+          <h2 id={titleId} className="text-xs font-semibold">{titleContent ?? title}</h2>
           {description ? <p id={descriptionId} className="mt-1 text-xs text-muted">{description}</p> : null}
         </div>
         {children}
       </section>
     </div>,
-    document.body
+    portal ?? document.body
   );
+}
+
+export function LibraryBrand() {
+  return <span className="lv-brand-logo" aria-label="LinkedVault">
+    <svg className="lv-archive-mark" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+      <path d="M3 6h5v17H3zM10 3h5v20h-5z" fill="currentColor"/>
+      <path d="M17 7l5-1 4 16-5 1z" fill="currentColor" opacity=".72"/>
+      <path d="M4 17h3m4-9h3m6 5 3-.8" stroke="var(--sidebar-bg)" strokeWidth="1.6"/>
+    </svg>
+    <span className="lv-brand-wordmark">LinkedVault</span>
+  </span>;
 }
 
 export function guardedToast(title: string, description: string) {

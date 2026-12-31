@@ -44,6 +44,7 @@ const directConnectionAllowlist = new Set([
 ]);
 const directSqlPrimitives = [
   ".execute(",
+  ".execute_grouped(",
   ".execute_batch(",
   ".transaction(",
   ".unchecked_transaction(",
@@ -115,6 +116,15 @@ for (const [baselinePath, source] of observedProviderSources) {
         `${baselinePath} calls legacy write helper ${helper} ${observed} times; reviewed baseline is ${expected}`,
       );
     }
+  }
+}
+
+// The job service count includes DatabaseWriter.execute and the atomic retry
+// transaction. Neither the service nor its IPC callers may reopen the DB.
+for (const name of ["job_service.rs", "commands.rs"]) {
+  const source = observedProviderSources.get("src-tauri/src/providers/newspaper/" + name);
+  if (!source || /\b(?:open_runtime|open_with_flags|Connection::open)\s*\(/.test(source)) {
+    fail(`newspaper/${name} must route job mutations through the shared database writer`);
   }
 }
 

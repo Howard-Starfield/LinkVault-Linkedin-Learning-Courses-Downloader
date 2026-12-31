@@ -1,12 +1,17 @@
 import { useEffect, useRef, useState } from "react";
 import { Pause, Play, Volume2, VolumeX } from "lucide-react";
+import { toast } from "sonner";
+import { createSerialRunner } from "../../lib/progress";
 import type { CoursePlayback, PlayerSession, PlaybackTick, VideoPlayback, VideoProgress } from "../../lib/linkedin/types";
 import { resumePlaybackMs } from "../../lib/linkedin/playback";
 import { linkedinSaveProgress } from "../../lib/linkedin/ipc";
+import { MomentButton } from "../library/MediaBookmark";
 
 const SAVE_DEBOUNCE_MS = 400;
 const CHROME_HIDE_MS = 2000;
 const CLOCK_UI_MS = 250;
+// The outgoing lesson can still be saving when the next pane mounts.
+const lessonSaves = createSerialRunner();
 
 type LinkedinPlayerPaneProps = {
   playback: CoursePlayback;
@@ -29,9 +34,10 @@ export function LinkedinPlayerPane({
 
   return (
     <PlayerPane
-      key={video.video}
+      key={JSON.stringify([playback.course, video.video])}
       playback={playback}
       video={video}
+      at={session.at}
       onClose={onClose}
       onProgress={onProgress}
       onEnded={onEnded}
@@ -42,20 +48,24 @@ export function LinkedinPlayerPane({
 function PlayerPane({
   playback,
   video,
+  at,
   onClose,
   onProgress,
   onEnded
 }: {
   playback: CoursePlayback;
   video: VideoPlayback;
+  at?: number;
   onClose: () => void;
   onProgress: LinkedinPlayerPaneProps["onProgress"];
   onEnded: () => void;
 }) {
   const videoRef = useRef<HTMLVideoElement>(null);
+  const finishRef = useRef<(() => void) | null>(null);
+  const closingRef = useRef(false);
   const onProgressRef = useRef(onProgress);
   const onEndedRef = useRef(onEnded);
-  const resumeMsRef = useRef(resumePlaybackMs(video.progress));
+  const resumeMsRef = useRef(at ?? resumePlaybackMs(video.progress));
   const hideTimerRef = useRef<number | null>(null);
   const [chromeVisible, setChromeVisible] = useState(true);
   const [paused, setPaused] = useState(false);
@@ -107,12 +117,19 @@ function PlayerPane({
       const tick = pending;
       pending = null;
       if (!tick) return;
-      void linkedinSaveProgress(tick).then((progress) => {
-        onProgressRef.current(video, progress);
+      void lessonSaves.run(async () => {
+        try {
+          const progress = await linkedinSaveProgress(tick);
+          onProgressRef.current(video, progress);
+        } catch {
+          toast.error("Could not save lesson progress", { id: "linkedin-progress" });
+        }
       });
     }
 
+    let previewing = at !== undefined;
     function queueTick(positionMs: number, durationMs: number) {
+      if (previewing) return;
       if (!Number.isFinite(positionMs) || !Number.isFinite(durationMs) || durationMs <= 0) {
         return;
       }
@@ -137,17 +154,25 @@ function PlayerPane({
     let primed = false;
     let lastClockMs = 0;
 
+    finishRef.current = () => {
+      if (primed && !media.paused) queueTick(media.currentTime * 1000, media.duration * 1000);
+      primed = false;
+      media.pause();
+      flush();
+    };
+
     function applyResumeAndPlay(target: HTMLVideoElement) {
-      if (primed) return;
+      if (primed || closingRef.current) return;
       if (!Number.isFinite(target.duration) || target.duration <= 0) return;
       primed = true;
       const resumeSeconds = resumeMsRef.current / 1000;
-      if (resumeSeconds > 0 && resumeSeconds < target.duration) {
+      if (resumeSeconds > 0 && resumeSeconds <= target.duration) {
         target.currentTime = resumeSeconds;
       } else {
         target.currentTime = 0;
       }
       syncClock(target, true);
+      if (previewing) return;
       void target.play().catch(() => {
         setPaused(true);
       });
@@ -172,6 +197,7 @@ function PlayerPane({
     function onTimeUpdate(event: Event) {
       const target = event.currentTarget;
       if (!(target instanceof HTMLVideoElement) || !primed) return;
+      if (event.type === "play") previewing = false;
       syncClock(target);
       queueTick(target.currentTime * 1000, target.duration * 1000);
     }
@@ -213,11 +239,21 @@ function PlayerPane({
       media.removeEventListener("ended", onEndedMedia);
       media.removeEventListener("loadedmetadata", onLoadedMetadata);
       media.removeEventListener("volumechange", onTimeUpdate);
+      finishRef.current = null;
       flush();
     };
   }, [playback.course, video.mediaUrl, video.video]);
 
+  async function close() {
+    if (closingRef.current) return;
+    closingRef.current = true;
+    finishRef.current?.();
+    await lessonSaves.drain();
+    onClose();
+  }
+
   function togglePlay() {
+    if (closingRef.current) return;
     const media = videoRef.current;
     if (!media) return;
     if (media.paused) {
@@ -271,10 +307,11 @@ function PlayerPane({
       />
       <div className="linkedin-player-chrome" aria-hidden={!chromeVisible}>
         <div className="linkedin-player-top">
-          <button type="button" className="linkedin-player-back" onClick={onClose}>
+          <button type="button" className="linkedin-player-back" onClick={() => void close()}>
             Back
           </button>
           <h2>{video.title}</h2>
+          <MomentButton kind="linkedin" source={playback.course} track={video.video} video={videoRef}/>
         </div>
         <div className="linkedin-player-bottom">
           <div className="linkedin-player-seek-wrap">

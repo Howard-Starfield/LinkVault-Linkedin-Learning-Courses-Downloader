@@ -289,7 +289,7 @@ pub async fn start_coursera_download_jobs(
     queue_coursera_download_jobs(&runtime, &connection, req, chrono_now())
 }
 
-fn queue_coursera_download_jobs(
+pub(crate) fn queue_coursera_download_jobs(
     runtime: &WorkflowRuntime,
     connection: &Connection,
     req: StartCourseraRequest,

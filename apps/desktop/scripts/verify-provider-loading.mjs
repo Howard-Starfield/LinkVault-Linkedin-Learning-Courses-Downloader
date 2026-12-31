@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readdir, stat } from "node:fs/promises";
+import { readFile, readdir, stat } from "node:fs/promises";
 import { chromium } from "playwright";
 import { preview } from "vite";
 import { installClippingLibraryBrowserHarness } from "./clipping-library-browser-harness.mjs";
@@ -7,12 +7,21 @@ import { installClippingNoteExitBrowserHarness } from "./clipping-note-exit-brow
 
 const assets = new URL("../dist/assets/", import.meta.url);
 const sizes = new Map();
+const vendorWorker = await readFile(new URL("../node_modules/pdfjs-dist/legacy/build/pdf.worker.min.mjs",import.meta.url));
+let pdfWorker;
 for (const name of await readdir(assets)) {
-  if (!name.endsWith(".js")) continue;
+  if (/^pdf\.worker\.min-[\w-]+\.mjs$/.test(name)) {
+    assert.equal(pdfWorker,undefined,"Duplicate PDF worker");
+    assert.ok(vendorWorker.equals(await readFile(new URL(name,assets))),"Expected the original PDF.js module worker");
+    pdfWorker=name;
+    continue;
+  }
+  if (!/\.m?js$/.test(name)) continue;
   const { size } = await stat(new URL(name, assets));
   assert.ok(size < 500_000, `${name} exceeds 500 kB (${size} bytes)`);
   sizes.set(name, size);
 }
+assert.ok(pdfWorker,"Missing PDF.js module worker");
 const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL || "msedge" });
 let server;
 try {
@@ -24,7 +33,7 @@ try {
   page.on("pageerror", error => errors.push(error.message));
   page.on("response", response => {
     const name = new URL(response.url()).pathname.split("/").at(-1);
-    if (sizes.has(name)) loaded.add(name);
+    loaded.add(name);
   });
   page.setDefaultTimeout(20000);
   await page.route("**/*", route => route.request().url().startsWith(base) ? route.continue() : route.abort());
@@ -45,7 +54,9 @@ try {
     assert.ok([...sizes.keys()].some(file => file.startsWith(name + "-")), `Missing chunk for ${name}`);
     assert.ok(!requested(name), `${name} loaded at startup`);
   }
-  const startup = [...loaded].reduce((total, name) => total + sizes.get(name), 0);
+  assert.ok(!loaded.has(pdfWorker) && ![...loaded].some(name=>/^(?:ocr-(?:core|worker)\.js|tesseract-|pdfjs-|Notebook-)|\.traineddata\.gz$/.test(name)),
+    "Reader, notebook and scan tools must be lazy");
+  const startup = [...loaded].reduce((total, name) => total + (sizes.get(name) ?? 0), 0);
   assert.ok(startup > 0 && startup < 500_000, `Initial JS including shared chunks: ${startup} bytes`);
   await button("Resume Preview queue").click();
   await button("Pause Preview queue").waitFor();
@@ -107,7 +118,7 @@ try {
     await editor.promise;
     await route.abort();
   }, { times: 1 });
-  await notes.goto(base);
+  await notes.goto(base + "?preview=desktop");
   await notes.getByRole("button", { name: "Clippings", exact: true }).click();
   await notes.locator(".clipping-gallery__card").first().click();
   const title = notes.getByLabel("Clipping note title");

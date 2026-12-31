@@ -375,13 +375,11 @@ impl PathLibrary {
     pub fn save_progress(&self, tick: PlaybackTick) -> Result<VideoProgress, PathLibraryError> {
         let now = unix_timestamp();
         let completed_at = completed_at_for_tick(tick.position_ms, tick.duration_ms, now);
-        let course_slug = tick.course.as_str().to_string();
-        let video_slug = tick.video.as_str().to_string();
-        let position_ms = tick.position_ms;
-        let duration_ms = tick.duration_ms;
-        let progress = self.writer.execute(
+        let progress = self.writer.execute_grouped(
             write_context("save_progress"),
             move |connection| {
+                let course = tick.course.as_str();
+                let video = tick.video.as_str();
                 connection.execute(
                     "INSERT INTO linkedin_video_progress (
                         course_slug, video_slug, position_ms, duration_ms, completed_at, updated_at
@@ -390,28 +388,12 @@ impl PathLibrary {
                         position_ms = excluded.position_ms,
                         duration_ms = excluded.duration_ms,
                         completed_at = COALESCE(linkedin_video_progress.completed_at, excluded.completed_at),
-                        updated_at = excluded.updated_at",
-                    params![
-                        course_slug.as_str(),
-                        video_slug.as_str(),
-                        position_ms,
-                        duration_ms,
-                        completed_at,
-                        now
-                    ],
+                        updated_at = excluded.updated_at
+                     WHERE position_ms != excluded.position_ms OR duration_ms != excluded.duration_ms
+                        OR (completed_at IS NULL AND excluded.completed_at IS NOT NULL)",
+                    params![course, video, tick.position_ms, tick.duration_ms, completed_at, now],
                 )?;
-                let row: (i64, i64, Option<i64>) = connection.query_row(
-                    "SELECT position_ms, duration_ms, completed_at
-                     FROM linkedin_video_progress
-                     WHERE course_slug = ?1 AND video_slug = ?2",
-                    params![course_slug.as_str(), video_slug.as_str()],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )?;
-                Ok(VideoProgress {
-                    position_ms: row.0,
-                    duration_ms: row.1,
-                    completed_at: row.2,
-                })
+                Ok(load_progress(connection, course, video)?)
             },
         )?;
         Ok(progress)
@@ -1492,6 +1474,25 @@ mod tests {
             }
             CatalogEntry::Standalone(_) => panic!("expected path entry"),
         }
+    }
+
+    #[test]
+    fn persistence_gate_replay_linkedin_tick_keeps_completion_without_an_update() {
+        let (_directory, library, db_path) = harness();
+        let tick = PlaybackTick {
+            course: CourseSlug::parse("course").unwrap(),
+            video: VideoSlug::parse("lesson").unwrap(),
+            position_ms: 59_000,
+            duration_ms: 60_000,
+        };
+        let saved = library.save_progress(tick.clone()).unwrap();
+        open_reader(&db_path)
+            .execute_batch(
+                "CREATE TRIGGER reject_replay BEFORE UPDATE ON linkedin_video_progress
+                 BEGIN SELECT RAISE(ABORT, 'duplicate progress update'); END;",
+            )
+            .unwrap();
+        assert_eq!(library.save_progress(tick).unwrap(), saved);
     }
 
     #[test]

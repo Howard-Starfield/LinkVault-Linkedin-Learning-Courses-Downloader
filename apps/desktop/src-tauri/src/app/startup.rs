@@ -105,6 +105,10 @@ pub(crate) fn initialize_services(app: &mut tauri::App) -> Result<(), Box<dyn st
         commands::now_unix_timestamp(),
     );
     app.manage(diagnostics);
+    app.manage(newspaper::thumbnails::ThumbnailCoordinator::new(
+        db_path.clone(),
+        writer.clone(),
+    ));
     app.manage(writer);
     app.manage(workflow_runtime);
     app.manage(clipping_service);
@@ -120,9 +124,6 @@ pub(crate) fn initialize_services(app: &mut tauri::App) -> Result<(), Box<dyn st
     app.manage(youtube::commands::YouTubeState::new(db_path.clone()));
     app.manage(youtube::commands::YouTubePlanStore::default());
     app.manage(youtube_live);
-    app.manage(newspaper::thumbnails::ThumbnailCoordinator::new(
-        db_path.clone(),
-    ));
     app.manage(newspaper::commands::NewspaperState::with_cancellation(
         db_path,
         newspaper_cancellation,

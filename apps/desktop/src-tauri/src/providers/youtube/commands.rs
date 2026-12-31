@@ -297,8 +297,8 @@ fn runtime_state_unavailable() -> YouTubeError {
 }
 
 #[tauri::command]
-pub async fn scan_youtube_source(
-    app: tauri::AppHandle,
+pub async fn scan_youtube_source<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     request: ScanYouTubeSourceRequest,
 ) -> Result<ScanYouTubeSourceResponse, YouTubeError> {
     run_youtube_blocking(move || {
@@ -507,8 +507,8 @@ pub fn cancel_youtube_discovery(
 }
 
 #[tauri::command]
-pub async fn start_youtube_download(
-    app: tauri::AppHandle,
+pub async fn start_youtube_download<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     request: StartYouTubeDownloadRequest,
 ) -> Result<StartYouTubeDownloadResponse, YouTubeError> {
     // Source revalidation (yt-dlp) and the ~230 MB helper identity hash must not
@@ -782,8 +782,8 @@ pub fn resume_youtube_download(
 }
 
 #[tauri::command]
-pub async fn cancel_youtube_download(
-    app: tauri::AppHandle,
+pub async fn cancel_youtube_download<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     request: CancelYouTubeRunRequest,
 ) -> Result<TransientRunSnapshot, YouTubeError> {
     // Cancelling a paused run deletes its partial files, which must not run
@@ -899,8 +899,8 @@ pub async fn list_youtube_resumable_runs(
 
 /// The Continue button: starts exactly one resumed attempt.
 #[tauri::command]
-pub async fn continue_youtube_run(
-    app: tauri::AppHandle,
+pub async fn continue_youtube_run<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     request: resume::ContinueYouTubeRunRequest,
 ) -> Result<resume::ContinueYouTubeRunResponse, YouTubeError> {
     run_youtube_blocking(move || {

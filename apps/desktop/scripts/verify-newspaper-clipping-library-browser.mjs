@@ -23,7 +23,7 @@ try {
     consoleErrors.push(message.text());
   });
   page.on("pageerror", (error) => consoleErrors.push(error.message));
-  await page.goto(previewUrl, { waitUntil: "domcontentloaded" });
+  await page.goto(new URL("?preview=desktop", previewUrl).href, { waitUntil: "domcontentloaded" });
   await page.waitForFunction(() => window.__CLIPPING_NOTE_EXIT_BRIDGE__.listenerCounts().prepare === 1);
   assert.deepEqual(await page.evaluate(() => window.__CLIPPING_NOTE_EXIT_BRIDGE__.listenerCounts()), { prepare: 1, blocked: 1 }, "Strict Mode left duplicate native lifecycle listeners");
   assert.equal(await page.locator(".lv-global-search").count(), 0, "clipping search row leaked onto the default page");
@@ -81,7 +81,10 @@ try {
   assert.ok(cardGeometry.titleTop >= cardGeometry.thumbnailBottom, "title still covers clipping pixels");
   assert.equal((await firstCard.innerText()).trim(), "Transit archive clipping 1", "gallery card must show only its single title");
   await firstCard.hover();
-  await page.waitForTimeout(220);
+  await page.waitForFunction(() => {
+    const thumb = document.querySelector(".clipping-gallery__card:hover .clipping-gallery__thumb");
+    return thumb && Math.abs(new DOMMatrixReadOnly(getComputedStyle(thumb).transform).a - 1.05) < 0.01;
+  });
   const hoverTransforms = await firstCard.evaluate((card) => {
     const image = new DOMMatrixReadOnly(getComputedStyle(card.querySelector(".clipping-gallery__thumb img")).transform);
     const thumbnail = new DOMMatrixReadOnly(getComputedStyle(card.querySelector(".clipping-gallery__thumb")).transform);
@@ -370,6 +373,9 @@ try {
     { timeout: 3_000 }
   );
   assert.equal(await page.evaluate(() => [...window.__CLIPPING_LIBRARY_TEST__.recoveryDrafts.values()].at(0).title), "Draft that initially fails");
+  await page.route("**/api/library/home", route => route.fulfill({json:{items:[],sections:null}}));
+  await page.getByRole("button", { name: "Home", exact: true }).click();
+  await page.getByText("Your library starts here").waitFor();
   await page.getByRole("button", { name: "Download editions" }).click();
   await page.locator(".newspaper-download").waitFor();
   await page.getByRole("button", { name: "Clippings", exact: true }).click();
@@ -488,9 +494,28 @@ try {
   await page.getByRole("button", { name: "Download editions" }).click();
   await page.locator(".newspaper-download").waitFor();
   assert.equal(await page.locator(".lv-global-search").count(), 0, "clipping search row remained on Download editions");
-
+  await page.evaluate(() => {
+    const [first, second] = window.__CLIPPING_LIBRARY_TEST__.details;
+    first.tags = ["Transit"];
+    second.tags = ["Temporary"];
+    first.collections = second.collections = ["Reading"];
+  });
   await page.getByRole("button", { name: "Clippings", exact: true }).click();
+  const filter = page.locator(".clipping-filter select");
+  await filter.selectOption({label:"Collection · Reading"});
+  await page.waitForFunction(()=>document.querySelectorAll(".clipping-gallery__card").length===2);
+  // The last clipping with this tag was changed elsewhere while the menu was open.
+  await page.evaluate(() => { window.__CLIPPING_LIBRARY_TEST__.details[1].tags = []; });
+  await filter.selectOption({label:"#Temporary"});
+  await page.waitForFunction(()=>document.querySelectorAll(".clipping-gallery__card").length>2);
+  assert.equal(await filter.inputValue(),"");
+  await filter.selectOption({label:"#Transit"});
+  await page.waitForFunction(()=>document.querySelectorAll(".clipping-gallery__card").length===1);
+  await filter.selectOption("");
+  await page.waitForFunction(()=>document.querySelectorAll(".clipping-gallery__card").length>2);
   await page.locator(".clipping-gallery__card").first().click();
+  await page.locator(".clip-labels").filter({hasText:"Collections · Reading"}).waitFor();
+  await page.locator(".clip-labels").filter({hasText:"#Transit"}).waitFor();
   await page.getByLabel("Clipping note editor body").waitFor();
   await page.getByRole("button", { name: "Delete clipping" }).click();
   await page.getByRole("dialog", { name: "Delete this clipping?" }).waitFor();

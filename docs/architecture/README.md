@@ -11,6 +11,7 @@ design from whichever provider was implemented most recently.
 - [ADR-001: Unified workflow modular monolith](adr-001-unified-workflow-modular-monolith.md)
 - [ADR-002: Newspaper clippings as provider-owned managed assets](adr-002-newspaper-clippings-managed-assets.md)
 - [Frontend/Rust ownership boundary](frontend-rust-ownership-boundary.md)
+- [Library Home and local browser access](library-home.md)
 - [Newspaper Clippings V1 master PRD](../specs/newspaper-clippings-v1/README.md)
 - [YouTube transcript player roadmap](../specs/youtube-transcript-player-roadmap.md) (proposed)
 - [Unified workflow migration plan](unified-workflow-migration-plan.md)
@@ -43,6 +44,38 @@ apps/desktop/src-tauri/src/
 
 The source tree will reach this layout incrementally. A directory's presence
 does not imply that its future behavior has already been implemented.
+
+## Database writer
+
+The existing writer has two submission methods. `execute` runs a closure
+independently and is the choice for operations that manage transactions or
+coordinate files. `execute_grouped` accepts short SQL-only saves such as
+reading position, playback progress and the shared Home preference.
+
+The worker collects up to eight consecutive grouped requests for up to one
+millisecond before starting a transaction. It runs each closure once in order
+with its own savepoint. A failed closure rolls back its changes. A failed
+transaction fails every pending acknowledgement. Callers receive success
+only after the shared commit with WAL and `synchronous=FULL`. An independent
+request or shutdown ends the group without reordering the queue.
+
+The writer orders requests as received. A lost reply can follow a successful
+commit. Within one app window the reader keeps its retry ahead of the next
+page, and the players send progress in order and wait on Back. YouTube
+treats an unconfirmed save as unknown when deciding whether to save on close.
+Home keeps a layout submission open until it settles. These rules allow
+intentional rewinds even when timestamps tie. They do not resolve conflicts
+between devices.
+
+Newspaper coverage uses one mark per page and retains the furthest page.
+Replaying an unchanged video sample or settings value leaves its timestamp
+intact. File operations, clipping IDs and note revisions keep their existing
+transaction and recovery paths.
+
+The release timing check uses the grouped path with eight producers, each
+waiting for 100 individual acknowledgements. All 800 writes must finish in
+under five seconds, with a snapshot read under 250 ms. The persistence suite also
+exercises 800 independent writes through `execute`.
 
 ## Boundary rules
 

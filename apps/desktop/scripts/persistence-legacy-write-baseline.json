@@ -1,5 +1,5 @@
 {
-  "version": 23,
+  "version": 29,
   "scope": "Reviewed production provider write sites that remain on legacy persistence until provider cutover. Coursera, YouTube, LinkedIn, and newspaper start/process now write through the workflow kernel.",
   "directSqlPrimitiveCounts": {
     "src-tauri/src/providers/coursera/commands.rs": 0,
@@ -14,19 +14,20 @@
     "src-tauri/src/providers/newspaper/clipping_recovery.rs": 3,
     "src-tauri/src/providers/newspaper/clipping_draft_repository.rs": 5,
     "src-tauri/src/providers/newspaper/clipping_draft_service.rs": 3,
-    "src-tauri/src/providers/newspaper/clipping_repository.rs": 25,
+    "src-tauri/src/providers/newspaper/clipping_repository.rs": 26,
     "src-tauri/src/providers/newspaper/clipping_roots.rs": 2,
     "src-tauri/src/providers/newspaper/clipping_service.rs": 6,
     "src-tauri/src/providers/newspaper/executor.rs": 2,
-    "src-tauri/src/providers/newspaper/job_service.rs": 10,
+    "src-tauri/src/providers/newspaper/job_service.rs": 12,
     "src-tauri/src/providers/newspaper/media_protocol.rs": 0,
-    "src-tauri/src/providers/newspaper/optimization_service.rs": 3,
-    "src-tauri/src/providers/newspaper/optimization_tasks.rs": 19,
+    "src-tauri/src/providers/newspaper/optimization_service.rs": 4,
+    "src-tauri/src/providers/newspaper/optimization_tasks.rs": 20,
     "src-tauri/src/providers/newspaper/page_metadata.rs": 2,
-    "src-tauri/src/providers/newspaper/queue_service.rs": 21,
-    "src-tauri/src/providers/newspaper/reader_service.rs": 4,
+    "src-tauri/src/providers/newspaper/queue_service.rs": 24,
+    "src-tauri/src/providers/newspaper/reader_service.rs": 3,
+    "src-tauri/src/providers/newspaper/reader_service/sync.rs": 3,
     "src-tauri/src/providers/newspaper/schedule_service.rs": 15,
-    "src-tauri/src/providers/newspaper/storage.rs": 52,
+    "src-tauri/src/providers/newspaper/storage.rs": 53,
     "src-tauri/src/providers/newspaper/thumbnails.rs": 1,
     "src-tauri/src/providers/youtube/playback.rs": 2
   },
@@ -94,6 +95,12 @@
     "19": "PathLibrary catalog/progress/file-index writes stay on DatabaseWriter. linkedin-media protocol is read-only and does not add SQL write primitives or a fourth scheduler.",
     "20": "Reviewed v0.2.27 placement and membership capture plus writer routing repair. path_library.rs: 22 lexical primitives = 19 existing scanned sites (including embedded cfg(test) helpers), two new atomic transaction boundaries, and one DatabaseWriter course_layout submission. placement.rs: two INSERT sites, reached through writer-owned expansion/import/fallback operations only; CourseLayout::load is read-only. Download and legacy command entrypoints require PathLibrary for fallback placement and completed-video index writes. Count matching is a structural guard, not proof of writer ownership; see docs/work-orders/linkedin-persistence-write-review-20261003.md for traced ownership and regressions.",
     "21": "Newspaper reading-progress save now dispatches through the existing shared DatabaseWriter. reader_service.rs retains its existing transaction and two INSERT primitives; one new writer.execute submission raises the lexical count from three to four without adding SQL or a writer owner. The completed-page validation and atomic read-mark/progress transaction execute together on the writer thread.",
-    "22": "Reviewed atomic seven-day catch-up and native supervisor integration: batch creation, schedule mutations/reconciliation, executor materialization and guarded job activation now dispatch through DatabaseWriter. Lexical SQL primitives include writer submissions and transaction starts, not additional runtime writer connections. Batch planning commits workflow runs/steps/events with its batch and schedule checkpoint. Schedule deletion now cancels native and legacy owned work in its writer transaction instead of calling the legacy-only cancellation helper. Existing page persistence, archive and compatibility job mutations remain at their prior migration boundary. See docs/work-orders/newspaper-native-scheduling-20261003.md for ownership and regression evidence."
+    "22": "Reviewed atomic seven-day catch-up and native supervisor integration: batch creation, schedule mutations/reconciliation, executor materialization and guarded job activation now dispatch through DatabaseWriter. Lexical SQL primitives include writer submissions and transaction starts, not additional runtime writer connections. Batch planning commits workflow runs/steps/events with its batch and schedule checkpoint. Schedule deletion now cancels native and legacy owned work in its writer transaction instead of calling the legacy-only cancellation helper. Existing page persistence, archive and compatibility job mutations remain at their prior migration boundary. See docs/work-orders/newspaper-native-scheduling-20261003.md for ownership and regression evidence.",
+    "24": "Newspaper job mutations dispatch through the shared writer. The two additional job_service.rs sites are writer.execute and the atomic retry transaction.",
+    "25": "Reading and playback progress use the writer's grouped SQL path. Both dispatch methods count toward the inventory. The reader delegates its transaction boundary to the writer and retains both INSERT statements.",
+    "26": "Newspaper task setup uses an edition transaction on the shared writer and a transaction for standalone backfills. Page results and edition totals share one writer submission and transaction. These four additional primitives add no SQL mutations or writer connections.",
+    "27": "Newspaper retries reopen terminal batches in the retry transaction. Replacing an invalid page requeues its completed optimization task in the page transaction. Manifest updates now use the shared writer.",
+    "28": "Reader sync takes one read snapshot and submits one grouped DatabaseWriter operation. Its conditional furthest-page update shares the existing read marks, progress and settings transaction. No new writer connection or schema change.",
+    "29": "Schema v15 adds one label INSERT in the existing clipping registration savepoint. The note and search document share that savepoint. Label removal cascades with the clipping."
   }
 }

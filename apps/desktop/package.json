@@ -2,7 +2,7 @@
   "name": "linkvault-desktop",
   "private": true,
   "license": "MIT",
-  "version": "0.2.31",
+  "version": "0.2.32",
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 1420",
@@ -48,6 +48,7 @@
     "verify:newspaper-clippings": "node ./scripts/verify-newspaper-clippings.mjs",
     "verify:newspaper-clipping-reader": "node --experimental-strip-types ./scripts/verify-newspaper-clipping-reader.mjs",
     "verify:newspaper-clippings-browser": "node ./scripts/verify-newspaper-clippings-browser.mjs",
+    "verify:library-home": "node ./scripts/verify-library-home.mjs",
     "verify:visual": "node ./scripts/verify-visual.mjs",
     "verify:tauri-smoke": "node ./scripts/verify-tauri-smoke.mjs",
     "verify:release": "npm run verify:architecture && npm run verify:persistence && npm run verify:persistence-baseline && npm run verify:newspaper-activity-equality && npm run verify:linkedin-poll-schedule && npm run verify:newspaper-activity-poll && npm run verify:newspaper-queue-processing && node ./scripts/verify-release.mjs",
@@ -56,21 +57,30 @@
     "verify:no-any": "node ./scripts/verify-no-any.mjs"
   },
   "dependencies": {
+    "@lingo-reader/mobi-parser": "0.4.7",
     "@tabler/icons-react": "^3.24.0",
     "@tanstack/react-virtual": "^3.14.8",
     "@tauri-apps/api": "^2.13.0",
     "@tauri-apps/plugin-dialog": "2.9.0",
     "@tauri-apps/plugin-opener": "2.7.3",
+    "@tesseract.js-data/chi_sim": "1.0.0",
+    "@tesseract.js-data/chi_tra": "1.0.0",
+    "@tesseract.js-data/eng": "1.0.0",
     "@tiptap/core": "3.31.4",
     "@tiptap/extension-list": "3.31.4",
     "@tiptap/markdown": "3.31.4",
     "@tiptap/react": "3.31.4",
     "@tiptap/starter-kit": "3.31.4",
     "@tiptap/suggestion": "3.31.4",
+    "fflate": "0.8.4",
+    "jsqr": "1.4.0",
     "lucide-react": "^0.468.0",
+    "pdfjs-dist": "6.5.438",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
-    "sonner": "^1.7.0"
+    "sonner": "^1.7.0",
+    "tesseract.js": "7.0.0",
+    "tesseract.js-core": "7.0.0"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.0.0",

@@ -1,8 +1,9 @@
+import type { SerialRunner } from "../progress";
 import type { YouTubePlaybackProgress, YouTubeRunVideo } from "./types";
 
 /** Playback position is persisted at most this often while a video plays. */
 export const PROGRESS_SAVE_INTERVAL_MS = 5_000;
-/** A forced save (pause, end, close) is skipped when the position moved less than this. */
+/** Ignore small clock drift on pause, end or close when playback state is unchanged. */
 const FORCED_SAVE_MIN_DELTA_SECONDS = 0.5;
 /** Resume restarts from 0 when this close to the end. */
 const RESUME_END_GUARD_SECONDS = 3;
@@ -21,6 +22,14 @@ export function isSavableSample(sample: PlaybackSample): boolean {
     sample.positionSeconds >= 0 &&
     sample.durationSeconds > 0
   );
+}
+
+function sameProgress(previous: PlaybackSample | null, next: PlaybackSample): boolean {
+  return previous !== null && previous.occurrenceId === next.occurrenceId
+    && previous.durationSeconds === next.durationSeconds
+    && Math.abs(previous.positionSeconds - next.positionSeconds) < FORCED_SAVE_MIN_DELTA_SECONDS
+    && isPlaybackCompleted(previous.positionSeconds, previous.durationSeconds)
+      === isPlaybackCompleted(next.positionSeconds, next.durationSeconds);
 }
 
 /**
@@ -46,12 +55,7 @@ export function createProgressThrottle(intervalMs: number = PROGRESS_SAVE_INTERV
         // in flight, or done). Comparing with the last committed value would
         // drop a pause at 10 while a save of 20 is still pending, and 20
         // would win.
-        return !(
-          lastRequested !== null &&
-          !lastRequestFailed &&
-          lastRequested.occurrenceId === sample.occurrenceId &&
-          Math.abs(lastRequested.positionSeconds - sample.positionSeconds) < FORCED_SAVE_MIN_DELTA_SECONDS
-        );
+        return lastRequestFailed || !sameProgress(lastRequested, sample);
       }
       // A failed attempt waits one interval before the next tick retries, so
       // a persistent failure is not hammered four times a second.
@@ -144,27 +148,6 @@ export function describeVideoProgress(video: YouTubeRunVideo): string | null {
 }
 
 /**
- * Runs saves one after another so two quick saves (for example a pause and a
- * close) reach the writer in the order they were made.
- */
-export function createSerialRunner() {
-  let tail: Promise<unknown> = Promise.resolve();
-  return {
-    /** Resolves once every save queued so far has finished (successfully or not). */
-    drain(): Promise<void> {
-      return tail.then(() => undefined);
-    },
-    run<T>(task: () => Promise<T>): Promise<T> {
-      const result = tail.then(task, task);
-      tail = result.catch(() => undefined);
-      return result;
-    }
-  };
-}
-
-export type SerialRunner = ReturnType<typeof createSerialRunner>;
-
-/**
  * Throttled, ordered, retrying progress saves for one video.
  *
  * - `request` saves when the throttle allows (or `force`) and always resolves
@@ -183,9 +166,12 @@ export function createProgressSaver(options: {
   isClosing?: () => boolean;
 }) {
   let lastCommitted: PlaybackSample | null = null;
-  const commit = (sample: PlaybackSample) => {
+  async function save(sample: PlaybackSample) {
+    // A lost reply leaves the actual position unknown, even after a previous success.
+    lastCommitted = null;
+    await options.save(sample);
     lastCommitted = sample;
-  };
+  }
   const throttle = createProgressThrottle(options.intervalMs);
   const clock = options.now ?? (() => Date.now());
   return {
@@ -195,12 +181,9 @@ export function createProgressSaver(options: {
       if (!throttle.shouldSave(sample, now, force)) return options.runner.drain();
       throttle.markAttempted(sample, now);
       return options.runner
-        .run(() => options.save(sample))
+        .run(() => save(sample))
         .then(
-          () => {
-            throttle.markSaved(now);
-            commit(sample);
-          },
+          () => throttle.markSaved(now),
           (error: unknown) => {
             throttle.markFailed(sample);
             options.onError?.(error);
@@ -208,48 +191,16 @@ export function createProgressSaver(options: {
         )
         .then(() => options.runner.drain());
     },
-    /**
-     * The close save: wait for every queued save first, then, if this exact
-     * position did not commit (it failed, or was never sent), save it once
-     * more. Works even while the session is closing.
-     */
-    async finalize(sample: PlaybackSample): Promise<void> {
-      await options.runner.drain();
-      if (!isSavableSample(sample)) return;
-      if (
-        lastCommitted !== null &&
-        lastCommitted.occurrenceId === sample.occurrenceId &&
-        Math.abs(lastCommitted.positionSeconds - sample.positionSeconds) < FORCED_SAVE_MIN_DELTA_SECONDS
-      ) {
-        return;
-      }
-      try {
-        await options.runner.run(() => options.save(sample));
-        commit(sample);
-      } catch (error) {
-        options.onError?.(error);
-      }
-    }
-  };
-}
-
-/**
- * State shared by every video of one player session: the single save queue
- * (so a switch-away save and the close save are serialized together) and the
- * closing flag. After `beginClose`, navigation and ordinary saves must stop.
- */
-export function createPlaybackSession() {
-  const runner = createSerialRunner();
-  let closing = false;
-  return {
-    runner,
-    isClosing: () => closing,
-    canNavigate: () => !closing,
-    /** Returns false when a close is already under way. */
-    beginClose(): boolean {
-      if (closing) return false;
-      closing = true;
-      return true;
+    // Reserve the close's place immediately. Check for a duplicate after earlier saves settle.
+    finalize(sample: PlaybackSample): Promise<void> {
+      return options.runner.run(async () => {
+        if (!isSavableSample(sample) || sameProgress(lastCommitted, sample)) return;
+        try {
+          await save(sample);
+        } catch (error) {
+          options.onError?.(error);
+        }
+      });
     }
   };
 }
@@ -274,5 +225,3 @@ export function createEndedAdvance(options: { onAdvance: () => void }) {
     }
   };
 }
-
-export type PlaybackSession = ReturnType<typeof createPlaybackSession>;

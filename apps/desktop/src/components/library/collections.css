@@ -1,0 +1,79 @@
+.collection-view { padding-top:16px; }
+.collection-line, .collection-content article, .collection-item, .collection-count label, .collection-up {
+  display:flex; align-items:center; gap:10px; min-width:0;
+}
+.collection-line { justify-content:space-between; flex-wrap:wrap; }
+.collection-layout {
+  margin-top:18px; display:grid; grid-template-columns:clamp(180px,23cqw,276px) minmax(0,1fr);
+  gap:clamp(18px,3cqw,50px); align-items:start;
+}
+.collection-layout nav {
+  display:grid; gap:3px; position:sticky; top:18px; overflow:auto; max-height:82dvh;
+}
+.collection-layout nav button {
+  display:flex; gap:10px; align-items:center; padding:8px 12px; cursor:pointer; text-align:left;
+  border-radius:9px; color:var(--text-muted); font-size:14px; min-height:44px; overflow-wrap:anywhere;
+}
+.collection-layout nav small { margin-left:auto; font-size:12px; font-variant-numeric:tabular-nums; }
+.collection-layout nav button:hover, .collection-item:hover { color:var(--text-main); background:var(--panel-hover); }
+.collection-layout nav button[aria-current] { color:var(--text-main); background:color-mix(in srgb,var(--accent) 10%,transparent); font-weight:600; }
+.collection-layout nav button[aria-current] svg { color:var(--accent); }
+.collection-layout svg { width:17px; height:17px; flex:none; }
+.collection-picker { display:none; }
+.collection-content { min-width:0; }
+.collection-content h2 { flex:1; min-width:0; overflow-wrap:anywhere; }
+.collection-count { margin-block:10px; }
+.collection-count label { gap:2px; }
+.collection-count svg { width:14px; }
+.collection-item > span:last-child small, .collection-count, .collection-up, .collection-hint, .collection-dialog small {
+  color:var(--text-muted); font-size:13px;
+}
+.collection-count small { font-size:13px; }
+.collection-hint { margin-top:8px; overflow-wrap:anywhere; }
+.collection-hint summary { cursor:pointer; line-height:2.5; width:fit-content; }
+.collection-up { cursor:pointer; margin-bottom:8px; gap:5px; overflow-wrap:anywhere; text-align:left; }
+.collection-up:hover { color:var(--text-main); }
+.collection-content article { padding:5px 0; border-top:1px solid var(--border-soft); }
+.collection-item { padding:9px 8px; border-radius:8px; cursor:pointer; text-align:left; flex:1; gap:16px; overflow-wrap:anywhere; }
+.collection-item strong { font-size:15px; font-weight:550; }
+.collection-item > span:last-child small { display:block; margin-top:3px; }
+.collection-item .library-book { flex:0 0 46px; width:46px; }
+.collection-view select, .collection-dialog :is(select,input:not([type=checkbox])) {
+  width:100%; min-width:0; border:1px solid var(--border-strong); border-radius:8px; padding:8px 10px;
+  background:var(--panel-bg); color:var(--text-main); font-size:14px;
+}
+.collection-view :is(button,select), .collection-dialog :is(button,input:not([type=checkbox]),select) { min-height:40px; }
+.collection-view button, .collection-dialog button { min-width:40px; }
+.collection-count select { width:auto; max-width:min(44cqw,230px); border:0; background:transparent; cursor:pointer; }
+.collection-count option { background:var(--panel-bg); }
+.collection-dialog { overflow-wrap:anywhere; }
+.collection-dialog h2 { font-size:18px; line-height:1.35; letter-spacing:-.02em; }
+.collection-dialog :is(form,fieldset,label) { display:grid; gap:12px; min-width:0; grid-template-columns:minmax(0,1fr); }
+.collection-dialog label { font-size:14px; gap:6px; }
+.collection-dialog strong { font-size:15px; font-weight:600; }
+.collection-dialog p[role=alert], .collection-view p[role=alert] { color:var(--danger); }
+.collection-dialog fieldset > .collection-line:last-child { margin-top:6px; }
+.collection-rule { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto; gap:6px; }
+.collection-choices { max-height:32dvh; overflow:auto; }
+.collection-choices label { display:flex; align-items:center; gap:10px; min-height:40px; cursor:pointer; }
+.collection-choices input { width:17px; height:17px; accent-color:var(--accent); flex:none; }
+.collection-view select:focus-visible, .collection-dialog :is(input,select):focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+@container home (max-width:690px) {
+  .collection-layout { grid-template-columns:minmax(0,1fr); }
+  .collection-layout nav { display:none; }
+  .collection-picker { display:block; }
+  .collection-view > .collection-line { gap:3px; }
+  .collection-view > .collection-line button { padding-inline:8px; font-size:13px; }
+  .collection-item { padding-inline:0; gap:10px; }
+}
+@media (max-width:510px) {
+  .collection-dialog { padding:18px; }
+  .collection-rule { grid-template-columns:minmax(0,1fr) auto; }
+  .collection-rule > button { grid-row:1 / 3; grid-column:2; align-self:center; }
+  .collection-rule > :not(button) { grid-column:1; }
+}
+@media (pointer:coarse), (max-width:510px) {
+  .collection-view :is(button,select), .collection-dialog :is(button,select,input:not([type=checkbox])), .collection-choices label { min-height:44px; }
+  .collection-view button, .collection-dialog button { min-width:44px; }
+  .collection-dialog :is(select,input:not([type=checkbox])), .collection-view select { font-size:16px; }
+}

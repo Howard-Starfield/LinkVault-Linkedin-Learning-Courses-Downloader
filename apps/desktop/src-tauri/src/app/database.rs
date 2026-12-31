@@ -21,7 +21,7 @@ use thiserror::Error;
 // Bump this whenever any provider-owned schema changes. Provider migrations run
 // only while advancing this global version, so leaving it unchanged would make
 // existing installations skip new columns that fresh databases already have.
-pub const CURRENT_SCHEMA_VERSION: i32 = 14;
+pub const CURRENT_SCHEMA_VERSION: i32 = 18;
 const DATABASE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const BACKUP_PAGES_PER_STEP: i32 = 128;
 const BACKUP_STEP_PAUSE: Duration = Duration::from_millis(5);
@@ -413,6 +413,16 @@ pub fn initialize(connection: &Connection) -> Result<()> {
     connection.pragma_update(None, "foreign_keys", "ON")?;
     connection.execute_batch(SCHEMA)?;
     crate::newspaper::storage::initialize(connection)?;
+    connection.execute_batch(include_str!("database_migrations/collections_v16.sql"))?;
+    if !connection
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='library_folders'")?
+        .exists([])?
+    {
+        let migration = connection.unchecked_transaction()?;
+        migration.execute_batch(include_str!("database_migrations/discovery_v17.sql"))?;
+        migration.commit()?;
+    }
+    connection.execute_batch(include_str!("database_migrations/ocr_v18.sql"))?;
     crate::app::database_migrations::migrate(connection)?;
     migrate_jobs_download_quizzes(connection)?;
     migrate_jobs_source_url(connection)?;
@@ -661,6 +671,7 @@ pub fn upsert_setting_json(
         ON CONFLICT(key) DO UPDATE SET
             value_json = excluded.value_json,
             updated_at = excluded.updated_at
+        WHERE settings.value_json != excluded.value_json
         "#,
         params![key, value_json, updated_at],
     )?;
@@ -1647,6 +1658,137 @@ mod tests {
     }
 
     #[test]
+    fn persistence_gate_v16_folder_catalog_preserves_provider_labels_and_backup() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("library.sqlite3");
+        let (db, _) = initialize_database(&path).unwrap();
+        db.execute_batch("DROP TABLE library_files; DROP TABLE library_folders;
+            DROP TABLE library_labels;
+            CREATE TABLE library_labels(media TEXT,item_id TEXT,kind TEXT,name TEXT);
+            INSERT INTO library_labels VALUES ('youtube','video','tag','Design');
+            PRAGMA user_version=16;").unwrap();
+        drop(db);
+        let (db, result) = initialize_database(&path).unwrap();
+        let backup = Connection::open(result.backup_path.unwrap()).unwrap();
+        assert_eq!(schema_version(&backup).unwrap(), 16);
+        assert!(backup.prepare("SELECT * FROM library_folders").is_err());
+        assert_eq!(db.query_row("SELECT name FROM library_labels", [], |r| r.get::<_,String>(0)).unwrap(), "Design");
+        db.execute("INSERT INTO library_labels VALUES ('file','sample','tag','Work')", []).unwrap();
+        initialize(&db).unwrap();
+        assert_eq!(db.query_row("SELECT count(*) FROM library_labels", [], |r| r.get::<_,i64>(0)).unwrap(), 2);
+    }
+
+    #[test]
+    fn persistence_gate_v15_clipping_collections_survive_upgrade() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("library.sqlite3");
+        let (db, _) = initialize_database(&path).unwrap();
+        insert_representative_provider_rows(&db);
+        let id = "22222222-2222-4222-8222-222222222222";
+        insert_test_clipping(&db, id, "ready", None);
+        db.execute_batch("DROP TRIGGER library_register_clipping_collection;
+            DROP TABLE library_files; DROP TABLE library_folders;
+            DROP TABLE library_labels; DROP TABLE library_collections; PRAGMA user_version=15;").unwrap();
+        db.execute("INSERT INTO newspaper_clipping_labels VALUES (?1,'collection','Reading'),(?1,'tag','Transit')", [id]).unwrap();
+        drop(db);
+        let (db, result) = initialize_database(&path).unwrap();
+        let backup = Connection::open(result.backup_path.unwrap()).unwrap();
+        assert_eq!(schema_version(&backup).unwrap(), 15);
+        assert!(backup.prepare("SELECT name FROM library_collections").is_err());
+        assert_eq!(db.query_row("SELECT name FROM library_collections", [], |r| r.get::<_,String>(0)).unwrap(), "Reading");
+        assert_eq!(db.query_row("SELECT count(*) FROM newspaper_clipping_labels", [], |r| r.get::<_,i64>(0)).unwrap(), 2);
+        db.execute("INSERT INTO newspaper_clipping_labels VALUES (?1,'collection','New')", [id]).unwrap();
+        assert_eq!(db.query_row("SELECT count(*) FROM library_collections", [], |r| r.get::<_,i64>(0)).unwrap(), 2);
+    }
+
+    #[test]
+    fn persistence_gate_v13_library_survives_upgrade_and_second_startup() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("library.sqlite3");
+        let (db, _) = initialize_database(&path).unwrap();
+        insert_representative_provider_rows(&db);
+        insert_test_clipping(&db, "22222222-2222-4222-8222-222222222222", "ready", None);
+        // Match the last published schema, including a valid downloaded page
+        // so startup runs its normal on-disk verification.
+        let page = dir.path().join("A01.jpg");
+        fs::write(&page, [1u8; 100]).unwrap();
+        db.execute("UPDATE newspaper_batches SET optimize_images=0", [])
+            .unwrap();
+        db.execute(
+            "UPDATE newspaper_jobs SET output_dir=?1, completed_at=11, updated_at=12",
+            [dir.path().to_string_lossy()],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE newspaper_pages SET original_path=?1",
+            [page.to_string_lossy()],
+        )
+        .unwrap();
+        db.execute_batch(
+            "DROP TABLE library_ocr;
+             DROP TABLE library_files;
+             DROP TABLE library_folders;
+             DROP TRIGGER library_register_clipping_collection;
+             DROP TABLE library_labels;
+             DROP TABLE library_collections;
+             DROP TABLE newspaper_clipping_labels;
+             DROP INDEX idx_workflow_terminal_history;
+             PRAGMA user_version=13;",
+        )
+        .unwrap();
+        drop(db);
+
+        let check = |db: &Connection| {
+            let intact: bool = db.query_row(
+                "SELECT j.created_at=10 AND j.updated_at=12 AND j.completed_at=11
+                    AND j.status='completed' AND p.last_page_id='np-page' AND p.furthest_page_index=3
+                    AND EXISTS (SELECT 1 FROM settings WHERE key='app.pref' AND updated_at=10)
+                    AND EXISTS (SELECT 1 FROM newspaper_clippings WHERE note_markdown='note body')
+                 FROM newspaper_jobs j JOIN newspaper_reading_progress p ON p.job_id=j.id
+                 WHERE j.id='np-job'",
+                [],
+                |row| row.get(0),
+            ).unwrap();
+            assert!(intact);
+            assert!(!db
+                .prepare("PRAGMA foreign_key_check")
+                .unwrap()
+                .exists([])
+                .unwrap());
+        };
+        for now in [20, 30] {
+            let (db, result) = initialize_database(&path).unwrap();
+            assert_eq!(schema_version(&db).unwrap(), CURRENT_SCHEMA_VERSION);
+            if now == 20 {
+                let backup = Connection::open(result.backup_path.unwrap()).unwrap();
+                assert_eq!(schema_version(&backup).unwrap(), 13);
+                assert!(backup.prepare("SELECT * FROM library_files").is_err());
+                check(&backup);
+            } else {
+                assert!(result.backup_path.is_none());
+            }
+            crate::newspaper::storage::reconcile_after_restart(&db, now).unwrap();
+            check(&db);
+        }
+    }
+
+    #[test]
+    fn persistence_gate_v14_upgrade_adds_clipping_labels_and_keeps_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.sqlite3");
+        let (db, _) = initialize_database(&path).unwrap();
+        db.execute_batch("DROP TABLE newspaper_clipping_labels; PRAGMA user_version=14;").unwrap();
+        drop(db);
+        let (db, result) = initialize_database(&path).unwrap();
+        let backup = Connection::open(result.backup_path.unwrap()).unwrap();
+        assert_eq!(schema_version(&backup).unwrap(), 14);
+        assert!(backup.prepare("SELECT name FROM newspaper_clipping_labels").is_err());
+        assert_eq!(schema_version(&db).unwrap(), CURRENT_SCHEMA_VERSION);
+        assert_eq!(db.query_row("SELECT count(*) FROM newspaper_clipping_labels", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        assert!(db.execute("INSERT INTO newspaper_clipping_labels VALUES ('absent','tag','news')", []).is_err());
+    }
+
+    #[test]
     fn persistence_gate_new_database_initializes_without_backup() {
         let directory = tempdir().unwrap();
         let db_path = directory.path().join("linkvault.sqlite3");
@@ -1664,6 +1806,32 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().ends_with(".bak"))
             .count();
         assert_eq!(backup_count, 0);
+    }
+
+    #[test]
+    fn persistence_gate_ocr_upgrade_preserves_v17_library_and_backup() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("linkvault.sqlite3");
+        let (db, _) = initialize_database(&path).unwrap();
+        db.execute_batch(
+            "DROP TABLE library_ocr;
+             INSERT INTO library_collections(name) VALUES('Before OCR');
+             PRAGMA user_version=17;",
+        )
+        .unwrap();
+        drop(db);
+        let (db, upgrade) = initialize_database(&path).unwrap();
+        assert!(db.prepare("SELECT text FROM library_ocr").is_ok());
+        let old = Connection::open(upgrade.backup_path.unwrap()).unwrap();
+        assert_eq!(schema_version(&old).unwrap(), 17);
+        assert!(old.prepare("SELECT text FROM library_ocr").is_err());
+        for connection in [&db, &old] {
+            assert!(connection
+                .prepare("SELECT 1 FROM library_collections WHERE name='Before OCR'")
+                .unwrap()
+                .exists([])
+                .unwrap());
+        }
     }
 
     #[test]
@@ -2085,6 +2253,17 @@ mod tests {
                 "missing table {table}"
             );
         }
+    }
+
+    #[test]
+    fn persistence_gate_replay_setting_preserves_change_time() {
+        let connection = initialized_connection();
+        let key = "library.home.sections";
+        for now in [100, 101] {
+            upsert_setting_json(&connection, key, r#"["newspapers"]"#, now).unwrap();
+        }
+        let stored = get_setting(&connection, key).unwrap().unwrap();
+        assert_eq!(stored.updated_at, 100);
     }
 
     #[test]

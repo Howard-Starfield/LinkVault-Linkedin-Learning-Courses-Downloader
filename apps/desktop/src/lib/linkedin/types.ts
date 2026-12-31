@@ -4,6 +4,7 @@ export type VideoSlug = string & { readonly __brand: "VideoSlug" };
 export type LinkedinMediaUrl = string & { readonly __brand: "LinkedinMediaUrl" };
 
 export type PlayerSession = {
+  at?: number;
   course: CourseSlug;
   video: VideoSlug;
 } | null;

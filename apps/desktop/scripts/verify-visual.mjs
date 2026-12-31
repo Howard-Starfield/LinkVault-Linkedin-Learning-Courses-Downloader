@@ -5,7 +5,7 @@ const url = process.env.LINKVAULT_PREVIEW_URL;
 assert.ok(url, "Set LINKVAULT_PREVIEW_URL to a running local LinkedVault preview.");
 const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL || "chrome", headless: true });
 const page = await browser.newPage({ viewport: { width: 1720, height: 960 } });
-await page.goto(url);
+await page.goto(new URL("?preview=desktop", url).href);
 await page.waitForFunction(() => Boolean(document.documentElement.dataset.theme));
 const setupGuide = page.getByRole("button", { name: "Open setup guide", exact: true });
 await setupGuide.click();

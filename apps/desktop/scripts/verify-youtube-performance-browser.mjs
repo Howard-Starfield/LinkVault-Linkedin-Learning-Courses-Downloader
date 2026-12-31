@@ -18,7 +18,7 @@ try {
   page.on("pageerror", error => errors.push(error.message));
   await page.route("**/*", route => route.request().url().startsWith(base)
     ? route.continue() : route.abort());
-  await page.goto(base);
+  await page.goto(base + "?preview=desktop");
   await page.getByLabel("Download YouTube video", { exact: true }).click();
   await page.getByLabel("Public YouTube URL").waitFor();
   const stats = await page.evaluate(async () => {
@@ -97,7 +97,8 @@ try {
     assert.equal(await firstVisible(), clip);
     await page.evaluate(() => window.tick(26));
     await page.locator('.youtube-queue-section-tabs [data-section="queue"] strong').filter({ hasText: "500" }).waitFor();
-    for (const width of [1440, 900, 650]) {
+    // Revisit both layouts after their offscreen row heights have been cached.
+    for (const width of [1440, 900, 650, 900, 650]) {
       await page.setViewportSize({ width, height: 900 });
       await jump(0);
       await page.getByText("Playlist clip 1", { exact: true }).waitFor();

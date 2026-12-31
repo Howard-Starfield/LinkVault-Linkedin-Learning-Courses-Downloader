@@ -159,9 +159,16 @@ export function installClippingLibraryBrowserHarness() {
     async getPage(request) {
       const test = window.__CLIPPING_LIBRARY_TEST__;
       test.pageCalls.push({ ...request, at: performance.now() });
+      const selected = request.label;
+      const matches = !selected ? test.details : test.details.filter(item =>
+        selected.tag ? item.tags?.includes(selected.tag) : item.collections?.includes(selected.collection));
       return {
-        items: test.details.slice(request.offset, request.offset + request.limit).map(summary),
-        total: test.details.length,
+        labels: [
+          ...Array.from(new Set(test.details.flatMap(item => item.collections ?? [])), collection => ({collection})),
+          ...Array.from(new Set(test.details.flatMap(item => item.tags ?? [])), tag => ({tag}))
+        ],
+        items: matches.slice(request.offset, request.offset + request.limit).map(summary),
+        total: matches.length,
         offset: request.offset,
         limit: request.limit
       };

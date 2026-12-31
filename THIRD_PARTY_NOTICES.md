@@ -10,6 +10,18 @@ The applicable license text is preserved in `coursera-dl.LICENSE`.
 Dependency-specific notices and source information are also available from the
 committed npm and Cargo lockfiles.
 
+## Local text recognition
+
+The reader bundles [Tesseract.js](https://github.com/naptha/tesseract.js)
+and [Tesseract.js Core](https://github.com/naptha/tesseract.js-core),
+both 7.0.0. The worker includes the upstream third-party notices and
+the Apache License, Version 2.0. The MIT-licensed
+[`@tesseract.js-data` packages](https://github.com/naptha/tessdata)
+for `eng`, `chi_tra` and `chi_sim` (1.0.0) supply the integerized
+`4.0.0_best_int` models derived from
+[Tesseract Best](https://github.com/tesseract-ocr/tessdata_best),
+distributed under the Apache License, Version 2.0.
+
 ## Unicode normalization
 
 The Newspaper Clippings search index uses `unicode-normalization` 0.1.25 from

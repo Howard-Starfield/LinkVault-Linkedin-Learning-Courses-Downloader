@@ -31,23 +31,63 @@ async function verifyLibraryThumbnails(libraryCanvas) {
 
 async function verifyReaderToolbar(page) {
   const originalViewport = page.viewportSize();
+  const fit = page.getByRole("button", { name: "Fit page width", exact: true });
+  const header = page.locator(".newspaper-reader-header");
+  const more = page.getByRole("button", { name: "Reader tools" });
+  const select = page.getByLabel("Select newspaper page");
+  const waitForPage = (index) => page.waitForFunction((index) => {
+    const image = document.querySelector(`.newspaper-reader-page[data-index="${index}"] img`);
+    const canvas = document.querySelector(".newspaper-reader-canvas").getBoundingClientRect();
+    return document.querySelector('[aria-label="Select newspaper page"]').value === String(index)
+      && image && Math.abs(image.getBoundingClientRect().top - canvas.top) < 2;
+  }, index, { timeout: 3000 });
   const screenshotDirectory = process.env.LINKVAULT_TOOLBAR_SCREENSHOT_DIR;
   if (screenshotDirectory) await mkdir(screenshotDirectory, { recursive: true });
   const measurements = [];
   try {
-    for (const width of [320, 375, 500, 600, 768, 943, 1100, 1280, 1720]) {
+    for (const width of [320, 375, 500, 551, 600, 768, 943, 1001, 1100, 1280, 1720]) {
       await page.setViewportSize({ width, height: 960 });
       await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-      const geometry = await page.locator(".newspaper-reader-header").evaluate((header) => {
+      const compact = width <= 1000;
+      if (compact) {
+        await more.waitFor({ timeout: 3000 });
+        assert.ok(!await fit.isVisible(), "Compact tools did not collapse");
+        await more.click();
+        await fit.waitFor({ timeout: 3000 });
+        assert.ok(await more.evaluate((button) => button.querySelector("svg") && !button.textContent.trim()),
+          "Reader tools must remain an icon when active");
+        assert.ok(await header.evaluate((header) => [...header.querySelectorAll(".reader-glass")].every((glass) => {
+          const box = glass.getBoundingClientRect();
+          const style = getComputedStyle(glass);
+          return box.height <= 34 && style.backdropFilter.includes("blur")
+            && [...glass.querySelectorAll("button")].every(button => {
+              const target = button.getBoundingClientRect();
+              return target.width >= 40 && target.height >= 40 && !button.innerText.trim();
+            });
+        })), "Compact glass should keep small surfaces and full-sized icon targets");
+      }
+      const geometry = await header.evaluate((header) => {
         const bounds = header.getBoundingClientRect();
+        const canvas = document.querySelector('[data-testid="newspaper-reader-scroll"]');
+        const range = header.querySelector("input[type=range]").getBoundingClientRect();
+        const output = header.querySelector("output").getBoundingClientRect();
         const controls = [...header.querySelectorAll("button, select, input")].map((control) => {
           const rect = control.getBoundingClientRect();
+          // The bottom picker is anchored to the canvas. Its tap targets extend
+          // vertically past the compact glass, just like those at the top.
+          const picker = control.closest(".newspaper-reader-pagination")?.getBoundingClientRect();
+          const panel = picker
+            ? new DOMRect(picker.left, picker.top + picker.height / 2 - 24, picker.width, 48)
+            : control.closest(":popover-open")?.getBoundingClientRect() ?? bounds;
           const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
           return {
             label: control.getAttribute("aria-label") ?? control.closest("label")?.textContent.trim() ?? control.textContent.trim(),
             left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom,
             width: rect.width, height: rect.height,
             disabled: control.disabled,
+            contained: rect.left >= panel.left - 1 && rect.right <= panel.right + 1
+              && rect.top >= panel.top - 1 && rect.bottom <= panel.bottom + 1
+              && panel.left >= 0 && panel.right <= innerWidth && panel.top >= 0 && panel.bottom <= innerHeight,
             reachable: Boolean(hit && (hit === control || control.contains(hit)))
           };
         });
@@ -64,29 +104,90 @@ async function verifyReaderToolbar(page) {
         return {
           left: bounds.left, top: bounds.top, right: bounds.right, bottom: bounds.bottom,
           height: bounds.height, scrollWidth: header.scrollWidth, clientWidth: header.clientWidth,
+          overlay: bounds.top === canvas.getBoundingClientRect().top
+            && getComputedStyle(header).pointerEvents === "none",
+          clearZoom: output.bottom <= range.top + 1 || output.left >= range.right - 1,
           controls, collisions
         };
       });
       assert.ok(geometry.right <= width + 1 && geometry.left >= -1, `${width}px: toolbar exceeds the reader viewport`);
       assert.ok(geometry.scrollWidth <= geometry.clientWidth + 1, `${width}px: toolbar has horizontal overflow`);
+      assert.ok(geometry.height <= 64, `${width}px: reader toolbar exceeds one row (${geometry.height}px)`);
+      assert.ok(geometry.overlay, `${width}px: gaps between control groups must pass input to the canvas`);
+      assert.ok(geometry.clearZoom, `${width}px: zoom percentage overlaps the range input`);
       assert.deepEqual(geometry.collisions, [], `${width}px: toolbar controls collide`);
       for (const control of geometry.controls) {
         assert.ok(control.width > 0 && control.height > 0, `${width}px: ${control.label} is hidden`);
-        assert.ok(control.left >= geometry.left - 1 && control.right <= geometry.right + 1
-          && control.top >= geometry.top - 1 && control.bottom <= geometry.bottom + 1,
-        `${width}px: ${control.label} is clipped by the toolbar`);
+        assert.ok(control.contained, `${width}px: ${control.label} is clipped by the toolbar`);
         assert.ok(control.disabled || control.reachable, `${width}px: ${control.label} is covered by another element`);
       }
       await page.getByRole("button", { name: "Zoom in 20 percent", exact: true }).click();
       assert.equal(await page.locator(".newspaper-reader-zoom output").textContent(), "120%");
-      await page.getByRole("button", { name: "Fit page width", exact: true }).click();
+      const before = await fit.boundingBox();
+      await fit.click();
       assert.equal(await page.locator(".newspaper-reader-zoom output").textContent(), "100%");
+      if (width === 375 || width === 1720) {
+        await page.mouse.move(1, 320);
+        if (compact) assert.ok(!await fit.locator(".reader-tool-label").isVisible());
+        else await page.waitForFunction(() => getComputedStyle(document.querySelector('[aria-label="Fit page width"] .reader-tool-label')).opacity === "1");
+        assert.deepEqual(await fit.boundingBox(), before, "Revealing Fit moved its hit target");
+        if (screenshotDirectory) {
+          await page.screenshot({ path: join(screenshotDirectory, `newspaper-toolbar-fit-${width}.png`), animations: "disabled" });
+        }
+      }
       await page.getByLabel("Newspaper page tone").selectOption("dim");
       await page.getByLabel("Newspaper page tone").selectOption("soft");
+      if (compact) {
+        await page.keyboard.press("Escape");
+        await fit.waitFor({ state: "hidden", timeout: 3000 });
+        assert.ok(await more.isVisible(), "Closing tools with Escape also exited the reader");
+      }
+      const picker = await page.locator(".newspaper-reader-pagination").boundingBox();
+      const crop = await page.getByTestId("newspaper-reader-clip").boundingBox();
+      assert.ok(Math.abs(picker.x + picker.width / 2 - width / 2) < 1 && picker.y > 880,
+        "Page picker must float at bottom center at " + width);
+      assert.ok(picker.x + picker.width < crop.x, "Page picker covers Crop at " + width);
+      const start = Number(await select.inputValue());
+      const bounds = () => page.locator(".newspaper-reader-identity, .paper-line").evaluateAll(nodes =>
+        nodes.map(node => node.getBoundingClientRect().toJSON()));
+      const original = await bounds();
       await page.getByRole("button", { name: "Next page", exact: true }).click();
+      await waitForPage(start + 1);
+      const next = await bounds();
       await page.getByRole("button", { name: "Previous page", exact: true }).click();
-      if (screenshotDirectory && [375, 943, 1720].includes(width)) {
-        await page.screenshot({ path: join(screenshotDirectory, `newspaper-toolbar-${width}.png`) });
+      await waitForPage(start);
+      assert.deepEqual(next, original, `${width}px: Next page shifted the header or rail`);
+      assert.deepEqual(await bounds(), original, `${width}px: Previous page shifted the header or rail`);
+      if (!compact) assert.ok(geometry.height <= 54, "Desktop controls did not scale down");
+      if ([375, 943, 1720].includes(width)) {
+        const identity = page.locator(".newspaper-reader-identity");
+        const until = state => identity.waitFor({ state, timeout: 2500 });
+        await page.mouse.move(width / 2, 310);
+        await page.mouse.wheel(0, 120);
+        await until("hidden");
+        assert.deepEqual(await page.locator(".newspaper-reader-pagination").boundingBox(), picker);
+        await page.mouse.wheel(0, -60);
+        await until("visible");
+        await page.mouse.wheel(0, 80);
+        await until("hidden");
+        await page.mouse.click(width / 2, 26);
+        await until("visible");
+        assert.equal(await page.locator(".newspaper-reader-zoom output").textContent(), "100%", "Reveal zoomed the page");
+        await page.mouse.move(width / 2, 310);
+        await page.mouse.wheel(0, -300);
+        await waitForPage(start);
+      }
+      if (screenshotDirectory && [320, 375, 943, 1720].includes(width)) {
+        await page.screenshot({ path: join(screenshotDirectory, `newspaper-toolbar-${width}.png`), animations: "disabled" });
+      }
+      if (width === 375) {
+        assert.ok(await header.evaluate((header) => {
+          const left = header.querySelector(".newspaper-reader-identity").getBoundingClientRect();
+          const right = header.querySelector(".reader-more").getBoundingClientRect();
+          const gap = document.elementFromPoint((left.right + right.left) / 2, left.y + left.height / 2);
+          return gap?.matches('[data-testid="newspaper-reader-page-image"]')
+            && getComputedStyle(header).backgroundColor === "rgba(0, 0, 0, 0)";
+        }), "The first page must be visible and clickable between the floating controls without scrolling");
       }
       measurements.push({ width, height: geometry.height, controls: geometry.controls.length });
     }
@@ -121,7 +222,7 @@ try {
       const items = Array.from({ length: count }, (_, index) => ({
         jobId: `fixture-job-${index}`,
         editionCode: `E${String(index).padStart(3, "0")}`,
-        editionName: `Fixture Edition ${index + 1} with a long publication name`,
+        editionName: count === 8 ? `Paper ${index + 1}` : `Fixture Edition ${index + 1} with a long publication name`,
         publicationDate: `2026-07-${String((index % 25) + 1).padStart(2, "0")}`,
         status: "completed",
         outputDir: "C:\\fixture",
@@ -142,7 +243,7 @@ try {
         id: `fixture-page-${index}`,
         jobId: "fixture-job-0",
         canonicalIndex: index,
-        pageNumber: `A${String(index + 1).padStart(2, "0")}`,
+        pageNumber: `${index % 2 ? "WK" : "A"}${String(index + 1).padStart(2, "0")}`,
         sectionName: null,
         status: "completed",
         mediaUrl: svgUrl(1000, 1600, `Page ${index + 1}`),
@@ -333,6 +434,11 @@ try {
       await libraryOpenButton.click();
     }
     await page.locator('[data-testid="newspaper-reader-page-image"]').first().waitFor();
+    const opening = await page.locator(".newspaper-reader-canvas").evaluate(canvas => {
+      const first = canvas.querySelector('[data-index="0"] img');
+      return first && first.getBoundingClientRect().top - canvas.getBoundingClientRect().top;
+    });
+    assert.ok(opening !== null && Math.abs(opening) < 1, `First page has a ${opening}px gap above it`);
     assert.equal(await page.locator(".newspaper-reader-zoom output").textContent(), "100%");
     assert.equal(await page.getByLabel("Newspaper page tone").inputValue(), "soft");
     const manifestCallsBeforePreferenceRerender = await page.evaluate(
@@ -369,27 +475,29 @@ try {
     });
     await page.waitForFunction(() => {
       const canvasRect = document.querySelector('[data-testid="newspaper-reader-scroll"]')?.getBoundingClientRect();
+      const top = document.querySelector(".newspaper-reader-header").getBoundingClientRect().bottom;
       return canvasRect && [...document.querySelectorAll('[data-testid="newspaper-reader-page-image"]')]
         .some((image) => {
           const rect = image.getBoundingClientRect();
-          return rect.bottom > canvasRect.top && rect.top < canvasRect.bottom;
+          return rect.bottom > top && rect.top < canvasRect.bottom;
         });
     });
     const renderedReader = await page.evaluate(() => {
       const canvas = document.querySelector('[data-testid="newspaper-reader-scroll"]');
       const canvasRect = canvas?.getBoundingClientRect();
       if (!canvas || !canvasRect) return null;
+      const top = document.querySelector(".newspaper-reader-header").getBoundingClientRect().bottom;
       const images = [...document.querySelectorAll('[data-testid="newspaper-reader-page-image"]')];
       const visibleImage = images
         .find((image) => {
           const rect = image.getBoundingClientRect();
-          return rect.bottom > canvasRect.top && rect.top < canvasRect.bottom;
+          return rect.bottom > top && rect.top < canvasRect.bottom;
         });
       return {
         selectedIndex: visibleImage?.closest(".newspaper-reader-page")?.getAttribute("data-index") ?? null,
         activeIndex: document.querySelector('[aria-label="Select newspaper page"]')?.value ?? null,
         scrollTop: canvas.scrollTop,
-        canvas: { top: canvasRect.top, bottom: canvasRect.bottom },
+        canvas: { top, bottom: canvasRect.bottom },
         images: images.map((image) => {
           const rect = image.getBoundingClientRect();
           return { top: rect.top, bottom: rect.bottom };
@@ -413,7 +521,8 @@ try {
       imageBox.width / canvasBox.width >= .96 && imageBox.width / canvasBox.width <= 1.02,
       `Reader did not open near its 100% baseline: ${Math.round((imageBox.width / canvasBox.width) * 100)}%`
     );
-    assert.ok(headerBox && headerBox.height <= 34, `Reader toolbar is ${headerBox?.height ?? 0}px tall`);
+    assert.ok(headerBox && headerBox.height <= 64, `Desktop toolbar must fit one row, got ${headerBox?.height ?? 0}px`);
+    assert.ok(Math.abs(imageBox.y - canvasBox.y) < 2, "Resizing left empty space above the opening page");
     assert.equal(
       await page.locator(".newspaper-reader-header").evaluate((header) => header.scrollWidth <= header.clientWidth),
       true,
@@ -535,7 +644,7 @@ try {
     const restoredImageBox = await readerImage.boundingBox();
     assert.ok(
       restoredImageBox
-        && restoredImageBox.y + restoredImageBox.height > canvasBox.y
+        && restoredImageBox.y + restoredImageBox.height > headerBox.y + headerBox.height
         && restoredImageBox.y < canvasBox.y + canvasBox.height,
       "Click zoom returned to a blank reader viewport"
     );
@@ -620,11 +729,12 @@ try {
     const postProfileViewport = await page.evaluate(() => {
       const canvas = document.querySelector('[data-testid="newspaper-reader-scroll"]');
       const canvasRect = canvas?.getBoundingClientRect();
+      const top = document.querySelector(".newspaper-reader-header").getBoundingClientRect().bottom;
       const images = [...document.querySelectorAll('[data-testid="newspaper-reader-page-image"]')];
       return {
         activeIndex: document.querySelector('[aria-label="Select newspaper page"]')?.value ?? null,
         scrollTop: canvas?.scrollTop ?? -1,
-        canvas: canvasRect ? { top: canvasRect.top, bottom: canvasRect.bottom } : null,
+        canvas: canvasRect ? { top, bottom: canvasRect.bottom } : null,
         images: images.map((image) => {
           const rect = image.getBoundingClientRect();
           return {
@@ -669,6 +779,7 @@ try {
       return window.__NEWSPAPER_PERF__.maxMountedImages;
     });
     assert.ok(maxMountedImages <= 3, `Reader mounted ${maxMountedImages} page images`);
+    await page.mouse.click(page.viewportSize().width / 2, 25);
     await page.getByRole("button", { name: "Back to library" }).click();
     await page.locator(".newspaper-library").waitFor();
     if (editionCount === 500) {

@@ -82,7 +82,7 @@ enum ByteRange {
     Unsatisfiable,
 }
 
-enum MediaError {
+pub(super) enum MediaError {
     BadRequest,
     NotFound,
     Unsupported,
@@ -247,10 +247,29 @@ fn resolve_clipping_thumbnail(
     })
 }
 
-fn resolve_page(
+pub(crate) fn browser_page(
+    db: &Connection,
+    job: &str,
+    page: &str,
+    version: &str,
+) -> Option<(PathBuf, String)> {
+    let (path, mime, _) = resolve_job_page(db, page, version, Some(job)).ok()?;
+    Some((path, mime))
+}
+
+pub(super) fn resolve_page(
     connection: &Connection,
     page_id: &str,
     requested_version: &str,
+) -> Result<(PathBuf, String, String), MediaError> {
+    resolve_job_page(connection, page_id, requested_version, None)
+}
+
+fn resolve_job_page(
+    connection: &Connection,
+    page_id: &str,
+    requested_version: &str,
+    job: Option<&str>,
 ) -> Result<(PathBuf, String, String), MediaError> {
     let record = connection
         .query_row(
@@ -258,8 +277,9 @@ fn resolve_page(
              FROM newspaper_pages p
              JOIN newspaper_jobs j ON j.id = p.job_id
              WHERE p.id = ?1 AND p.status = 'completed'
+               AND (?2 IS NULL OR p.job_id = ?2)
                AND COALESCE(p.optimized_path, p.original_path) IS NOT NULL",
-            params![page_id],
+            params![page_id, job],
             |row| {
                 Ok((
                     PathBuf::from(row.get::<_, String>(0)?),
@@ -331,7 +351,7 @@ fn resolve_thumbnail(
     ))
 }
 
-fn valid_id(value: &str) -> bool {
+pub(crate) fn valid_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 200
         && value

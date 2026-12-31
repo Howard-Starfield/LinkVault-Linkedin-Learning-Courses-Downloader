@@ -11,9 +11,9 @@ use rusqlite::{params, Connection, OptionalExtension, Result};
 
 use super::clipping_draft_repository::{self as draft_repository, DraftCheckpointAck};
 use super::clipping_models::{
-    escape_like_pattern, normalize_search_text, ClippingAssetState, ClippingRoot, ClippingRootKind,
-    ClippingSourceKind, ClippingSummary, NewspaperClipping, NewspaperClippingListQuery,
-    NewspaperClippingSort,
+    escape_like_pattern, normalize_search_text, ClippingAnnotation, ClippingAssetState,
+    ClippingLabel, ClippingRoot, ClippingRootKind, ClippingSourceKind, ClippingSummary,
+    NewspaperClipping, NewspaperClippingListQuery, NewspaperClippingSort,
 };
 
 /// Registration payload for the `creating` row (CREATE-STATE-002). The
@@ -190,6 +190,14 @@ const CLIPPING_COLUMNS: &str = "id, source_job_id, source_page_id,
     asset_error_code, title, note_markdown, revision, created_at, updated_at";
 
 pub fn insert_creating(connection: &Connection, record: &NewClippingRecord) -> Result<()> {
+    insert_annotated(connection, record, &ClippingAnnotation::default())
+}
+
+pub fn insert_annotated(
+    connection: &Connection,
+    record: &NewClippingRecord,
+    annotation: &ClippingAnnotation,
+) -> Result<()> {
     connection.execute_batch("SAVEPOINT clipping_insert_search_document")?;
     let result = (|| {
         connection.execute(
@@ -197,7 +205,7 @@ pub fn insert_creating(connection: &Connection, record: &NewClippingRecord) -> R
                 "INSERT INTO newspaper_clippings ({CLIPPING_COLUMNS})
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
                      ?14, ?15, ?16, ?17, ?18, ?19, 'image/webp', ?16, ?17, ?20, ?21,
-                     1, 'creating', NULL, ?22, '', 1, ?23, ?23)"
+                     1, 'creating', NULL, ?22, ?24, 1, ?23, ?23)"
             ),
             params![
                 record.id,
@@ -223,14 +231,27 @@ pub fn insert_creating(connection: &Connection, record: &NewClippingRecord) -> R
                 record.asset_checksum_sha256,
                 record.title,
                 record.now,
+                annotation.note_markdown,
             ],
         )?;
         let rowid = connection.last_insert_rowid();
+        for (kind, names) in [
+            ("tag", &annotation.tags),
+            ("collection", &annotation.collections),
+        ] {
+            for name in names {
+                connection.execute(
+                    "INSERT INTO newspaper_clipping_labels(clipping_id,kind,name) VALUES (?1,?2,?3)
+                     ON CONFLICT(clipping_id,kind,name) DO NOTHING",
+                    params![record.id, kind, name],
+                )?;
+            }
+        }
         insert_normalized_search_document(
             connection,
             rowid,
             &record.title,
-            "",
+            &annotation.note_markdown,
             &record.edition_name_snapshot,
             &record.edition_code_snapshot,
         )
@@ -873,6 +894,22 @@ pub fn source_available(
     )
 }
 
+pub fn list_labels(connection: &Connection) -> Result<Vec<ClippingLabel>> {
+    let mut statement = connection.prepare(
+        "SELECT DISTINCT kind, name FROM newspaper_clipping_labels
+         WHERE clipping_id IN (SELECT id FROM newspaper_clippings WHERE asset_state IN ('ready','missing'))
+         ORDER BY kind, name"
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok(if row.get::<_, String>(0)? == "tag" {
+            ClippingLabel::Tag(row.get(1)?)
+        } else {
+            ClippingLabel::Collection(row.get(1)?)
+        })
+    })?;
+    rows.collect()
+}
+
 /// Paged, searched, sorted list over publicly visible clippings
 /// (FR-READ-001..003, D-019 bound escaped LIKE). Returns the page of
 /// summaries plus the total visible count for deterministic pagination.
@@ -880,9 +917,23 @@ pub fn list_clippings(
     connection: &Connection,
     query: &NewspaperClippingListQuery,
 ) -> Result<(Vec<ClippingSummary>, u32)> {
-    let has_search = !query.query.is_empty();
-    let pattern = format!("%{}%", escape_like_pattern(&query.query));
-    let where_sql = if has_search {
+    let has_search = query.label.is_some() || !query.query.is_empty();
+    let pattern;
+    let where_sql = if let Some(label) = &query.label {
+        match label {
+            ClippingLabel::Tag(name) => {
+                pattern = name.clone();
+                "asset_state IN ('ready','missing') AND id IN
+                  (SELECT clipping_id FROM newspaper_clipping_labels WHERE kind='tag' AND name=?1)"
+            }
+            ClippingLabel::Collection(name) => {
+                pattern = name.clone();
+                "asset_state IN ('ready','missing') AND id IN
+                  (SELECT clipping_id FROM newspaper_clipping_labels WHERE kind='collection' AND name=?1)"
+            }
+        }
+    } else if has_search {
+        pattern = format!("%{}%", escape_like_pattern(&query.query));
         "asset_state IN ('ready', 'missing')
          AND (title LIKE ?1 ESCAPE '\\'
               OR note_markdown LIKE ?1 ESCAPE '\\'
@@ -891,6 +942,7 @@ pub fn list_clippings(
               OR publication_date_snapshot LIKE ?1 ESCAPE '\\'
               OR page_number_snapshot LIKE ?1 ESCAPE '\\')"
     } else {
+        pattern = String::new();
         "asset_state IN ('ready', 'missing')"
     };
     let total: u32 = if has_search {
@@ -1626,6 +1678,8 @@ fn load_fuzzy_note_window(
 /// (specification 02 section 11). Absolute paths are never returned; media
 /// URLs are derived by the command layer from the asset version.
 pub struct ClippingDetail {
+    pub tags: Vec<String>,
+    pub collections: Vec<String>,
     pub clipping: NewspaperClipping,
     pub source_available: bool,
 }
@@ -1639,7 +1693,22 @@ pub fn load_detail(connection: &Connection, id: &str) -> Result<Option<ClippingD
         clipping.source_job_id.as_deref(),
         clipping.source_page_id.as_deref(),
     )?;
+    let mut statement = connection.prepare(
+        "SELECT kind, name FROM newspaper_clipping_labels WHERE clipping_id=?1 ORDER BY name",
+    )?;
+    let mut tags = Vec::new();
+    let mut collections = Vec::new();
+    let mut rows = statement.query([id])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(0)? == "tag" {
+            tags.push(row.get(1)?);
+        } else {
+            collections.push(row.get(1)?);
+        }
+    }
     Ok(Some(ClippingDetail {
+        tags,
+        collections,
         clipping,
         source_available: available,
     }))

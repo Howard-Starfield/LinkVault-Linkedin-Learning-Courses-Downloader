@@ -104,7 +104,7 @@ pub(super) fn is_valid_id(id: &str) -> bool {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum PlaybackError {
+pub(crate) enum PlaybackError {
     RunNotFound,
     ItemNotFound,
     Database,
@@ -223,18 +223,7 @@ pub(super) fn locate_item_files(
     output_root: &str,
     item: &TransientWorkItem,
 ) -> Result<ItemFiles, Unavailable> {
-    let root = validate_output_root_for_read(Path::new(output_root))
-        .map_err(|_| Unavailable::RootMissing)?;
-    let item_name = published_item_name(root.path(), item.ordinal, &item.title, &item.video_id)
-        .map_err(|_| Unavailable::FolderMissing)?;
-    let lease = match root.existing_item_lease(&item_name) {
-        Ok(Some(lease)) => lease,
-        Ok(None) => return Err(Unavailable::FolderMissing),
-        Err(_) => return Err(Unavailable::Unsafe),
-    };
-
-    let manifest = read_manifest(&lease, item)?;
-
+    let (lease, manifest, canonical) = open_manifest(output_root, item)?;
     let mut files = ItemFiles::default();
     for artifact in &manifest.artifacts {
         let slot = match artifact.kind {
@@ -246,9 +235,8 @@ pub(super) fn locate_item_files(
         if slot.is_some() {
             continue;
         }
-        match verify_artifact(&lease, root.canonical_path(), artifact) {
+        match verify_artifact(&lease, &canonical, artifact) {
             Ok(file) => *slot = Some(file),
-            // Captions are optional: a bad caption file only drops captions.
             Err(error) if matches!(artifact.kind, ManifestArtifactKind::Media) => {
                 return Err(error)
             }
@@ -259,6 +247,95 @@ pub(super) fn locate_item_files(
         return Err(Unavailable::NoVideo);
     }
     Ok(files)
+}
+
+fn open_manifest(
+    output_root: &str,
+    item: &TransientWorkItem,
+) -> Result<
+    (
+        ExistingOutputDirectoryLease,
+        YouTubeArtifactManifest,
+        std::path::PathBuf,
+    ),
+    Unavailable,
+> {
+    let root = validate_output_root_for_read(Path::new(output_root))
+        .map_err(|_| Unavailable::RootMissing)?;
+    let item_name = published_item_name(root.path(), item.ordinal, &item.title, &item.video_id)
+        .map_err(|_| Unavailable::FolderMissing)?;
+    let lease = match root.existing_item_lease(&item_name) {
+        Ok(Some(lease)) => lease,
+        Ok(None) => return Err(Unavailable::FolderMissing),
+        Err(_) => return Err(Unavailable::Unsafe),
+    };
+
+    let manifest = read_manifest(&lease, item)?;
+    Ok((lease, manifest, root.canonical_path().to_owned()))
+}
+
+// Search also covers transcript-only downloads and alternate languages.
+// Keep path and manifest validation inside the provider, as for playback.
+pub(crate) fn visit_search_text(
+    db: &Connection,
+    id: &str,
+    mut visit: impl FnMut(&str, &str, &str) -> bool,
+) -> Result<usize, PlaybackError> {
+    let run = load_run(db, id)?;
+    let mut skipped = 0;
+    for item in run
+        .request
+        .work_items
+        .iter()
+        .filter(|i| is_valid_id(&i.occurrence_id))
+    {
+        if !visit(&item.title, &item.occurrence_id, "") {
+            break;
+        }
+        let Ok((lease, manifest, root)) = open_manifest(&run.output_root, item) else {
+            skipped += 1;
+            continue;
+        };
+        let mut normalized = std::collections::HashSet::new();
+        for json in [true, false] {
+            for artifact in &manifest.artifacts {
+                let base = match artifact.kind {
+                    ManifestArtifactKind::TranscriptJson if json => {
+                        artifact.relative_path.strip_suffix(".transcript.json")
+                    }
+                    ManifestArtifactKind::Vtt if !json => {
+                        artifact.relative_path.strip_suffix(".vtt")
+                    }
+                    _ => continue,
+                };
+                let Some(base) = base else { continue };
+                if normalized.contains(base) {
+                    continue;
+                }
+                let text = verify_artifact(&lease, &root, artifact)
+                    .ok()
+                    .and_then(|file| {
+                        if json {
+                            generated_subtitles(&file)
+                        } else {
+                            read_bounded(&file.file, file.len, MAX_SUBTITLE_BYTES as u64)
+                        }
+                    })
+                    .and_then(|bytes| String::from_utf8(bytes).ok());
+                let Some(text) = text else {
+                    skipped += 1;
+                    continue;
+                };
+                if json {
+                    normalized.insert(base);
+                }
+                if !visit(&item.title, &item.occurrence_id, &text) {
+                    return Ok(skipped);
+                }
+            }
+        }
+    }
+    Ok(skipped)
 }
 
 fn is_not_found(error: &SafeOutputError) -> bool {
@@ -546,7 +623,7 @@ fn read_progress_rows(
         .map_err(|_| PlaybackError::Database)
 }
 
-pub(super) fn list_run_videos(
+pub(crate) fn list_run_videos(
     connection: &Connection,
     run_id: &str,
 ) -> Result<Vec<YouTubeRunVideo>, PlaybackError> {
@@ -664,7 +741,7 @@ fn write_context() -> DatabaseWriteContext {
     }
 }
 
-pub(super) fn save_progress(
+pub(crate) fn save_progress(
     db_path: &Path,
     writer: &DatabaseWriter,
     request: SaveYouTubePlaybackProgressRequest,
@@ -685,7 +762,7 @@ pub(super) fn save_progress(
     let run_id = request.run_id;
     let occurrence_id = request.occurrence_id;
     writer
-        .execute(write_context(), move |connection| {
+        .execute_grouped(write_context(), move |connection| {
             connection.execute(
                 "INSERT INTO youtube_playback_progress (
                     run_id, occurrence_id, position_seconds, duration_seconds, completed, updated_at
@@ -694,7 +771,10 @@ pub(super) fn save_progress(
                     position_seconds = excluded.position_seconds,
                     duration_seconds = excluded.duration_seconds,
                     completed = excluded.completed,
-                    updated_at = excluded.updated_at",
+                    updated_at = excluded.updated_at
+                 WHERE position_seconds != excluded.position_seconds
+                    OR duration_seconds != excluded.duration_seconds
+                    OR completed != excluded.completed",
                 params![run_id, occurrence_id, position, duration, completed, now],
             )?;
             Ok::<(), DatabaseWriteError>(())

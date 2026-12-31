@@ -140,7 +140,12 @@ fn one_failed_page_does_not_retain_successfully_converted_sources() {
     }
     drop(connection);
 
-    optimization_service::optimize_job(&db_path, &job).unwrap();
+    optimization_service::optimize_job(
+        &db_path,
+        &optimization_service::test_writer(&db_path),
+        &job,
+    )
+    .unwrap();
 
     assert!(valid_path.with_extension("webp").exists());
     assert!(
@@ -345,7 +350,9 @@ fn queue_controls_are_persisted_and_removal_deletes_downloaded_files_and_identit
     assert_eq!(persisted_order, reordered);
 
     assert_eq!(
-        job_service::set_pause(&connection, &first.id, true, 101).unwrap(),
+        job_service::set_pause(&connection, &first.id, true, 101)
+            .unwrap()
+            .unwrap(),
         "queued"
     );
     let paused: bool = connection
@@ -393,9 +400,11 @@ fn queue_controls_are_persisted_and_removal_deletes_downloaded_files_and_identit
         )
         .unwrap();
 
-    let (_, previous_status) =
-        job_service::delete_with_connection(&mut connection, &second.id).unwrap();
-    assert_eq!(previous_status, "completed");
+    job_service::delete_with_connection(&mut connection, &second.id)
+        .unwrap()
+        .unwrap()
+        .finish()
+        .unwrap();
     assert!(
         !Path::new(&second.output_dir).exists(),
         "trash must remove the exact downloaded edition directory"
@@ -643,6 +652,251 @@ fn a_new_batch_restores_a_legacy_dismissed_completed_edition() {
 }
 
 #[test]
+fn persistence_gate_retry_reopens_terminal_batch_atomically() {
+    let directory = tempdir().unwrap();
+    let db_path = directory.path().join("test.db");
+    let (mut db, _) = crate::cache::initialize_database(&db_path).unwrap();
+    let job = batch_service::create_with_connection(
+        &mut db,
+        request(&directory.path().join("papers"), "2026-07-24"),
+    )
+    .unwrap()
+    .jobs
+    .remove(0);
+    let writer = optimization_service::test_writer(&db_path);
+    let retry = || job_service::retry(&writer, job.id.clone());
+    db.execute("INSERT INTO newspaper_pages (id, job_id, page_number, source_url, status, created_at, updated_at)
+                VALUES ('missing', ?1, 'A01', 'test', 'failed', 1, 1)", [&job.id]).unwrap();
+    db.execute_batch(
+        "UPDATE newspaper_jobs SET status='partial', failed_count=1, completed_at=1;
+         UPDATE newspaper_batches SET status='completed_with_warnings', completed_at=1;
+         CREATE TRIGGER reject_reopen BEFORE UPDATE ON newspaper_batches
+         BEGIN SELECT RAISE(ABORT, 'reopen failed'); END;",
+    )
+    .unwrap();
+    assert!(retry().unwrap_err().contains("reopen failed"));
+    assert_eq!(
+        db.query_row("SELECT status FROM newspaper_pages", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "failed"
+    );
+    assert_eq!(
+        super::job_repository::find(&db, &job.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        "partial"
+    );
+    db.execute_batch("DROP TRIGGER reject_reopen").unwrap();
+    assert_eq!(retry().unwrap(), 1);
+    assert_eq!(
+        queue_service::next_due_job(&db).unwrap().unwrap().0.id,
+        job.id
+    );
+    assert_eq!(retry().unwrap(), 0);
+
+    // A failed manifest never created page rows.
+    db.execute_batch(
+        "DELETE FROM newspaper_pages;
+        UPDATE newspaper_jobs SET status='unavailable';
+        UPDATE newspaper_batches SET status='failed';",
+    )
+    .unwrap();
+    assert_eq!(retry().unwrap(), 0);
+    assert_eq!(
+        queue_service::next_due_job(&db).unwrap().unwrap().0.id,
+        job.id
+    );
+    for status in ["paused", "cancelled"] {
+        db.execute("UPDATE newspaper_batches SET status=?1", [status])
+            .unwrap();
+        db.execute("UPDATE newspaper_jobs SET status='failed'", [])
+            .unwrap();
+        assert_eq!(retry().unwrap(), 0);
+        assert!(queue_service::next_due_job(&db).unwrap().is_none());
+        assert_eq!(
+            super::job_repository::find(&db, &job.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "failed"
+        );
+    }
+    writer.shutdown().unwrap();
+}
+
+#[tokio::test]
+async fn persistence_gate_retry_preserves_verified_pages_and_repairs_missing_files() {
+    use super::client::NewspaperClient;
+    use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
+
+    let directory = tempdir().unwrap();
+    let db_path = directory.path().join("test.db");
+    let (mut db, _) = crate::cache::initialize_database(&db_path).unwrap();
+    let mut batch = request(&directory.path().join("papers"), "2026-07-24");
+    batch.optimize_images = false;
+    let job = batch_service::create_with_connection(&mut db, batch)
+        .unwrap()
+        .jobs
+        .remove(0);
+    let writer = optimization_service::test_writer(&db_path);
+    let server = MockServer::start().await;
+    let client = NewspaperClient::for_test(server.uri().parse().unwrap());
+    let pages: Vec<_> = (1..=5)
+        .map(|i| {
+            serde_json::json!({
+                "pageno": format!("A0{i}"), "pagefile": format!("/A0{i}.jpg")
+            })
+        })
+        .collect();
+    Mock::given(path("/pub/ny/NY-2026-07-24.json"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"sessions":[{"pages":pages}]})),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+    let output = Path::new(&job.output_dir);
+    std::fs::create_dir_all(output).unwrap();
+    for i in 1..=4 {
+        image::RgbImage::new(20, 24)
+            .save(output.join(format!("A0{i}.jpg")))
+            .unwrap();
+    }
+    let cancelled = Default::default();
+    let first = queue_service::process_job(&db_path, &writer, &client, job.clone(), &cancelled)
+        .await
+        .unwrap();
+    assert_eq!(first.status, "partial");
+    // A02 retains its original. A03 has only the optimized WebP left.
+    let webp = encode_test_webp(20, 24);
+    for page in ["A02", "A03"] {
+        let path = output.join(format!("{page}.webp"));
+        std::fs::write(&path, &webp).unwrap();
+        db.execute(
+            "UPDATE newspaper_pages SET optimized_path=?1, final_bytes=?2,
+            media_version=3 WHERE page_number=?3",
+            params![path.to_string_lossy(), webp.len(), page],
+        )
+        .unwrap();
+    }
+    std::fs::remove_file(output.join("A03.jpg")).unwrap();
+    // A04 lost its original and the optimized copy is damaged.
+    std::fs::remove_file(output.join("A04.jpg")).unwrap();
+    let broken = output.join("A04.webp");
+    std::fs::write(&broken, vec![0; webp.len()]).unwrap();
+    db.execute(
+        "UPDATE newspaper_pages SET optimized_path=?1, final_bytes=?2 WHERE page_number='A04'",
+        params![broken.to_string_lossy(), webp.len()],
+    )
+    .unwrap();
+    db.execute_batch("INSERT INTO newspaper_optimization_tasks
+        (page_id, job_id, status, attempts, source_path, output_path, updated_at)
+        SELECT id, job_id, 'succeeded', 1, original_path, optimized_path, 1
+        FROM newspaper_pages WHERE page_number='A04';
+        CREATE TRIGGER protect_verified BEFORE UPDATE ON newspaper_pages
+        WHEN OLD.page_number IN ('A01','A02','A03') BEGIN SELECT RAISE(ABORT, 'rewrote verified page'); END;").unwrap();
+    for page in ["A04", "A05"] {
+        Mock::given(path(format!("/{page}.jpg")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(std::fs::read(output.join("A01.jpg")).unwrap()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    assert_eq!(job_service::retry(&writer, job.id.clone()).unwrap(), 1);
+    let finished = queue_service::process_job(&db_path, &writer, &client, job.clone(), &cancelled)
+        .await
+        .unwrap();
+    assert_eq!(finished.status, "completed");
+    assert_eq!((finished.completed_count, finished.failed_count), (5, 0));
+    assert_eq!(server.received_requests().await.unwrap().len(), 5);
+    assert!(!output.join("A03.jpg").exists());
+    assert!(output.join("A04.jpg").exists());
+    let repaired: bool = db
+        .query_row(
+            "SELECT p.optimized_path IS NULL AND t.status = 'pending' AND t.attempts = 0
+         FROM newspaper_pages p JOIN newspaper_optimization_tasks t ON p.id = t.page_id
+         WHERE p.page_number = 'A04'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(repaired);
+    writer.shutdown().unwrap();
+}
+
+#[test]
+fn newspaper_writer_rolls_back_retry_and_failed_removal_without_losing_the_edition() {
+    let directory = tempdir().unwrap();
+    let db_path = directory.path().join("test.db");
+    let (mut connection, _) = crate::cache::initialize_database(&db_path).unwrap();
+    let job = batch_service::create_with_connection(
+        &mut connection,
+        request(&directory.path().join("papers"), "2026-07-24"),
+    )
+    .unwrap()
+    .jobs
+    .remove(0);
+    let page = Path::new(&job.output_dir).join("page.jpg");
+    std::fs::create_dir_all(&job.output_dir).unwrap();
+    std::fs::write(&page, b"original").unwrap();
+    let writer = DatabaseWriter::start(db_path, DatabaseDiagnostics::default()).unwrap();
+    let id = job.id;
+    let seed = id.clone();
+    job_service::write(&writer, "removal_fixture", move |db| {
+        db.execute("INSERT INTO newspaper_pages (id,job_id,page_number,source_url,status,created_at,updated_at)
+            VALUES ('failed-page',?1,'A01','test','failed',1,1)", [&seed]).unwrap();
+        db.execute("UPDATE newspaper_jobs SET status='failed' WHERE id=?1", [&seed]).unwrap();
+        db.execute_batch("CREATE TRIGGER reject_retry BEFORE UPDATE ON newspaper_jobs
+            BEGIN SELECT RAISE(ABORT, 'retry rejected'); END;
+            CREATE TABLE deferred_check(id TEXT REFERENCES newspaper_jobs(id) DEFERRABLE INITIALLY DEFERRED);
+            CREATE TRIGGER reject_delete AFTER DELETE ON newspaper_jobs
+            BEGIN INSERT INTO deferred_check VALUES(OLD.id); END;").unwrap();
+        Ok(())
+    }).unwrap();
+    assert!(job_service::retry(&writer, id.clone())
+        .unwrap_err()
+        .contains("retry rejected"));
+    let status: String = connection
+        .query_row(
+            "SELECT status FROM newspaper_pages WHERE id='failed-page'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "failed");
+    let remove = id.clone();
+    let result = job_service::write(&writer, "remove_newspaper_job", move |db| {
+        job_service::delete_with_connection(db, &remove)
+    });
+    assert!(matches!(result, Err(message) if message.contains("FOREIGN KEY")));
+    assert_eq!(std::fs::read(page).unwrap(), b"original");
+    assert!(connection
+        .query_row(
+            "SELECT 1 FROM newspaper_jobs WHERE id=?1",
+            [&id],
+            |_| Ok(())
+        )
+        .is_ok());
+    assert!(job_service::write(&writer, "absent_job", |db| {
+        job_service::delete_with_connection(db, "absent")
+    })
+    .unwrap()
+    .is_none());
+    assert_eq!(writer.stats().failed, 2);
+    writer.shutdown().unwrap();
+    assert_eq!(
+        job_service::retry(&writer, id).unwrap_err(),
+        "WRITER_CLOSED"
+    );
+}
+
+#[test]
 fn removal_refuses_an_active_download() {
     let directory = tempdir().unwrap();
     let db_path = directory.path().join("test.db");
@@ -800,7 +1054,10 @@ fn reading_progress_resumes_last_page_without_regressing_furthest_page() {
     assert_eq!(backward.furthest_page_index, 2);
     assert_eq!(backward.read_page_count, 2);
     let repeated = reader_service::save_progress(&writer, &job.id, "reading-page-0", 12).unwrap();
-    assert_eq!(repeated.read_page_count, 2);
+    assert_eq!(
+        repeated, backward,
+        "a duplicate flush must not change recency"
+    );
     let completed_coverage =
         reader_service::save_progress(&writer, &job.id, "reading-page-1", 13).unwrap();
     assert_eq!(completed_coverage.furthest_page_index, 2);
@@ -837,6 +1094,9 @@ fn reading_progress_resumes_last_page_without_regressing_furthest_page() {
          BEGIN SELECT RAISE(ABORT, 'injected reading progress failure'); END;",
         )
         .unwrap();
+    // Losing the acknowledgement and resending the same page must not update the summary.
+    let replay = reader_service::save_progress(&writer, &job.id, "reading-page-1", 14).unwrap();
+    assert_eq!(replay, completed_coverage);
     assert!(
         reader_service::save_progress(&writer, &job.id, "reading-page-3", 14)
             .unwrap_err()
@@ -867,6 +1127,21 @@ fn reading_progress_resumes_last_page_without_regressing_furthest_page() {
     connection
         .execute_batch("DROP TRIGGER reject_reading_progress")
         .unwrap();
+    let delayed = reader_service::save_progress(&writer, &job.id, "reading-page-0", 9).unwrap();
+    assert_eq!(
+        delayed, completed_coverage,
+        "a late flush must not undo a deliberate move"
+    );
+    let late_forward =
+        reader_service::save_progress(&writer, &job.id, "reading-page-3", 9).unwrap();
+    assert_eq!(late_forward.last_page_id, completed_coverage.last_page_id);
+    assert_eq!(late_forward.updated_at, completed_coverage.updated_at);
+    assert_eq!(late_forward.furthest_page_index, 3);
+    assert_eq!(late_forward.read_page_count, 4);
+    // Two intentional moves can have the same wall-clock timestamp.
+    reader_service::save_progress(&writer, &job.id, "reading-page-3", 13).unwrap();
+    let rewind = reader_service::save_progress(&writer, &job.id, "reading-page-1", 13).unwrap();
+    assert_eq!(rewind, late_forward);
     writer.shutdown().unwrap();
     assert_eq!(
         reader_service::save_progress(&writer, &job.id, "reading-page-0", 15).unwrap_err(),
@@ -874,7 +1149,7 @@ fn reading_progress_resumes_last_page_without_regressing_furthest_page() {
     );
     assert_eq!(
         reader_service::list_progress(&connection).unwrap(),
-        vec![completed_coverage]
+        vec![late_forward]
     );
 
     connection
@@ -957,6 +1232,71 @@ fn reader_manifest_stays_non_blocking_while_background_backfill_enriches_dimensi
         )
         .unwrap();
     assert_eq!(after, (Some(320), Some(480)));
+}
+
+#[test]
+fn persistence_gate_page_result_and_edition_totals_commit_together() {
+    let directory = tempdir().unwrap();
+    let db_path = directory.path().join("test.db");
+    let (mut db, _) = crate::cache::initialize_database(&db_path).unwrap();
+    let job = batch_service::create_with_connection(
+        &mut db,
+        request(&directory.path().join("papers"), "2026-07-24"),
+    )
+    .unwrap()
+    .jobs
+    .remove(0);
+    db.execute(
+        "INSERT INTO newspaper_pages
+         (id, job_id, page_number, source_url, status, created_at, updated_at)
+         VALUES ('page', ?1, 'A01', 'test://page', 'pending', 1, 1)",
+        [&job.id],
+    )
+    .unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_totals BEFORE UPDATE OF completed_count ON newspaper_jobs
+         BEGIN SELECT RAISE(ABORT, 'totals failed'); END;",
+    )
+    .unwrap();
+    let writer = optimization_service::test_writer(&db_path);
+    let save =
+        |result| queue_service::save_page_result(&writer, job.id.clone(), "A01".into(), result);
+    let page = super::downloader::DownloadedPage {
+        path: directory.path().join("A01.jpg"),
+        size_bytes: 123,
+        checksum_sha256: "checksum".into(),
+        width: 100,
+        height: 200,
+    };
+    let state = || -> (String, i64, i64, i64, i64, i64, i64) {
+        db.query_row(
+            "SELECT p.status, p.attempts, p.media_version, j.completed_count, j.failed_count,
+                    j.original_bytes, j.final_bytes
+             FROM newspaper_pages p JOIN newspaper_jobs j ON p.job_id = j.id WHERE p.id = 'page'",
+            [],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    for result in [Ok(page.clone()), Err("timeout".into())] {
+        assert!(save(result).unwrap_err().contains("totals failed"));
+        assert_eq!(state(), ("pending".into(), 0, 1, 0, 0, 0, 0));
+    }
+    db.execute_batch("DROP TRIGGER reject_totals").unwrap();
+    save(Err("timeout".into())).unwrap();
+    assert_eq!(state(), ("failed".into(), 1, 1, 0, 1, 0, 0));
+    save(Ok(page)).unwrap();
+    assert_eq!(state(), ("completed".into(), 2, 2, 1, 0, 123, 123));
 }
 
 #[test]
@@ -1074,11 +1414,7 @@ fn due_last_seven_days_schedule_materializes_the_rolling_window() {
     let today = Zoned::now().date();
     assert_eq!(
         window,
-        (
-            7,
-            (today - 6.days()).to_string(),
-            today.to_string()
-        )
+        (7, (today - 6.days()).to_string(), today.to_string())
     );
     connection
         .execute("UPDATE workflow_runs SET state = 'succeeded'", [])
@@ -1211,7 +1547,8 @@ fn repair_renames_legacy_php_image_and_runs_optimization() {
         .unwrap();
     drop(connection);
 
-    let result = archive_service::repair(&db_path).unwrap();
+    let result =
+        archive_service::repair(&db_path, &optimization_service::test_writer(&db_path)).unwrap();
 
     assert_eq!(result.renamed_files, 1);
     assert_eq!(result.optimized_jobs, 1);
@@ -1310,7 +1647,8 @@ fn repair_removes_only_valid_redundant_jpeg_sources() {
     }
     drop(connection);
 
-    let result = archive_service::repair(&db_path).unwrap();
+    let result =
+        archive_service::repair(&db_path, &optimization_service::test_writer(&db_path)).unwrap();
 
     assert_eq!(result.removed_source_files, 1);
     assert!(!redundant_source.exists());

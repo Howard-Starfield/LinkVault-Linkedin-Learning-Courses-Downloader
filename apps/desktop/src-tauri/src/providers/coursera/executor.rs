@@ -23,6 +23,15 @@ impl StepExecutor for CourseraDownloadExecutor {
     }
 
     fn execute(&self, run: &RunRecord, _step: &StepRecord) -> ExecutorOutcome {
+        let outcome = self.download(run);
+        // The supervisor may start the next queued course without a UI drain.
+        self.cancellation.store(false, Ordering::Relaxed);
+        outcome
+    }
+}
+
+impl CourseraDownloadExecutor {
+    fn download(&self, run: &RunRecord) -> ExecutorOutcome {
         if self.cancellation.load(Ordering::Relaxed) {
             return ExecutorOutcome::cancelled("Coursera download was cancelled".to_string());
         }
@@ -196,6 +205,12 @@ mod tests {
             created_at: 1,
             updated_at: 1,
         };
+        executor.cancellation.store(true, Ordering::Relaxed);
+        let cancelled = executor.execute(&run, &step);
+        assert!(cancelled
+            .error_message
+            .unwrap_or_default()
+            .contains("cancelled"));
         let outcome = executor.execute(&run, &step);
         assert!(!outcome.succeeded);
         assert!(outcome.error_message.unwrap_or_default().contains("CAUTH"));

@@ -213,7 +213,7 @@ try {
   };
   const drawFixtureSelection = async () => {
     await canvas.focus();
-    await page.keyboard.press("c");
+    if (await reader.getAttribute("data-clipping-mode") === "browse") await page.keyboard.press("c");
     assert.equal(await reader.getAttribute("data-clipping-mode"), "selecting");
     const currentBox = await image.boundingBox();
     assert.ok(currentBox, "Fixture page is not mounted for selection");
@@ -238,8 +238,17 @@ try {
   await page.keyboard.press("Control+c");
   assert.equal(await reader.getAttribute("data-clipping-mode"), "browse", "Ctrl+C toggled Clip mode");
 
-  await page.getByTestId("newspaper-reader-clip").click();
+  const clip = page.getByRole("button", { name: "Clip part of this newspaper page" });
+  const label = clip.locator(".reader-tool-label");
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  assert.equal(await label.evaluate((node) => getComputedStyle(node).opacity), "0");
+  await clip.click();
+  await page.mouse.move(1, 320);
   assert.equal(await reader.getAttribute("data-clipping-mode"), "selecting");
+  assert.equal(await clip.getAttribute("aria-pressed"), "true");
+  assert.equal(await label.evaluate((node) => getComputedStyle(node).opacity), "1", "Active Clip lost its label when the pointer left");
+  assert.equal(await label.evaluate((node) => getComputedStyle(node).transitionDuration), "0s");
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   assert.equal(await image.evaluate((node) => getComputedStyle(node).cursor), "crosshair");
   const box = await image.boundingBox();
   assert.ok(box, "Reader fixture image has no bounds");
@@ -263,13 +272,25 @@ try {
   }
   await page.getByTestId("newspaper-clipping-confirm").waitFor();
   assert.equal(await reader.getAttribute("data-clipping-mode"), "confirming");
+  const actions = page.getByTestId("newspaper-clipping-confirm");
+  const verifyActions = async () => {
+    const buttons = await actions.locator("button").evaluateAll(nodes =>
+      nodes.map(b => ({ name: b.ariaLabel, icon: !!b.querySelector("svg") && !b.textContent.trim(),
+        left: b.getBoundingClientRect().left })));
+    assert.deepEqual(buttons.map(b => b.name), ["Cancel", "Notes & tags", "Save clipping"]);
+    assert.ok(buttons.every((b, i) => b.icon && (!i || b.left > buttons[i - 1].left)));
+  };
+  await verifyActions();
+  const forward = await actions.boundingBox();
+  assert.ok(forward.y > end.y && forward.y < end.y + 42 && Math.abs(forward.x + forward.width/2 - end.x) < 2);
+  if (process.env.LIBRARY_SCREENSHOTS) await page.screenshot({path:process.env.LIBRARY_SCREENSHOTS+"/crop-actions.png"});
   assert.equal(await page.getByTestId("newspaper-clipping-save").evaluate((node) => node === document.activeElement), true);
-  await page.keyboard.press("Tab");
-  assert.equal(await page.getByTestId("newspaper-clipping-redraw").evaluate((node) => node === document.activeElement), true);
-  await page.keyboard.press("Tab");
+  await page.keyboard.press("Shift+Tab");
+  assert.equal(await actions.getByLabel("Notes & tags").evaluate(node => node === document.activeElement), true);
+  await page.keyboard.press("Shift+Tab");
   assert.equal(await page.getByTestId("newspaper-clipping-cancel").evaluate((node) => node === document.activeElement), true);
-  await page.keyboard.press("Shift+Tab");
-  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Tab");
   assert.equal(await page.getByTestId("newspaper-clipping-save").evaluate((node) => node === document.activeElement), true);
   assert.deepEqual(
     await canvas.evaluate((node) => ({ left: node.scrollLeft, top: node.scrollTop })),
@@ -303,6 +324,10 @@ try {
   }));
   assert.deepEqual(resizedStyle, forwardStyle, "Viewport resize changed frozen normalized geometry");
   assert.equal(await reader.getAttribute("data-clipping-mode"), "confirming");
+  await page.setViewportSize({ width: 768, height: 900 });
+  await page.getByRole("button", { name: "Reader tools" }).waitFor();
+  await verifyActions();
+  if (process.env.LIBRARY_SCREENSHOTS) await page.screenshot({path:process.env.LIBRARY_SCREENSHOTS+"/compact-crop-actions.png"});
   await page.setViewportSize({ width: 1600, height: 960 });
   await page.waitForTimeout(120);
 
@@ -357,6 +382,27 @@ try {
     height: node.style.height
   }));
   assert.deepEqual(reverseStyle, forwardStyle, "Reverse drag changed normalized geometry");
+  const reverse = await actions.boundingBox();
+  assert.ok(reverse.y + reverse.height < reverseEnd.y && Math.abs(reverse.x + reverse.width/2 - reverseEnd.x) < 2);
+  const selection = page.locator(".newspaper-clipping-selection");
+  const original = await selection.boundingBox();
+  const cx = original.x + original.width/2, cy = original.y + original.height/2;
+  await page.mouse.move(cx, cy);
+  await page.mouse.down();
+  await page.mouse.move(cx + 70, cy + 35, {steps: 5});
+  await page.mouse.up();
+  const moved = await selection.boundingBox();
+  assert.ok(Math.abs(moved.x - original.x - 70) < 1 && Math.abs(moved.y - original.y - 35) < 1);
+  assert.equal(moved.width, original.width);
+  assert.equal(moved.height, original.height);
+  const afterMove = await actions.boundingBox();
+  assert.ok(Math.abs(afterMove.x + afterMove.width / 2 - cx - 70) < 2);
+  await page.mouse.down();
+  await page.mouse.move(1, 1, {steps: 4});
+  await page.mouse.up();
+  const edge = await selection.boundingBox();
+  assert.ok(Math.abs(edge.x - secondBox.x) < 1 && Math.abs(edge.y - secondBox.y) < 1);
+  assert.ok((await actions.boundingBox()).x >= 7);
   await page.keyboard.press("Escape");
   assert.equal(await reader.getAttribute("data-clipping-mode"), "browse");
   assert.equal(await reader.count(), 1, "Escape cancellation also closed the Reader");
@@ -369,6 +415,7 @@ try {
     && document.querySelector(".newspaper-reader")?.getAttribute("data-clipping-mode") === "confirming"
   ));
   assert.match(await page.getByRole("alert").textContent(), /temporarily unavailable/i);
+  assert.equal(await page.getByLabel("Move clipping").count(), 0, "Retry allowed a different crop");
   const retryOperationId = await page.evaluate(() => window.__NEWSPAPER_CLIPPING_TEST__.createRequests[0].operationId);
   await page.getByTestId("newspaper-clipping-save").click();
   await page.waitForFunction(() => document.querySelector(".newspaper-reader")?.getAttribute("data-clipping-mode") === "browse");
@@ -381,16 +428,18 @@ try {
   const staleOperationId = await page.getByTestId("newspaper-clipping-save").click().then(async () => {
     await page.waitForFunction(() => (
       window.__NEWSPAPER_CLIPPING_TEST__.createRequests.length === 1
-      && document.querySelector(".newspaper-reader")?.getAttribute("data-clipping-mode") === "confirming"
+      && document.querySelector(".newspaper-reader")?.getAttribute("data-clipping-mode") === "selecting"
     ));
     return page.evaluate(() => window.__NEWSPAPER_CLIPPING_TEST__.createRequests[0].operationId);
   });
-  assert.equal(await page.getByTestId("newspaper-clipping-save").isDisabled(), true);
-  assert.equal(await page.getByTestId("newspaper-clipping-redraw").evaluate((node) => node === document.activeElement), true);
-  assert.match(await page.getByRole("alert").textContent(), /click redraw before saving again/i);
-  await page.getByTestId("newspaper-clipping-redraw").click();
-  assert.equal(await reader.getAttribute("data-clipping-mode"), "selecting");
-  await page.keyboard.press("Escape");
+  assert.equal(await selection.count(), 0, "A changed page must discard the stale crop");
+  assert.equal(await actions.count(), 0);
+  await drawFixtureSelection();
+  await page.getByTestId("newspaper-clipping-save").click();
+  await page.waitForFunction(() => document.querySelector(".newspaper-reader")?.getAttribute("data-clipping-mode") === "browse");
+  const freshRequest = await page.evaluate(() => window.__NEWSPAPER_CLIPPING_TEST__.createRequests[1]);
+  assert.equal(freshRequest.expectedMediaVersion, 4);
+  assert.notEqual(freshRequest.operationId, staleOperationId);
 
   await setCreateMode("too-small");
   await drawFixtureSelection();
@@ -430,6 +479,21 @@ try {
   await page.evaluate(() => window.dispatchEvent(new Event("blur")));
   await page.mouse.up();
   assert.equal(await reader.getAttribute("data-clipping-mode"), "browse", "Window blur retained a drawing lock");
+  await page.setViewportSize({ width: 375, height: 812 });
+  const tools = page.getByRole("button", { name: "Reader tools" });
+  const cropBox = await clip.boundingBox();
+  assert.ok(cropBox && cropBox.x > 290 && cropBox.y > 730 && cropBox.width >= 44 && cropBox.height >= 44,
+    "Crop must be reachable at the bottom right without opening the tools menu");
+  await clip.click();
+  assert.equal(await reader.getAttribute("data-clipping-mode"), "selecting");
+  assert.equal(await label.innerText(), "Cancel");
+  assert.equal(await page.locator(".paper-rail").count(), 0, "The rail must not block crop gestures");
+  assert.equal(await tools.textContent(), "", "The tools trigger must remain icon-only while clipping");
+  await drawFixtureSelection();
+  await verifyActions();
+  if (process.env.LIBRARY_SCREENSHOTS) await page.screenshot({path:process.env.LIBRARY_SCREENSHOTS+"/mobile-crop-actions.png"});
+  await page.getByTestId("newspaper-clipping-cancel").click();
+  assert.equal(await reader.getAttribute("data-clipping-mode"), "browse");
   assert.deepEqual(
     consoleErrors,
     [],

@@ -7,12 +7,15 @@ use std::{
     },
 };
 
-use jiff::Timestamp;
+use base64::{engine::general_purpose::STANDARD, Engine};
 use image::GenericImageView;
+use jiff::Timestamp;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::{watch, Mutex, Semaphore};
+
+use crate::app::database_writer::DatabaseWriter;
 
 const THUMBNAIL_SCHEMA_VERSION: i64 = 1;
 const THUMBNAIL_WIDTH: u32 = 420;
@@ -81,6 +84,7 @@ impl EnsureThumbnailResult {
 }
 
 pub struct ThumbnailCoordinator {
+    writer: DatabaseWriter,
     db_path: PathBuf,
     cache_root: PathBuf,
     permits: Arc<Semaphore>,
@@ -90,13 +94,14 @@ pub struct ThumbnailCoordinator {
 }
 
 impl ThumbnailCoordinator {
-    pub fn new(db_path: PathBuf) -> Self {
+    pub fn new(db_path: PathBuf, writer: DatabaseWriter) -> Self {
         let cache_root = db_path
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join("newspaper-thumbnails")
             .join(format!("v{THUMBNAIL_SCHEMA_VERSION}"));
         Self {
+            writer,
             db_path,
             cache_root,
             permits: Arc::new(Semaphore::new(MAX_ACTIVE)),
@@ -124,6 +129,47 @@ impl ThumbnailCoordinator {
 
     pub fn generation_start_count(&self) -> usize {
         self.generation_starts.load(Ordering::SeqCst)
+    }
+
+    // A shelf needs the entire page. The persistent thumbnail is a masthead
+    // crop, so keep this smaller rendition in the view and leave the DB alone.
+    pub async fn cover(&self, job_id: String) -> Result<String, String> {
+        let bytes = self.cover_bytes(job_id, false).await?;
+        Ok(format!("data:image/webp;base64,{}", STANDARD.encode(bytes)))
+    }
+
+    pub(crate) async fn cover_bytes(&self, job_id: String, browser: bool) -> Result<Vec<u8>, String> {
+        let permit = Arc::clone(&self.permits)
+            .acquire_owned()
+            .await
+            .map_err(|_| "Thumbnail service stopped.")?;
+        let db_path = self.db_path.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let _permit = permit;
+            let db =
+                Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .map_err(|_| "Library unavailable.")?;
+            if browser {
+                super::reader_service::require_visible(&db, &job_id)?;
+            }
+            let source = source_for_job(&db, &job_id)?.ok_or("No downloaded page.")?;
+            let (path, _, _) = super::media_protocol::resolve_page(
+                &db,
+                &source.page_id,
+                &source.media_version.to_string(),
+            )
+            .map_err(|_| "Page unavailable.")?;
+            drop(db);
+            let rgba = image::open(path)
+                .map_err(|_| "Page unavailable.")?
+                .thumbnail(THUMBNAIL_WIDTH, 600)
+                .into_rgba8();
+            let encoded =
+                webp::Encoder::from_rgba(rgba.as_raw(), rgba.width(), rgba.height()).encode(82.0);
+            Ok(encoded.to_vec())
+        })
+        .await
+        .map_err(|error| error.to_string())?
     }
 
     pub async fn cached_for_job(
@@ -213,11 +259,11 @@ impl ThumbnailCoordinator {
                     .map_err(|_| "THUMBNAIL_GENERATION_CANCELLED".to_string())?;
                 self.active.fetch_add(1, Ordering::SeqCst);
                 self.generation_starts.fetch_add(1, Ordering::SeqCst);
-                let db_path = self.db_path.clone();
+                let writer = self.writer.clone();
                 let cache_root = self.cache_root.clone();
                 let generated = tauri::async_runtime::spawn_blocking(move || {
                     let _permit = permit;
-                    generate_thumbnail(&db_path, &cache_root, &source)
+                    generate_thumbnail(&writer, &cache_root, source)
                 })
                 .await
                 .map_err(|error| error.to_string())
@@ -325,9 +371,9 @@ fn valid_cached_thumbnail(
 }
 
 fn generate_thumbnail(
-    db_path: &Path,
+    writer: &DatabaseWriter,
     cache_root: &Path,
-    source: &ThumbnailSource,
+    source: ThumbnailSource,
 ) -> SharedThumbnailResult {
     std::fs::create_dir_all(cache_root).map_err(|_| "THUMBNAIL_WRITE_FAILED".to_string())?;
     let image = image::open(&source.path).map_err(|_| "SOURCE_IMAGE_UNAVAILABLE".to_string())?;
@@ -359,17 +405,25 @@ fn generate_thumbnail(
     }
     std::fs::rename(&part_path, &final_path).map_err(|_| "THUMBNAIL_WRITE_FAILED".to_string())?;
 
-    let connection = crate::cache::open_runtime(db_path).map_err(|error| error.to_string())?;
-    let prior_path = connection
-        .query_row(
-            "SELECT cache_path FROM newspaper_thumbnail_cache WHERE job_id = ?1",
-            params![source.job_id],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(|error| error.to_string())?;
-    if let Err(error) = connection.execute(
-        "INSERT INTO newspaper_thumbnail_cache
+    let version = thumbnail_version(&source);
+    let url = thumbnail_url(&source.job_id, &version);
+    let path = final_path.to_string_lossy().into_owned();
+    let size = encoded.len() as u64;
+    let saved = super::job_service::write(writer, "save_newspaper_thumbnail", move |connection| {
+        if source_for_job(connection, &source.job_id)?.as_ref() != Some(&source) {
+            return Err("THUMBNAIL_SOURCE_CHANGED".into());
+        }
+        let prior_path = connection
+            .query_row(
+                "SELECT cache_path FROM newspaper_thumbnail_cache WHERE job_id = ?1",
+                params![source.job_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        connection
+            .execute(
+                "INSERT INTO newspaper_thumbnail_cache
          (job_id, source_page_id, source_media_version, cache_schema_version,
           cache_path, mime_type, pixel_width, pixel_height, byte_count, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, 'image/webp', ?6, ?7, ?8, ?9)
@@ -383,30 +437,32 @@ fn generate_thumbnail(
             pixel_height = excluded.pixel_height,
             byte_count = excluded.byte_count,
             updated_at = excluded.updated_at",
-        params![
-            source.job_id,
-            source.page_id,
-            source.media_version,
-            THUMBNAIL_SCHEMA_VERSION,
-            final_path.to_string_lossy(),
-            THUMBNAIL_WIDTH,
-            THUMBNAIL_HEIGHT,
-            encoded.len() as u64,
-            Timestamp::now().as_second(),
-        ],
-    ) {
+                params![
+                    source.job_id,
+                    source.page_id,
+                    source.media_version,
+                    THUMBNAIL_SCHEMA_VERSION,
+                    path,
+                    THUMBNAIL_WIDTH,
+                    THUMBNAIL_HEIGHT,
+                    size,
+                    Timestamp::now().as_second(),
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(prior_path)
+    });
+    let prior_path = saved.inspect_err(|_| {
         let _ = std::fs::remove_file(&final_path);
-        return Err(error.to_string());
-    }
+    })?;
     if let Some(prior_path) = prior_path {
         let prior_path = PathBuf::from(prior_path);
-        if prior_path != final_path && prior_path.starts_with(cache_root) {
+        if prior_path != final_path && prior_path.parent() == Some(cache_root) {
             let _ = std::fs::remove_file(prior_path);
         }
     }
-    let version = thumbnail_version(source);
     Ok(ThumbnailDescriptor {
-        url: thumbnail_url(&source.job_id, &version),
+        url,
         version,
         width: THUMBNAIL_WIDTH,
         height: THUMBNAIL_HEIGHT,
@@ -445,7 +501,7 @@ mod tests {
     use image::{ImageBuffer, Rgb};
     use tempfile::tempdir;
 
-    fn fixture() -> (tempfile::TempDir, PathBuf) {
+    fn fixture() -> (tempfile::TempDir, ThumbnailCoordinator) {
         let directory = tempdir().unwrap();
         let db_path = directory.path().join("linkvault.sqlite3");
         let connection = Connection::open(&db_path).unwrap();
@@ -487,13 +543,44 @@ mod tests {
             )
             .unwrap();
         drop(connection);
-        (directory, db_path)
+        let writer = DatabaseWriter::start(db_path.clone(), Default::default()).unwrap();
+        (directory, ThumbnailCoordinator::new(db_path, writer))
+    }
+
+    #[tokio::test]
+    async fn home_cover_preserves_page_shape_without_writing_cache() {
+        let (_directory, coordinator) = fixture();
+        let db_path = &coordinator.db_path;
+        let uri = coordinator.cover("job".into()).await.unwrap();
+        let bytes = STANDARD
+            .decode(uri.strip_prefix("data:image/webp;base64,").unwrap())
+            .unwrap();
+        assert_eq!(
+            image::load_from_memory(&bytes).unwrap().dimensions(),
+            (400, 600)
+        );
+        assert!(!coordinator.cache_root().exists());
+        let db = Connection::open(db_path).unwrap();
+        let rows: i64 = db
+            .query_row("SELECT COUNT(*) FROM newspaper_thumbnail_cache", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 0);
+        db.execute(
+            "UPDATE newspaper_jobs SET output_dir = 'nonexistent-root'",
+            [],
+        )
+        .unwrap();
+        assert!(coordinator.cover("job".into()).await.is_err());
+        assert_eq!(coordinator.writer.stats().accepted, 0);
+        coordinator.writer.shutdown().unwrap();
     }
 
     #[tokio::test]
     async fn generation_is_exact_and_valid_cache_is_reused() {
-        let (_directory, db_path) = fixture();
-        let coordinator = ThumbnailCoordinator::new(db_path.clone());
+        let (_directory, coordinator) = fixture();
+        let db_path = &coordinator.db_path;
 
         let generated = coordinator.ensure("job".to_string()).await.unwrap();
         assert!(matches!(generated, EnsureThumbnailResult::Generated { .. }));
@@ -514,13 +601,15 @@ mod tests {
 
         let ready = coordinator.ensure("job".to_string()).await.unwrap();
         assert!(matches!(ready, EnsureThumbnailResult::Ready { .. }));
+        assert_eq!(coordinator.writer.stats().completed, 1);
+        coordinator.writer.shutdown().unwrap();
         assert_eq!(coordinator.generation_start_count(), 1);
     }
 
     #[tokio::test]
     async fn duplicate_requests_share_one_generation() {
-        let (_directory, db_path) = fixture();
-        let coordinator = Arc::new(ThumbnailCoordinator::new(db_path));
+        let (_directory, coordinator) = fixture();
+        let coordinator = Arc::new(coordinator);
         let left = {
             let coordinator = coordinator.clone();
             tokio::spawn(async move { coordinator.ensure("job".to_string()).await })
@@ -535,5 +624,7 @@ mod tests {
         assert_eq!(coordinator.generation_start_count(), 1);
         assert_eq!(coordinator.active_count(), 0);
         assert_eq!(coordinator.pending_count().await, 0);
+        assert_eq!(coordinator.writer.stats().completed, 1);
+        coordinator.writer.shutdown().unwrap();
     }
 }

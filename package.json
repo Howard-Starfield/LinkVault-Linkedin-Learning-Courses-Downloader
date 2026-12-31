@@ -15,6 +15,7 @@
     "verify:youtube-ui": "npm --prefix apps/desktop run verify:youtube-ui",
     "verify:linkedin-artifact-row": "npm --prefix apps/desktop run verify:linkedin-artifact-row",
     "verify:no-any": "npm --prefix apps/desktop run verify:no-any",
+    "verify:library-home": "npm --prefix apps/desktop run verify:library-home",
     "verify:visual": "npm --prefix apps/desktop run verify:visual",
     "verify:tauri-smoke": "npm --prefix apps/desktop run verify:tauri-smoke",
     "verify:release": "npm --prefix apps/desktop run verify:release",

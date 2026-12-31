@@ -1,6 +1,7 @@
 //! Download queue selection, orchestration, retries, and lifecycle transitions.
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -19,7 +20,7 @@ use super::{
     downloader::{
         download_validated_page, validate_existing_page, DownloadedPage, PageDownloadError,
     },
-    job_repository, manifest,
+    job_repository, job_service, manifest,
     models::NewspaperJob,
     naming, storage,
 };
@@ -228,13 +229,18 @@ pub(crate) async fn process_job(
         .join(&format!("/{}/{}", job.edition_code, job.publication_date))
         .map_err(|error| error.to_string())?;
     let pages: Vec<_> = manifest.pages().cloned().collect();
-    {
-        let db_path = db_path.to_path_buf();
+    let completed = {
+        let writer = writer.clone();
         let job = job.clone();
         let pages = pages.clone();
         let origin = origin.clone();
-        run_blocking(move || upsert_job_pages(&db_path, &job, &origin, &pages)).await?;
-    }
+        run_blocking(move || {
+            job_service::write(&writer, "newspaper_manifest", move |db| {
+                upsert_job_pages(db, &job, &origin, &pages)
+            })
+        })
+        .await?
+    };
 
     for (page_index, page) in pages.into_iter().enumerate() {
         if cancelled.load(Ordering::SeqCst) {
@@ -248,11 +254,29 @@ pub(crate) async fn process_job(
             naming::sanitize_segment(&page.pageno),
             extension
         ));
-        let existing = if destination.exists() {
-            validate_existing_page(&destination).await.ok()
-        } else {
-            None
-        };
+        // A retry can have only the optimized file left. Validate the reader's
+        // copy before touching the original or counting another attempt.
+        let saved = completed.get(&page.pageno);
+        let webp = destination.with_extension("webp");
+        let converted =
+            webp != destination && saved.and_then(|p| p.optimized_path.as_ref()) == Some(&webp);
+        let path = if converted { &webp } else { &destination };
+        let mut existing = validate_existing_page(path).await.ok();
+        if let (Some(page), Some(image)) = (saved, &existing) {
+            // The stored checksum belongs to the source, not the converted WebP.
+            if page.matches(image)
+                && (converted
+                    || page
+                        .checksum
+                        .as_ref()
+                        .is_none_or(|hash| hash == &image.checksum_sha256))
+            {
+                continue;
+            }
+        }
+        if converted {
+            existing = validate_existing_page(&destination).await.ok();
+        }
         let result = match existing {
             Some(value) => Ok(value),
             None => {
@@ -268,13 +292,14 @@ pub(crate) async fn process_job(
         };
         let db_path = db_path.to_path_buf();
         let cancelled_now = cancelled.load(Ordering::SeqCst);
+        let page_writer = writer.clone();
         match run_blocking(move || {
             persist_page_download(
                 &db_path,
+                &page_writer,
                 job,
-                &page,
-                page_index,
-                &destination,
+                page.pageno,
+                page_index == 0,
                 result,
                 cancelled_now,
             )
@@ -336,13 +361,33 @@ pub(super) fn activate_queued_job(
     }).map_err(|error| error.to_string())
 }
 
+struct CompletedPage {
+    optimized_path: Option<PathBuf>,
+    final_bytes: Option<u64>,
+    checksum: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+}
+
+impl CompletedPage {
+    fn matches(&self, image: &DownloadedPage) -> bool {
+        self.optimized_path
+            .as_ref()
+            .is_none_or(|path| path == &image.path)
+            && self
+                .final_bytes
+                .is_none_or(|bytes| bytes == image.size_bytes)
+            && self.width.is_none_or(|width| width == image.width)
+            && self.height.is_none_or(|height| height == image.height)
+    }
+}
+
 fn upsert_job_pages(
-    db_path: &Path,
+    connection: &mut Connection,
     job: &NewspaperJob,
     origin: &Url,
     pages: &[manifest::Page],
-) -> Result<(), String> {
-    let mut connection = crate::cache::open_runtime(db_path).map_err(|error| error.to_string())?;
+) -> Result<HashMap<String, CompletedPage>, String> {
     let transaction = connection
         .transaction()
         .map_err(|error| error.to_string())?;
@@ -371,7 +416,10 @@ fn upsert_job_pages(
                     section_name = excluded.section_name,
                     source_url = excluded.source_url,
                     original_path = excluded.original_path,
-                    updated_at = excluded.updated_at",
+                    updated_at = excluded.updated_at
+                 WHERE section_name IS NOT excluded.section_name
+                    OR source_url IS NOT excluded.source_url
+                    OR original_path IS NOT excluded.original_path",
                 params![
                     naming::unique_id("newspaper-page"),
                     job.id,
@@ -384,36 +432,59 @@ fn upsert_job_pages(
             )
             .map_err(|error| error.to_string())?;
     }
+    let completed = transaction
+        .prepare(
+            "SELECT page_number, optimized_path, final_bytes, checksum, pixel_width, pixel_height
+                  FROM newspaper_pages WHERE job_id = ?1 AND status = 'completed'",
+        )
+        .map_err(|error| error.to_string())?
+        .query_map([&job.id], |row| {
+            Ok((
+                row.get(0)?,
+                CompletedPage {
+                    optimized_path: row.get::<_, Option<String>>(1)?.map(PathBuf::from),
+                    final_bytes: row.get(2)?,
+                    checksum: row.get(3)?,
+                    width: row.get(4)?,
+                    height: row.get(5)?,
+                },
+            ))
+        })
+        .map_err(|error| error.to_string())?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(|error| error.to_string())?;
     transaction.commit().map_err(|error| error.to_string())?;
-    Ok(())
+    Ok(completed)
 }
 
 fn persist_page_download(
     db_path: &Path,
+    writer: &DatabaseWriter,
     mut job: NewspaperJob,
-    page: &manifest::Page,
-    page_index: usize,
-    destination: &Path,
+    page_number: String,
+    first_page: bool,
     result: Result<DownloadedPage, PageDownloadError>,
     cancelled: bool,
 ) -> Result<PersistPageOutcome, String> {
-    let connection = crate::cache::open_runtime(db_path).map_err(|error| error.to_string())?;
-    if matches!(&result, Err(PageDownloadError::NotReleased)) {
-        drop(connection);
-        schedule_release_retry(db_path, &mut job, "Edition has not been released yet.")?;
-        return Ok(PersistPageOutcome::Stop(job));
-    }
-    match result {
-        Ok(downloaded) => {
-            if page_index == 0
-                && first_page_matches_another_date(
-                    &connection,
-                    &job,
-                    &page.pageno,
-                    &downloaded.checksum_sha256,
-                )?
-            {
-                let _ = std::fs::remove_file(destination);
+    match &result {
+        Err(PageDownloadError::NotReleased) => {
+            schedule_release_retry(db_path, &mut job, "Edition has not been released yet.")?;
+            return Ok(PersistPageOutcome::Stop(job));
+        }
+        Err(_) if cancelled => {
+            job.status = apply_interrupted_job_state_on_writer(writer, &job)?.to_string();
+            return Ok(PersistPageOutcome::Stop(job));
+        }
+        Ok(downloaded) if first_page => {
+            let connection =
+                crate::cache::open_runtime(db_path).map_err(|error| error.to_string())?;
+            if first_page_matches_another_date(
+                &connection,
+                &job,
+                &page_number,
+                &downloaded.checksum_sha256,
+            )? {
+                let _ = std::fs::remove_file(&downloaded.path);
                 drop(connection);
                 schedule_release_retry(
                     db_path,
@@ -422,48 +493,71 @@ fn persist_page_download(
                 )?;
                 return Ok(PersistPageOutcome::Stop(job));
             }
-            connection
-                .execute(
-                    "UPDATE newspaper_pages SET status = 'completed', attempts = attempts + 1,
-                     original_bytes = ?3, final_bytes = ?3, checksum = ?4,
-                     pixel_width = ?5, pixel_height = ?6,
-                     media_version = media_version + 1,
-                     error = NULL, updated_at = ?7
-                     WHERE job_id = ?1 AND page_number = ?2",
-                    params![
-                        job.id,
-                        page.pageno,
-                        downloaded.size_bytes,
-                        downloaded.checksum_sha256,
-                        downloaded.width,
-                        downloaded.height,
-                        Timestamp::now().as_second(),
-                    ],
-                )
-                .map_err(|error| error.to_string())?;
         }
-        Err(error) => {
-            if cancelled {
-                drop(connection);
-                job.status = apply_interrupted_job_state(db_path, &job)?.to_string();
-                return Ok(PersistPageOutcome::Stop(job));
-            }
-            connection
-                .execute(
-                    "UPDATE newspaper_pages SET status = 'failed', attempts = attempts + 1,
-                     error = ?3, updated_at = ?4 WHERE job_id = ?1 AND page_number = ?2",
-                    params![
-                        job.id,
-                        page.pageno,
-                        error.to_string(),
-                        Timestamp::now().as_second()
-                    ],
-                )
-                .map_err(|sql_error| sql_error.to_string())?;
-        }
+        _ => {}
     }
-    refresh_job_progress(&connection, &job.id)?;
+    save_page_result(
+        writer,
+        job.id.clone(),
+        page_number,
+        result.map_err(|e| e.to_string()),
+    )?;
     Ok(PersistPageOutcome::Continue(job))
+}
+
+pub(super) fn save_page_result(
+    writer: &DatabaseWriter,
+    job_id: String,
+    page_number: String,
+    result: Result<DownloadedPage, String>,
+) -> Result<(), String> {
+    writer
+        .execute(
+            DatabaseWriteContext {
+                operation: "persist_newspaper_page",
+                provider: DatabaseProvider::Newspaper,
+                workflow_id: Some(job_id.clone()),
+            },
+            move |connection| {
+                let tx = connection.transaction()?;
+                let now = Timestamp::now().as_second();
+                let changed = match result {
+                    Ok(page) => {
+                        // A missing optimized file can leave a finished task blocking repair.
+                        tx.execute(
+                            "UPDATE newspaper_optimization_tasks
+                             SET status = 'pending', attempts = 0, completed_at = NULL, updated_at = ?3
+                             WHERE page_id = (SELECT id FROM newspaper_pages WHERE job_id = ?1 AND page_number = ?2)
+                               AND status IN ('succeeded', 'kept_original')",
+                            params![job_id, page_number, now],
+                        )?;
+                        tx.execute(
+                            "UPDATE newspaper_pages SET status = 'completed', attempts = attempts + 1,
+                             original_bytes = ?3, final_bytes = ?3, checksum = ?4, optimized_path = NULL,
+                             pixel_width = ?5, pixel_height = ?6, media_version = media_version + 1,
+                             error = NULL, updated_at = ?7
+                             WHERE job_id = ?1 AND page_number = ?2",
+                            params![
+                                job_id, page_number, page.size_bytes, page.checksum_sha256,
+                                page.width, page.height, now
+                            ],
+                        )?
+                    }
+                    Err(error) => tx.execute(
+                        "UPDATE newspaper_pages SET status = 'failed', attempts = attempts + 1,
+                         error = ?3, updated_at = ?4 WHERE job_id = ?1 AND page_number = ?2",
+                        params![job_id, page_number, error, now],
+                    )?,
+                };
+                if changed != 1 {
+                    return Err(rusqlite::Error::QueryReturnedNoRows.into());
+                }
+                refresh_job_progress(&tx, &job_id)?;
+                tx.commit()?;
+                Ok(())
+            },
+        )
+        .map_err(|error| error.to_string())
 }
 
 fn finalize_processed_job(db_path: &Path, mut job: NewspaperJob) -> Result<NewspaperJob, String> {
@@ -696,10 +790,9 @@ pub(super) fn first_page_matches_another_date(
         .map_err(|error| error.to_string())
 }
 
-pub(super) fn refresh_job_progress(connection: &Connection, job_id: &str) -> Result<(), String> {
-    connection
-        .execute(
-            "UPDATE newspaper_jobs
+pub(super) fn refresh_job_progress(connection: &Connection, job_id: &str) -> rusqlite::Result<()> {
+    let changed = connection.execute(
+        "UPDATE newspaper_jobs
              SET completed_count = (
                      SELECT COUNT(*) FROM newspaper_pages
                      WHERE job_id = ?1 AND status = 'completed'
@@ -716,9 +809,11 @@ pub(super) fn refresh_job_progress(connection: &Connection, job_id: &str) -> Res
                  ), 0),
                  updated_at = ?2
              WHERE id = ?1",
-            params![job_id, Timestamp::now().as_second()],
-        )
-        .map_err(|error| error.to_string())?;
+        params![job_id, Timestamp::now().as_second()],
+    )?;
+    if changed != 1 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
     Ok(())
 }
 

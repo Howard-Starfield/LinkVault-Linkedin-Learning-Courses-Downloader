@@ -117,7 +117,9 @@ Choose **World Journal → Download editions**. Pick editions, dates and a folde
 <details>
 <summary><strong>Read and clip a newspaper page</strong></summary>
 
-Open **Newspaper library** and choose an edition. Use the page selector to navigate. Choose **Clip** or press **C** while the page has focus. Drag a rectangle and select **Save clipping**.
+Open an edition in **Newspaper library**. Use the bottom-center page picker to turn pages or jump to a specific page. Hold and slide along the left rail to preview printed page numbers, then release to jump.
+
+Tap the **Crop** icon at the bottom right or press **C** while the page has focus. Drag a rectangle and select **Save clipping**.
 
 ![Read and clip a newspaper page](docs/images/guides/reader.gif)
 

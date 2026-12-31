@@ -293,7 +293,7 @@ for (const fragment of [
   "crypto.randomUUID()",
   "createNewspaperClipping",
   "SOURCE_MEDIA_STALE",
-  "requiresRedraw",
+  'type: "REFRESHED"',
   "ResizeObserver",
   "data-clipping-mode",
   "NewspaperClippingConfirmationControls",
@@ -317,7 +317,7 @@ for (const fragment of [
   'type: "clip-drawing"',
   'type: "clip-confirming"',
   'type: "clip-saving"',
-  "requiresRedraw",
+  'type: "REFRESHED"',
 ]) {
   requireContains(interactionSource, fragment, "newspaper-clipping-state.ts");
 }
@@ -325,7 +325,7 @@ for (const fragment of [
   "NewspaperClippingSelectionOverlay",
   "NewspaperClippingConfirmationControls",
   'data-testid="newspaper-clipping-save"',
-  'data-testid="newspaper-clipping-redraw"',
+  'aria-label="Notes & tags"',
   'data-testid="newspaper-clipping-cancel"',
 ]) {
   requireContains(overlaySource, fragment, "NewspaperClippingSelectionOverlay.tsx");
@@ -336,7 +336,7 @@ requireContains(newspaperViewSource, "clippingCapability={{ enabled: true, onCre
 for (const fragment of [
   "Duplicate Save invoked create more than once",
   "Retry generated a new operation ID",
-  "click redraw before saving again",
+  "A changed page must discard the stale crop",
   "Window blur retained a drawing lock",
   "Viewport resize changed frozen normalized geometry",
 ]) {

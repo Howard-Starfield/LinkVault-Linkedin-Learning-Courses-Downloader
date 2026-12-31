@@ -11,6 +11,8 @@ pub mod database_migrations;
 pub mod database_writer;
 pub mod disk_space;
 pub mod dpapi;
+pub(crate) mod library;
+pub(crate) mod library_web;
 pub mod managed_process;
 pub mod media_range;
 pub mod media_toolchain;

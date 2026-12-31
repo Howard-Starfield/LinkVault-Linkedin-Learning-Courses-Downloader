@@ -1,0 +1,98 @@
+.newspaper-reader:is([data-clipping-mode="selecting"], [data-clipping-mode="drawing"]) .newspaper-reader-page-media {
+  touch-action:none;
+  -webkit-touch-callout:none;
+  user-select:none;
+}
+.clip-move {
+  position:absolute;
+  inset:0;
+  padding:0;
+  border:0;
+  background:transparent;
+  pointer-events:auto;
+  touch-action:none;
+  cursor:grab;
+}
+.clip-move:active { cursor:grabbing; }
+/* Even when the corner targets overlap, leave the center draggable. */
+.clip-move::before { content:""; position:absolute; inset:25%; z-index:2; }
+.clip-move:focus-visible { outline:2px dashed var(--accent); outline-offset:-5px; }
+.newspaper-reader:has(.clip-move:active, .clip-handle:active) .newspaper-clipping-confirm { visibility:hidden; }
+.newspaper-reader[data-clipping-mode="confirming"] .newspaper-clipping-size { display:none; }
+.clip-handle {
+  z-index:1;
+  position:absolute;
+  display:grid;
+  place-items:center;
+  transform:translate(-50%, -50%);
+  width:44px;
+  height:44px;
+  border:0;
+  background:transparent;
+  pointer-events:auto;
+  touch-action:none;
+  cursor:nwse-resize;
+}
+.clip-handle:nth-child(2), .clip-handle:nth-child(3) { cursor:nesw-resize; }
+.clip-handle::before {
+  content:"";
+  width:15px;
+  height:15px;
+  border:2px solid white;
+  border-radius:50%;
+  background:var(--accent);
+  box-shadow:0 1px 5px #0009;
+}
+.clip-handle:is(:active,:focus-visible)::before { outline:3px solid var(--accent); outline-offset:2px; }
+.clip-lens {
+  position:fixed;
+  z-index:105;
+  pointer-events:none;
+  width:112px;
+  height:112px;
+  border-radius:50%;
+  overflow:hidden;
+  background:#eee no-repeat;
+  border:3px solid white;
+  box-shadow:0 4px 15px #0006;
+}
+.clip-lens::after, .clip-lens::before {
+  content:""; position:absolute; inset:50% 30% auto; background:#b3360c; height:1px; box-shadow:0 0 2px white;
+}
+.clip-lens::after { transform:rotate(90deg); }
+.clip-annotation {
+  margin:auto; width:min(420px, 94vw); max-height:90dvh; overflow:auto; border-radius:16px;
+  padding:16px 20px 20px; color:var(--text-main); background:var(--panel-bg);
+  border:1px solid var(--border-soft); box-shadow:0 20px 70px #0003;
+}
+.clip-annotation[open], .clip-annotation label, .offline-draft { display:grid; gap:12px; }
+.clip-annotation::backdrop { background:#0006; }
+.clip-annotation > div, .offline-draft > div { display:flex; align-items:center; justify-content:space-between; gap:6px; flex-wrap:wrap; }
+.clip-annotation .clip-draft-page {
+  position:relative;
+  width:54%;
+  margin:auto;
+  overflow:hidden;
+  border-radius:4px;
+  background:var(--surface-subtle);
+}
+.clip-draft-page img { width:100%; height:auto; display:block; }
+.clip-annotation label { gap:6px; font-size:13px; font-weight:500; }
+.clip-annotation input, .clip-annotation textarea, .clipping-filter select {
+  min-width:0; width:100%; padding:10px 12px; background:var(--surface-subtle); color:var(--text-main);
+  border:1px solid var(--border-strong); border-radius:8px; font-size:16px; font-weight:400;
+}
+.clip-annotation :is(input,textarea):focus-visible { outline:2px solid var(--accent); }
+.clip-annotation small, .clip-labels, .clipping-filter { color:var(--text-muted); font-size:13px; }
+.offline-draft { gap:5px; padding:12px 0; border-top:1px solid var(--border-soft); }
+.offline-draft strong, .offline-draft small, .clip-labels { overflow-wrap:anywhere; }
+.clipping-gallery:has(.clipping-filter) { grid-template-rows:auto minmax(0,1fr); }
+.clipping-filter { display:flex; align-items:center; padding:14px 22px 0; gap:12px; flex-wrap:wrap; }
+.clipping-filter select { width:min(260px,100%); font-size:14px; }
+.clipping-source-card figcaption:has(.clip-labels) { flex-wrap:wrap; }
+.clip-labels { flex-basis:100%; }
+@media (pointer:coarse), (max-width:540px) {
+  .clip-annotation button, .offline-draft button { border-radius:14px; }
+  .newspaper-clipping-confirm button { width:44px; height:44px; }
+  .clip-handle::before { width:18px; height:18px; }
+}

@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use image::GenericImageView;
@@ -76,16 +77,27 @@ pub fn optimize_page(source: &Path, quality: u8) -> Result<OptimizationOutcome, 
     let output = source.with_extension("webp");
     let part = output.with_extension("webp.part");
     let encoded_bytes: &[u8] = encoded.as_ref();
-    std::fs::write(&part, encoded_bytes)?;
-    let validated = image::load_from_memory(encoded_bytes)?;
-    if validated.dimensions() != dimensions {
-        let _ = std::fs::remove_file(&part);
+    if image::load_from_memory(encoded_bytes)?.dimensions() != dimensions {
         return Err(OptimizationError::DimensionMismatch);
     }
-    if output.exists() {
-        std::fs::remove_file(&output)?;
+    // Only clean up a part we created. Keep the previous output until replacement.
+    let mut file = std::fs::File::create_new(&part)?;
+    let written = file.write_all(encoded_bytes).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(error) =
+        written.and_then(|_| crate::app::storage::replace_file_atomic(&part, &output))
+    {
+        let _ = std::fs::remove_file(&part);
+        return Err(error.into());
     }
-    std::fs::rename(&part, &output)?;
+    #[cfg(unix)]
+    std::fs::File::open(
+        output
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )?
+    .sync_all()?;
     Ok(OptimizationOutcome::Replaced {
         path: output,
         bytes: encoded.len() as u64,
@@ -120,6 +132,22 @@ mod tests {
             }
         }
         assert!(!directory.path().join("A01.webp.part").exists());
+    }
+
+    #[test]
+    fn persistence_gate_failed_webp_publish_preserves_source_and_existing_target() {
+        let directory = tempdir().unwrap();
+        let source = directory.path().join("A01.jpg");
+        image::RgbImage::new(480, 640).save(&source).unwrap();
+        let output = source.with_extension("webp");
+        let part = source.with_extension("webp.part");
+        std::fs::write(&output, b"previous").unwrap();
+        std::fs::write(&part, b"interrupted").unwrap();
+        let before = std::fs::read(&source).unwrap();
+        assert!(optimize_page(&source, 25).is_err());
+        assert_eq!(std::fs::read(&source).unwrap(), before);
+        assert_eq!(std::fs::read(&output).unwrap(), b"previous");
+        assert_eq!(std::fs::read(&part).unwrap(), b"interrupted");
     }
 
     #[test]

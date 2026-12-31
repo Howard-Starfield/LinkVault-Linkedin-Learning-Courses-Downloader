@@ -34,7 +34,11 @@ function matches(source, expression, message) {
 }
 
 // The route must remain a mounted application view, not an orphaned component.
-includes(app, 'type AppView = "downloads"', "AppView does not define the existing route union");
+const routes = await read("src/lib/window-appearance.ts");
+includes(app, "useState<AppView>", "App state must use the shared view type");
+includes(routes, "type AppView = keyof typeof sections");
+matches(routes, /^\s*downloads:/m, "Download route is missing from AppView");
+matches(routes, /^\s*home:/m, "Home route is missing from AppView");
 includes(app, '"youtube"', "AppView does not include the YouTube route");
 includes(app, '"youtube-history"', "AppView does not include the YouTube history route");
 includes(app, 'aria-label="Open YouTube archive"', "YouTube navigation item is not discoverable");
@@ -89,7 +93,7 @@ matches(ipc, /invoke<YouTubePlaybackProgress>\("save_youtube_playback_progress"/
 matches(ipc, /return \{ status: "ready", code: null, message: "" \}/, "Browser preview does not remain helper-ready");
 matches(ipc, /listen<YouTubeProgressEvent>\(/, "Run-change listener is not typed");
 matches(view, /subscribeYouTubeRunChanged/, "YouTube view does not subscribe to run events");
-matches(view, /export function YouTubeView\(\{\s*mode = "downloads",\s*onRetainQueue,\s*onPlayerOpenChange\s*\}/, "YouTubeView does not accept downloads/history mode and the player cinema hook");
+matches(view, /export function YouTubeView\(\{\s*libraryTarget,\s*mode = "downloads",\s*onRetainQueue,\s*onPlayerOpenChange\s*\}/, "YouTubeView does not accept downloads/history mode and the player cinema hook");
 matches(view, /mode === "history"/, "YouTube history mode mount is missing");
 matches(view, /listYouTubeHistory/, "YouTube history mode does not load durable history");
 matches(view, /Paste a URL to scan/, "Empty queue copy is missing");
@@ -383,7 +387,7 @@ const youtubeCommands = await read("src-tauri/src/providers/youtube/commands.rs"
 for (const name of ["scan_youtube_source", "inspect_youtube_transcripts", "start_youtube_download"]) {
   matches(
     youtubeCommands,
-    new RegExp(String.raw`#\[tauri::command\]\s*pub async fn ${name}\(`),
+    new RegExp(String.raw`#\[tauri::command\]\s*pub async fn ${name}(?:<R: tauri::Runtime>)?\(`),
     `${name} must be declared as an async #[tauri::command] so it stays off the main thread`
   );
 }

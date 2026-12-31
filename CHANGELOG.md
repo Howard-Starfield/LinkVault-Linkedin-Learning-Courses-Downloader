@@ -1,6 +1,13 @@
 # Changelog
 
-## 0.2.31 - Unreleased
+## 0.2.32 - 2026-12-30
+
+### Newspaper reader
+
+- The top controls scale with the window and hide as you scroll down. Scroll up or tap near the top to bring them back. The page picker stays within reach at the bottom.
+- Changing pages keeps the title and left rail steady, even when the printed page number changes width.
+- Drag inside a crop to move it or use the corner handles to resize it. The floating buttons near your finger let you cancel, add notes and tags, or save, from left to right.
+- If the original page changes while you save, select a fresh area on the updated page. Your notes stay with the draft.
 
 ### YouTube
 
@@ -22,11 +29,22 @@
 - You can retry a failed update installation without checking for updates again. The release workflow now verifies that the uploaded installer matches the Windows build and has a valid updater signature.
 - Building LinkedVault from source now requires Rust 1.94.0 or later.
 
+### Library and home sharing
+
+- Home opens the three latest available newspaper dates, with Chinese and English edition names. Choose a different layout in **Customize home**.
+- The first page now reaches the top of the reader beneath the floating controls. Slide the translucent left rail to preview printed page numbers, use the bottom-center picker to change pages, or tap **Crop** at the bottom right.
+- Newspaper titles show the downloaded Chinese name first with smaller English text alongside it.
+- Checking intact editions at startup preserves their download and completion dates. This cannot recover dates already overwritten by an earlier build.
+- Optional HTTPS sharing lets paired devices read and play downloads, sync progress, and use a shared notebook. Check device permissions before pairing. Sharing stays off until you start it.
+- Organize downloads with collections, tags and folder discovery. Search downloaded text and use optional local OCR for scanned pages.
+
 ### Upgrading from 0.2.30
 
-On first launch, LinkedVault backs up your database in `LinkVaultData` before upgrading it from schema 13 to 14. Version 0.2.30 cannot open the upgraded database.
+Quit LinkedVault from the tray and copy the entire `LinkVaultData` folder before updating. Keep downloads in place. Install in the same folder and use the same Windows account. If you use `LINKVAULT_DATA_DIR`, keep that location unchanged.
 
-**To roll back**, close LinkedVault and keep a copy of the entire `LinkVaultData` folder. Copy the matching `linkvault.sqlite3.pre-migration-v13-to-v14-*.bak` backup into a clean `LinkVaultData` folder and rename the copy to `linkvault.sqlite3` before starting 0.2.30. Changes made after the backup won’t appear in the restored library.
+On first launch, LinkedVault verifies a database backup before upgrading a populated library from schema 13 to 18. The upgrade adds a workflow history index, clipping labels, collections, folder discovery and OCR storage. Allow space for the backup. The database backup excludes media, clipping files and the paired-device profile. An existing schema 18 library needs no migration.
+
+**To roll back**, quit LinkedVault and keep the upgraded data folder intact. Version 0.2.30 cannot open schema 18. Restore the entire matching pre-upgrade folder with 0.2.30. If restoring the automatic database backup, copy `linkvault.sqlite3.pre-migration-v13-to-v18-*.bak` into a clean data folder as `linkvault.sqlite3`, alongside the matching assets. Never mix in the newer database’s WAL or SHM files. Changes made after the backup won’t appear in the restored library.
 
 [Code signing policy](CODE_SIGNING.md) · [Privacy policy](PRIVACY.md)
 

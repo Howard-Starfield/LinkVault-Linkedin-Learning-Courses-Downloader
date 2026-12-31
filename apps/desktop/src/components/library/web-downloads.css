@@ -1,0 +1,14 @@
+.web-downloads { max-width:590px; grid-template-columns:minmax(0,1fr); font-size:14px; }
+.web-downloads h2 { font-size:21px; letter-spacing:-.025em; }
+.web-downloads form, .web-downloads article { border-top:1px solid var(--border-soft); padding:16px 0; overflow-wrap:anywhere; }
+.web-downloads fieldset { display:grid; gap:12px; }
+.web-downloads label, .web-downloads h3 { font-weight:600; }
+.web-downloads p { color:var(--text-muted); font-size:14px; line-height:1.5; }
+.web-downloads [role=alert] { color:var(--danger); }
+.web-downloads input, .web-downloads select { display:block; margin-top:6px; width:100%; min-width:0; height:44px; font-size:16px; padding-inline:10px; background:var(--surface-subtle); border-radius:8px; border:1px solid var(--border-strong); font-weight:400; }
+.web-downloads label { flex:1 1 180px; min-width:0; }
+.queue-line, .queue-actions { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+.queue-line { justify-content:space-between; }
+.queue-actions { margin-top:10px; }
+@media(hover:none) { .web-downloads button { min-height:44px; min-width:44px; } }
+@media(max-width:440px) { .web-downloads { padding:16px; } .web-downloads form button { flex:1 1 100%; } }

@@ -29,16 +29,17 @@ use super::clipping_models::{
     normalize_search_query, normalize_search_text, normalize_title, validate_asset_byte_count,
     validate_clipping_id, validate_edition_code, validate_edition_name, validate_list_limit,
     validate_note_markdown, validate_page_number, validate_publication_date, validate_sha256_hex,
-    validate_source_mime, ClippingAssetState, ClippingError, ClippingErrorCode, ClippingRoot,
-    ClippingRootStatus, ClippingSourceKind, ClippingSummary, CreateNewspaperClippingRequest,
-    CreateNewspaperClippingResponse, EnsureNewspaperClippingThumbnailResponse,
-    GetNewspaperClippingsPageRequest, NewspaperClipping, NewspaperClippingDetail,
-    NewspaperClippingListQuery, NewspaperClippingMatchField, NewspaperClippingSearchResult,
-    NewspaperClippingSearchSnippet, NewspaperClippingSearchSnippetPart, NewspaperClippingSort,
-    NewspaperClippingsPage, NormalizedCropRect, SearchNewspaperClippingsPage,
-    SearchNewspaperClippingsRequest, SearchPossibleNewspaperClippingsRequest,
-    SearchPossibleNewspaperClippingsResponse, CLIPPING_ASSET_MIME, FUZZY_CANDIDATE_LIMIT,
-    POSSIBLE_MATCH_LIMIT, SEARCH_PAGE_LIMIT, SEARCH_SNIPPET_MAX_CHARS,
+    validate_source_mime, ClippingAnnotation, ClippingAssetState, ClippingError, ClippingErrorCode,
+    ClippingRoot, ClippingRootStatus, ClippingSourceKind, ClippingSummary,
+    CreateNewspaperClippingRequest, CreateNewspaperClippingResponse,
+    EnsureNewspaperClippingThumbnailResponse, GetNewspaperClippingsPageRequest, NewspaperClipping,
+    NewspaperClippingDetail, NewspaperClippingListQuery, NewspaperClippingMatchField,
+    NewspaperClippingSearchResult, NewspaperClippingSearchSnippet,
+    NewspaperClippingSearchSnippetPart, NewspaperClippingSort, NewspaperClippingsPage,
+    NormalizedCropRect, SearchNewspaperClippingsPage, SearchNewspaperClippingsRequest,
+    SearchPossibleNewspaperClippingsRequest, SearchPossibleNewspaperClippingsResponse,
+    CLIPPING_ASSET_MIME, FUZZY_CANDIDATE_LIMIT, POSSIBLE_MATCH_LIMIT, SEARCH_PAGE_LIMIT,
+    SEARCH_SNIPPET_MAX_CHARS,
 };
 use super::clipping_note_mirror;
 use super::clipping_recovery;
@@ -612,6 +613,7 @@ impl ClippingService {
         // creation. A completed idempotent operation is still required to
         // carry a syntactically valid request/operation identifier.
         let rect = clipping_crop::validate_create_request(&request)?;
+        request.annotation.validate()?;
         if !self.crop_accepting.load(Ordering::Acquire) {
             return Err(ClippingError::new(ClippingErrorCode::ServiceUnavailable));
         }
@@ -697,7 +699,13 @@ impl ClippingService {
             title: prepared.title,
             now,
         };
-        let clipping = self.register_staged(record)?;
+        let clipping = if request.annotation == ClippingAnnotation::default() {
+            self.register_staged(record)?
+        } else {
+            let saved = self.register_staged_inner(record, false, request.annotation)?;
+            self.sync_note_mirror_best_effort(&saved.id);
+            saved
+        };
         self.response_from_clipping(clipping)
     }
 
@@ -743,7 +751,7 @@ impl ClippingService {
         &self,
         record: repository::NewClippingRecord,
     ) -> Result<NewspaperClipping, ClippingError> {
-        let clipping = self.register_staged_inner(record, false)?;
+        let clipping = self.register_staged_inner(record, false, Default::default())?;
         self.sync_note_mirror_best_effort(&clipping.id);
         Ok(clipping)
     }
@@ -752,6 +760,7 @@ impl ClippingService {
         &self,
         mut record: repository::NewClippingRecord,
         allow_legacy_fixture: bool,
+        annotation: ClippingAnnotation,
     ) -> Result<NewspaperClipping, ClippingError> {
         let staging_id = record.id.clone();
         let staging_root_id = record.asset_root_id.clone();
@@ -783,11 +792,12 @@ impl ClippingService {
             )?;
 
             let insert_record = record.clone();
-            let inserted = self
-                .writer
-                .execute(Self::context("clipping_insert_creating"), move |db| {
-                    repository::insert_creating(db, &insert_record).map_err(Into::into)
-                });
+            let inserted =
+                self.writer
+                    .execute(Self::context("clipping_insert_creating"), move |db| {
+                        repository::insert_annotated(db, &insert_record, &annotation)
+                            .map_err(Into::into)
+                    });
             if inserted.is_err() {
                 let existing = match self.read_by_id(&record.id) {
                     Ok(existing) => existing,
@@ -1065,13 +1075,20 @@ impl ClippingService {
 
     pub fn list(
         &self,
+        query: NewspaperClippingListQuery,
+    ) -> Result<(Vec<ClippingSummary>, u32), ClippingError> {
+        let connection = open_runtime(&self.db_path)
+            .map_err(|_| ClippingError::new(ClippingErrorCode::DatabaseReadFailed))?;
+        Self::list_on(&connection, query)
+    }
+
+    fn list_on(
+        connection: &rusqlite::Connection,
         mut query: NewspaperClippingListQuery,
     ) -> Result<(Vec<ClippingSummary>, u32), ClippingError> {
         query.query = normalize_search_query(&query.query).map_err(ClippingError::new)?;
         validate_list_limit(query.limit).map_err(ClippingError::new)?;
-        let connection = open_runtime(&self.db_path)
-            .map_err(|_| ClippingError::new(ClippingErrorCode::DatabaseReadFailed))?;
-        repository::list_clippings(&connection, &query)
+        repository::list_clippings(connection, &query)
             .map_err(|_| ClippingError::new(ClippingErrorCode::DatabaseReadFailed))
     }
 
@@ -1081,13 +1098,26 @@ impl ClippingService {
     ) -> Result<NewspaperClippingsPage, ClippingError> {
         let sort = NewspaperClippingSort::from_request(&request.sort)
             .ok_or_else(|| ClippingError::new(ClippingErrorCode::InvalidId))?;
-        let (items, total) = self.list(NewspaperClippingListQuery {
-            query: request.query,
-            sort,
-            offset: request.offset,
-            limit: request.limit,
-        })?;
+        let db = open_runtime(&self.db_path)
+            .map_err(|_| ClippingError::new(ClippingErrorCode::DatabaseReadFailed))?;
+        let (items, total) = Self::list_on(
+            &db,
+            NewspaperClippingListQuery {
+                label: request.label,
+                query: request.query,
+                sort,
+                offset: request.offset,
+                limit: request.limit,
+            },
+        )?;
+        let labels = if request.offset == 0 {
+            repository::list_labels(&db)
+                .map_err(|_| ClippingError::new(ClippingErrorCode::DatabaseReadFailed))?
+        } else {
+            Vec::new()
+        };
         Ok(NewspaperClippingsPage {
+            labels,
             items: items.into_iter().map(Into::into).collect(),
             total,
             offset: request.offset,
@@ -1122,6 +1152,8 @@ impl ClippingService {
         clipping_crop::validate_normalized_rect(normalized_rect)
             .map_err(|_| ClippingError::new(ClippingErrorCode::DatabaseReadFailed))?;
         Ok(Some(NewspaperClippingDetail {
+            tags: detail.tags,
+            collections: detail.collections,
             image_url: format!(
                 "http://newspaper-media.localhost/clipping/{}?v={}",
                 detail.clipping.id, detail.clipping.asset_version
@@ -1734,7 +1766,7 @@ impl ClippingService {
         &self,
         record: repository::NewClippingRecord,
     ) -> Result<NewspaperClipping, ClippingError> {
-        self.register_staged_inner(record, true)
+        self.register_staged_inner(record, true, Default::default())
     }
 }
 
@@ -2014,6 +2046,7 @@ mod tests {
 
     fn crop_request(operation_id: &str) -> CreateNewspaperClippingRequest {
         CreateNewspaperClippingRequest {
+            annotation: Default::default(),
             operation_id: operation_id.to_string(),
             page_id: CROP_PAGE_ID.to_string(),
             expected_media_version: 1,
@@ -2502,6 +2535,7 @@ mod tests {
         assert_eq!(
             service
                 .list(NewspaperClippingListQuery {
+                    label: None,
                     query: String::new(),
                     sort: NewspaperClippingSort::UpdatedDesc,
                     offset: 0,
@@ -2554,6 +2588,7 @@ mod tests {
         assert_eq!(
             service
                 .list(NewspaperClippingListQuery {
+                    label: None,
                     query: String::new(),
                     sort: NewspaperClippingSort::UpdatedDesc,
                     offset: 0,
@@ -2788,6 +2823,7 @@ mod tests {
         let retried = service.register_staged_legacy_fixture(record).unwrap();
         assert_eq!(retried.id, created.id);
         let query = NewspaperClippingListQuery {
+            label: None,
             query: String::new(),
             sort: NewspaperClippingSort::UpdatedDesc,
             offset: 0,
@@ -2961,6 +2997,7 @@ mod tests {
 
         let page = service
             .list_page(GetNewspaperClippingsPageRequest {
+                label: None,
                 query: String::new(),
                 sort: "updated_desc".to_string(),
                 offset: 0,
@@ -3313,6 +3350,7 @@ mod tests {
 
         let (rows, total) = service
             .list(NewspaperClippingListQuery {
+                label: None,
                 query: "TAIL_MARKER".to_string(),
                 sort: NewspaperClippingSort::UpdatedDesc,
                 offset: 0,

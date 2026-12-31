@@ -102,7 +102,7 @@ try {
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   };
   const reset = async () => {
-    await page.goto(base);
+    await page.goto(base + "?preview=desktop");
     await page.evaluate(() => sessionStorage.clear());
     await open();
   };
@@ -119,6 +119,10 @@ try {
   await paste(link("C"));
   await paste(link("C"));
   await page.getByText(/2 new links are waiting/).waitFor();
+  await page.route("**/api/library/home", route => route.fulfill({json:{items:[],sections:null}}));
+  await page.getByRole("button", { name: "Home", exact: true }).click();
+  await page.getByText("Your library starts here").waitFor();
+  await expectRuns(["A"]);
   // A rejected lazy import must leave the app shell and pending queue alive.
   await page.route("**/CourseraView-*.js", route => route.abort());
   await page.getByLabel("Download Coursera courses").click();

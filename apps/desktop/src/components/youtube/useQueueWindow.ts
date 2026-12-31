@@ -60,7 +60,17 @@ export function useQueueWindow(entries: readonly QueueEntry[]) {
     const pane = list?.closest<HTMLElement>(".lv-content");
     const view = list?.closest<HTMLElement>(".youtube-view");
     if (!list || !pane || !view) return;
+    // The 520px lv-main container query stacks queue actions below the title.
+    // Reusing the old heights for offscreen rows can put End above the last
+    // item. Keep the measurements on ordinary resizes to preserve the anchor.
+    const main = pane.closest<HTMLElement>(".lv-main") ?? pane;
+    let stacked = main.clientWidth <= 520;
     const update = () => {
+      const nextStacked = main.clientWidth <= 520;
+      if (stacked !== nextStacked) {
+        stacked = nextStacked;
+        virtualizer.measure();
+      }
       setMargin(list.getBoundingClientRect().top - pane.getBoundingClientRect().top + pane.scrollTop);
     };
     update();

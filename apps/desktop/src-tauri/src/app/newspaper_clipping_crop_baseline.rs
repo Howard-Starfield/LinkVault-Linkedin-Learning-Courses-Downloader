@@ -280,6 +280,7 @@ fn crop_source_record(
 
 fn crop_request(operation_id: &str) -> CreateNewspaperClippingRequest {
     CreateNewspaperClippingRequest {
+        annotation: Default::default(),
         operation_id: operation_id.to_string(),
         page_id: "baseline_page_01".to_string(),
         expected_media_version: 1,
