@@ -1,6 +1,6 @@
 //! Batch creation, listing, control, and terminal reconciliation.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use jiff::{civil::Date, Timestamp};
@@ -19,11 +19,14 @@ use crate::app::database_diagnostics::DatabaseProvider;
 use crate::app::database_writer::{DatabaseWriteContext, DatabaseWriter};
 use crate::workflow::domain::types::{NewWorkflowRun, NewWorkflowStep, StepType, WorkflowType};
 use crate::workflow::infrastructure::sqlite_repository::SqliteWorkflowRepository;
+use crate::workflow::ports::repository::WorkflowRepository;
 
 #[derive(Debug, thiserror::Error)]
 enum BatchCreationError {
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Workflow(#[from] crate::workflow::domain::errors::WorkflowError),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
     #[error("{0}")]
@@ -156,28 +159,38 @@ fn create_with_origin(
     } else {
         "queued"
     };
+    let transaction = connection.transaction()?;
     let mut workflow_keys = HashSet::new();
+    let mut detached = HashMap::new();
     let mut workflow_max_position = 0_i64;
     if workflow_enabled {
-        let mut statement = connection.prepare(
-            "SELECT request_json, output_root FROM workflow_runs WHERE workflow_type = 'newspaper_download'"
+        let mut statement = transaction.prepare(
+            "SELECT request_json, output_root, id, state FROM workflow_runs
+             WHERE workflow_type = 'newspaper_download'",
         )?;
-        let rows = statement.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        for row in rows {
-            let (json, output_root) = row?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let json: String = row.get(0)?;
             if let Ok(projected) = serde_json::from_str::<NewspaperWorkflowRequest>(&json) {
                 workflow_max_position = workflow_max_position.max(projected.queue_position);
-                workflow_keys.insert((
+                let output_root: String = row.get(1)?;
+                let key = (
                     projected.edition_code,
                     projected.publication_date,
                     output_root,
-                ));
+                );
+                let state: String = row.get(3)?;
+                if matches!(state.as_str(), "succeeded" | "succeeded_with_warnings") {
+                    detached
+                        .entry(key)
+                        .or_insert_with(Vec::new)
+                        .push(row.get::<_, String>(2)?);
+                } else {
+                    workflow_keys.insert(key);
+                }
             }
         }
     }
-    let transaction = connection.transaction()?;
     let mut next_queue_position = transaction.query_row(
         "SELECT COALESCE(MAX(queue_position), 0) + 1 FROM newspaper_jobs",
         [],
@@ -292,14 +305,32 @@ fn create_with_origin(
                 continue;
             }
             if workflow_enabled {
-                if !workflow_keys.insert((
+                let key = (
                     edition.code.clone(),
                     date_string.clone(),
                     output_dir_string.clone(),
-                )) {
+                );
+                if workflow_keys.contains(&key) {
                     skipped_count = skipped_count.saturating_add(1);
                     continue;
                 }
+                // Older versions removed the job but retained successful workflows.
+                // Replace only on explicit resubmission with neither job nor marker.
+                if let Some(ids) = detached.remove(&key) {
+                    let complete = match completed_markers {
+                        Some(markers) => markers.contains(&output_dir_string),
+                        None => output_dir.join(".complete").is_file(),
+                    };
+                    if complete {
+                        skipped_count = skipped_count.saturating_add(1);
+                        workflow_keys.insert(key);
+                        continue;
+                    }
+                    for id in ids {
+                        SqliteWorkflowRepository.delete_run_if_terminal(&transaction, &id)?;
+                    }
+                }
+                workflow_keys.insert(key);
                 let index = created.len() as i64;
                 let ready_at = match scheduled {
                     Some(timestamp) => {
@@ -545,8 +576,7 @@ pub(super) fn validate_request(request: &CreateNewspaperBatchRequest) -> Result<
 }
 
 pub(super) fn parse_date(value: &str) -> Result<Date, String> {
-    Date::strptime("%Y-%m-%d", value)
-        .map_err(|_| format!("Invalid publication date: {value}"))
+    Date::strptime("%Y-%m-%d", value).map_err(|_| format!("Invalid publication date: {value}"))
 }
 
 pub(super) fn finish_if_terminal(connection: &Connection, batch_id: &str) -> Result<(), String> {
@@ -662,6 +692,68 @@ mod tests {
         let parsed: NewspaperWorkflowRequest = serde_json::from_str(&runs[0].request_json).unwrap();
         assert_eq!(parsed.batch_id, response.batch.id);
         assert_eq!(parsed.edition_code, "NY");
+        writer.shutdown().unwrap();
+    }
+
+    #[test]
+    fn manual_retry_replaces_only_detached_successes_without_complete_files() {
+        let (directory, writer, runtime, db_path) = workflow_harness();
+        let destination = directory.path().join("papers");
+        let connection = crate::cache::open_runtime(&db_path).unwrap();
+        for (date, state) in [
+            ("2026-12-31", "succeeded_with_warnings"),
+            ("2027-01-01", "succeeded"),
+        ] {
+            let submit = || create(&writer, request(&destination, date)).unwrap();
+            let original = submit().jobs.remove(0);
+            assert_eq!(submit().skipped_count, 1);
+            assert!(!runtime.delete_run_if_terminal(original.id.clone()).unwrap());
+            connection
+                .execute(
+                    "UPDATE workflow_runs SET state = ?1 WHERE id = ?2",
+                    params![state, original.id],
+                )
+                .unwrap();
+            let output = Path::new(&original.output_dir);
+            std::fs::create_dir_all(output).unwrap();
+            let marker = output.join(".complete");
+            std::fs::write(&marker, b"done").unwrap();
+            assert_eq!(submit().skipped_count, 1);
+            assert!(runtime.get_run(original.id.clone()).unwrap().is_some());
+            std::fs::remove_file(marker).unwrap();
+
+            let replacement = submit();
+            assert_eq!(replacement.jobs.len(), 1);
+            assert_ne!(replacement.jobs[0].id, original.id);
+            assert!(runtime.get_run(original.id).unwrap().is_none());
+            assert_eq!(submit().skipped_count, 1);
+        }
+        assert_eq!(runtime.list_newspaper_runs(10).unwrap().len(), 2);
+        writer.shutdown().unwrap();
+    }
+
+    #[test]
+    fn removing_release_wait_cleans_up_the_workflow() {
+        let (directory, writer, runtime, db_path) = workflow_harness();
+        let destination = directory.path().join("papers");
+        let original = create(&writer, request(&destination, "2026-12-31")).unwrap();
+        let id = original.jobs[0].id.clone();
+        let connection = crate::cache::open_runtime(&db_path).unwrap();
+        connection
+            .execute(
+                "UPDATE workflow_runs SET state = 'succeeded_with_warnings' WHERE id = ?1",
+                [&id],
+            )
+            .unwrap();
+        assert!(runtime.delete_run_if_terminal(id.clone()).unwrap());
+        assert!(runtime.get_run(id).unwrap().is_none());
+        assert_eq!(
+            connection
+                .query_row("SELECT COUNT(*) FROM workflow_events", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
         writer.shutdown().unwrap();
     }
 
