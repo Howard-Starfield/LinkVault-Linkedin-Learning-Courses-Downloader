@@ -9,6 +9,10 @@
 - Duplicate submissions no longer leave empty batches. Removing a job preserves other pending editions in its batch.
 - WebP conversion retries brief Windows file locks and reports an encoder panic through the existing retry queue.
 
+### Windows setup
+
+- Home setup now reports a failure if PowerShell exits abnormally.
+
 ### Release checks
 
 - Updated zbus and zbus_macros to 5.19.3. Windows release verification requires a complete Rust test summary.
