@@ -179,11 +179,16 @@ impl SupervisorHook for NewspaperSupervisor {
 
 fn needs_reconciliation(db: &Connection) -> rusqlite::Result<bool> {
     db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM newspaper_batches b
+        concat!(
+            "SELECT EXISTS(",
+            include_str!("repairable_history.sql"),
+            ")
+         OR EXISTS(SELECT 1 FROM newspaper_batches b
          WHERE b.status IN ('queued','active','scheduled')
            AND EXISTS (SELECT 1 FROM newspaper_jobs WHERE batch_id = b.id)
            AND NOT EXISTS (SELECT 1 FROM newspaper_jobs WHERE batch_id = b.id
-                           AND status IN ('queued','active','optimizing')))",
+                           AND status IN ('queued','active','optimizing')))"
+        ),
         [],
         |row| row.get(0),
     )
@@ -198,6 +203,11 @@ fn reconcile_outcomes(writer: &DatabaseWriter) -> Result<bool, WorkflowError> {
                 workflow_id: None,
             },
             &[
+                concat!(
+                    "CREATE TEMP TABLE newspaper_repairs AS ",
+                    include_str!("repairable_history.sql"),
+                    ";"
+                ),
                 include_str!("reconcile_history.sql"),
                 include_str!("reconcile_batches.sql"),
             ],
@@ -310,6 +320,42 @@ mod tests {
             1
         );
         assert_eq!(count("SELECT COUNT(*) FROM workflow_events WHERE event_type='newspaper_reconciled' AND sequence=2"), 1);
+        writer.shutdown().unwrap();
+    }
+
+    #[test]
+    fn completed_batch_still_repairs_a_release_retry_without_optimization() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("retry.db");
+        let (db, _) = crate::cache::initialize_database(&path).unwrap();
+        let writer = DatabaseWriter::start(path, Default::default()).unwrap();
+        assert!(!reconcile_outcomes(&writer).unwrap());
+        db.execute_batch(r#"
+            INSERT INTO newspaper_batches (id,status,destination,delay_minutes,optimize_images,
+                optimization_profile,keep_original_jpg,created_at,updated_at)
+                VALUES ('done','completed','out',0,0,'webp_balanced',1,1,2);
+            INSERT INTO newspaper_jobs (id,batch_id,edition_code,publication_date,status,output_dir,
+                page_count,completed_count,created_at,updated_at,completed_at)
+                VALUES ('job','done','LA','2027-01-01','completed','out',1,1,1,2,2);
+            INSERT INTO newspaper_pages (id,job_id,page_number,source_url,status,created_at,updated_at)
+                VALUES ('page','job','A01','','completed',1,2);
+            INSERT INTO workflow_runs (id,workflow_type,provider,state,request_json,output_root,
+                created_at,updated_at) VALUES ('job','newspaper_download','newspaper',
+                'succeeded_with_warnings','{"batchId":"done"}','out',1,1);
+            INSERT INTO workflow_steps (id,run_id,step_key,step_type,state,created_at,updated_at)
+                VALUES ('step','job','LA','newspaper_execute','succeeded',1,1);
+            INSERT INTO workflow_events (run_id,sequence,event_type,payload_json,created_at)
+                VALUES ('job',1,'run_succeeded','{"status":"awaiting_release"}',1);
+        "#).unwrap();
+        assert!(needs_reconciliation(&db).unwrap());
+        assert!(reconcile_outcomes(&writer).unwrap());
+        assert!(!needs_reconciliation(&db).unwrap());
+        let state: String = db
+            .query_row("SELECT state FROM workflow_runs WHERE id='job'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(state, "succeeded");
         writer.shutdown().unwrap();
     }
 
