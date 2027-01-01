@@ -203,7 +203,7 @@ const DEFAULT_VIDEO_WAIT_MIN_SECONDS = 20;
 const DEFAULT_VIDEO_WAIT_MAX_SECONDS = 40;
 const TOKEN_GUIDE_DISMISSED_STORAGE_KEY = "linkvault.liAtGuideDismissed";
 const THEME_STORAGE_KEY = "linkvault.theme";
-const APP_VERSION = "0.2.33";
+const APP_VERSION = "0.2.34";
 const UPDATE_TOAST_ID = "linkvault-update";
 type AppTheme = "light" | "dark";
 

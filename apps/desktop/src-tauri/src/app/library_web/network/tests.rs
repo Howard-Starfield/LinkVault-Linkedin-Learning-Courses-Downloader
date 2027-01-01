@@ -61,10 +61,13 @@ fn windows_setup_checks_the_certificate_before_touching_windows_trust() {
             .output()
             .unwrap();
         let log = String::from_utf8_lossy(&output.stdout);
-        assert_eq!(output.status.success(), success, "{log}");
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), success, "{log} {errors}");
         assert_eq!(
             log.contains("https://10.0.0.7:43621/#windows-setup"),
-            success
+            success,
+            "Setup probe exited with {}. stdout: {log:?}, stderr: {errors:?}",
+            output.status
         );
     };
     run(&probe, true);

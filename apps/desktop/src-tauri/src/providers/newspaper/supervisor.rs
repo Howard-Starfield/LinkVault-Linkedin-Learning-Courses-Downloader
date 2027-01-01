@@ -2,14 +2,15 @@
 //! This adapter owns no timer or worker; the workflow runtime owns their lifetime.
 
 use std::sync::{
-    atomic::{AtomicI64, Ordering},
+    atomic::{AtomicBool, AtomicI64, Ordering},
     Arc,
 };
 
 use rusqlite::Connection;
 use tauri::{Emitter, Manager};
 
-use crate::app::database_writer::DatabaseWriter;
+use crate::app::database_diagnostics::DatabaseProvider;
+use crate::app::database_writer::{DatabaseWriteContext, DatabaseWriter};
 use crate::workflow::application::runtime::{SupervisorHook, WorkflowRuntime};
 use crate::workflow::domain::errors::WorkflowError;
 
@@ -20,6 +21,7 @@ use super::{
 
 pub struct NewspaperSupervisor {
     app: tauri::AppHandle,
+    initial_recovery: AtomicBool,
     legacy_retry_after: Arc<AtomicI64>,
     optimization_retry_after: Arc<AtomicI64>,
 }
@@ -28,6 +30,7 @@ impl NewspaperSupervisor {
     pub fn new(app: tauri::AppHandle) -> Self {
         Self {
             app,
+            initial_recovery: AtomicBool::new(true),
             legacy_retry_after: Arc::new(AtomicI64::new(0)),
             optimization_retry_after: Arc::new(AtomicI64::new(0)),
         }
@@ -90,6 +93,15 @@ impl SupervisorHook for NewspaperSupervisor {
         }
         rearm_if_idle(&self.app);
         let connection = crate::cache::open_runtime(state.db_path())?;
+        // The executor can still be running when its job becomes terminal.
+        // Recheck after the handoff, on the shared supervisor, and on restart.
+        if self.initial_recovery.load(Ordering::Acquire) || needs_reconciliation(&connection)? {
+            let changed = reconcile_outcomes(&writer)?;
+            self.initial_recovery.store(false, Ordering::Release);
+            if changed {
+                invalidate_activity(&self.app);
+            }
+        }
         let mut next =
             schedule_service::next_due_at(state.db_path(), now).map_err(WorkflowError::Sqlite)?;
         if !state.download_running.load(Ordering::SeqCst)
@@ -165,6 +177,34 @@ impl SupervisorHook for NewspaperSupervisor {
     }
 }
 
+fn needs_reconciliation(db: &Connection) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM newspaper_batches b
+         WHERE b.status IN ('queued','active','scheduled')
+           AND EXISTS (SELECT 1 FROM newspaper_jobs WHERE batch_id = b.id)
+           AND NOT EXISTS (SELECT 1 FROM newspaper_jobs WHERE batch_id = b.id
+                           AND status IN ('queued','active','optimizing')))",
+        [],
+        |row| row.get(0),
+    )
+}
+
+fn reconcile_outcomes(writer: &DatabaseWriter) -> Result<bool, WorkflowError> {
+    writer
+        .apply_maintenance(
+            DatabaseWriteContext {
+                operation: "reconcile_newspaper_outcomes",
+                provider: DatabaseProvider::Newspaper,
+                workflow_id: None,
+            },
+            &[
+                include_str!("reconcile_history.sql"),
+                include_str!("reconcile_batches.sql"),
+            ],
+        )
+        .map_err(|error| WorkflowError::Writer(error.to_string()))
+}
+
 fn minimum_deadline(left: Option<i64>, right: Option<i64>) -> Option<i64> {
     match (left, right) {
         (Some(left), Some(right)) => Some(left.min(right)),
@@ -210,6 +250,68 @@ pub(super) fn optimization_deadline(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persistence_gate_reconciles_completed_jobs_without_losing_pending_runs_or_history() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.db");
+        let (db, _) = crate::cache::initialize_database(&path).unwrap();
+        db.execute_batch(r#"
+            INSERT INTO newspaper_batches (id,status,destination,delay_minutes,optimize_images,
+                optimization_profile,keep_original_jpg,created_at,updated_at)
+                VALUES ('done','active','out',0,1,'webp_balanced',0,1,1),
+                       ('empty','completed','out',0,1,'webp_balanced',0,1,1),
+                       ('pending','queued','out',0,1,'webp_balanced',0,1,1);
+            INSERT INTO newspaper_jobs (id,batch_id,edition_code,publication_date,status,output_dir,
+                page_count,completed_count,created_at,updated_at,completed_at)
+                VALUES ('job','done','LA','2026-12-31','completed','out',1,1,1,2,2);
+            INSERT INTO newspaper_pages (id,job_id,page_number,source_url,status,created_at,updated_at)
+                VALUES ('page','job','A01','','completed',1,2);
+            INSERT INTO workflow_runs (id,workflow_type,provider,state,request_json,output_root,
+                error_message,created_at,updated_at)
+                VALUES ('job','newspaper_download','newspaper','failed','{"batchId":"done"}',
+                        'out','Newspaper download finished with status optimizing',1,1),
+                       ('waiting','newspaper_download','newspaper','queued','{"batchId":"pending"}',
+                        'later',NULL,1,1);
+            INSERT INTO workflow_steps (id,run_id,step_key,step_type,state,created_at,updated_at)
+                VALUES ('step','job','LA','newspaper_execute','failed',1,1);
+            INSERT INTO workflow_events (run_id,sequence,event_type,payload_json,created_at)
+                VALUES ('job',1,'run_failed','{}',1);
+            CREATE TRIGGER reject_cleanup BEFORE DELETE ON newspaper_batches
+                BEGIN SELECT RAISE(ABORT,'test rollback'); END;
+        "#).unwrap();
+        let writer = DatabaseWriter::start(path, Default::default()).unwrap();
+        assert!(needs_reconciliation(&db).unwrap());
+        assert!(reconcile_outcomes(&writer).is_err());
+        let count = |sql| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(
+            count("SELECT COUNT(*) FROM workflow_runs WHERE state='failed'"),
+            1
+        );
+        db.execute_batch("DROP TRIGGER reject_cleanup").unwrap();
+        assert!(reconcile_outcomes(&writer).unwrap());
+        assert!(!reconcile_outcomes(&writer).unwrap());
+        assert!(!needs_reconciliation(&db).unwrap());
+        assert_eq!(count("SELECT COUNT(*) FROM newspaper_batches"), 2);
+        assert_eq!(
+            count("SELECT COUNT(*) FROM newspaper_batches WHERE id='pending' AND status='queued'"),
+            1
+        );
+        assert_eq!(
+            count("SELECT COUNT(*) FROM newspaper_batches WHERE id='done' AND status='completed'"),
+            1
+        );
+        assert_eq!(
+            count("SELECT COUNT(*) FROM workflow_steps WHERE state='succeeded'"),
+            1
+        );
+        assert_eq!(
+            count("SELECT COUNT(*) FROM workflow_events WHERE event_type='run_failed'"),
+            1
+        );
+        assert_eq!(count("SELECT COUNT(*) FROM workflow_events WHERE event_type='newspaper_reconciled' AND sequence=2"), 1);
+        writer.shutdown().unwrap();
+    }
 
     #[test]
     fn optimization_deadline_sleeps_for_retries_and_wakes_for_final_lease_expiry() {

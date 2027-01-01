@@ -143,6 +143,22 @@ impl DatabaseWriter {
         self.submit(context, |reply| WriterMessage::Execute(task, reply))
     }
 
+    /// Apply a fixed set of SQL maintenance statements in a single writer
+    /// savepoint. Scripts must not contain transaction control or external input.
+    pub(crate) fn apply_maintenance(
+        &self,
+        context: DatabaseWriteContext,
+        scripts: &'static [&'static str],
+    ) -> Result<bool, DatabaseWriteError> {
+        self.execute_grouped(context, move |db| {
+            let before = db.total_changes();
+            for sql in scripts {
+                db.execute_batch(sql)?;
+            }
+            Ok(db.total_changes() != before)
+        })
+    }
+
     /// Short SQL-only operations may share a durable commit. Each runs once,
     /// in FIFO order, inside its own savepoint. Use execute for operations
     /// that control their own transactions or perform external side effects.
