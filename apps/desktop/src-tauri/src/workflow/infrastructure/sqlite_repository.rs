@@ -691,7 +691,11 @@ impl WorkflowRepository for SqliteWorkflowRepository {
         let Some(run) = self.get_run(connection, id)? else {
             return Ok(false);
         };
-        if !matches!(run.state, RunState::Failed | RunState::Cancelled) {
+        // Newspaper removal also releases successful runs. In particular, a
+        // release wait hands off to the newspaper queue as a warning success.
+        let newspaper_terminal =
+            run.workflow_type == WorkflowType::newspaper_download() && run.state.is_terminal();
+        if !newspaper_terminal && !matches!(run.state, RunState::Failed | RunState::Cancelled) {
             return Ok(false);
         }
         delete_run_cascade(connection, id)?;
