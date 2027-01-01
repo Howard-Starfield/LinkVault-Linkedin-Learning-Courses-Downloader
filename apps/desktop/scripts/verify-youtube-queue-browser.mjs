@@ -101,6 +101,14 @@ try {
     await page.evaluate(() => window.advancePreview());
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   };
+  // The preview records a submission before React receives the run and
+  // subscribes to changes. Pause only after the running UI has committed.
+  const pauseRunning = async () => {
+    await page.locator(".youtube-results-toolbar").getByRole("button", { name: "Pause", exact: true, disabled: false }).waitFor();
+    await page.evaluate(() => window.changeState("paused"));
+  };
+  const waitForManualSelection = () =>
+    page.getByRole("button", { name: "YouTube output directory", exact: true, disabled: false }).waitFor();
   const reset = async () => {
     await page.goto(base + "?preview=desktop");
     await page.evaluate(() => sessionStorage.clear());
@@ -236,8 +244,11 @@ try {
     await paste((tail ? ["A", "B"] : ["A"]).map(link).join("\n"));
     await page.getByRole("button", { name: tail ? /^Download all$/ : /Download occurrence 1/ }).click();
     await expectRuns(["A"]);
-    await page.evaluate(() => window.changeState("paused"));
+    await pauseRunning();
     if (tail) await page.getByRole("button", { name: "Clear queue" }).click();
+    // Until the queue releases the folder control, paste would append C
+    // to the suspended queue instead of scanning it for manual selection.
+    await waitForManualSelection();
     await paste(link("C"));
     const row = page.getByRole("button", { name: /Download occurrence 1: C/ });
     await row.waitFor();
@@ -260,11 +271,8 @@ try {
   // Cancelling a previous interrupted run cannot clear a newer stalled
   // queue, even before the new run has a receipt to take over the live slot.
   await startA();
-  await page.locator(".youtube-results-toolbar").getByRole("button", { name: "Cancel" }).waitFor();
-  await page.evaluate(() => window.changeState("paused"));
-  await page.getByLabel("YouTube output directory").evaluate(button => {
-    if (button.disabled) throw new Error("Single suspended run retained queue controls");
-  });
+  await pauseRunning();
+  await waitForManualSelection();
   await paste(["B", "C"].map(link).join("\n"));
   await page.evaluate(() => { window.busyAttempts = 9; });
   await page.getByRole("button", { name: "Download all", exact: true }).click();
