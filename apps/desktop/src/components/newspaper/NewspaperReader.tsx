@@ -1083,10 +1083,10 @@ export function NewspaperReader({
             disabled={clippingLocksGeometry}
           >
             {pages.map((page, index) => (
-              <option key={page.id} value={index}>{page.pageNumber}</option>
+              <option key={page.id} value={index}>{page.pageNumber} · {index + 1} / {pages.length}</option>
             ))}
           </Select>
-          <span className="reader-page-count" aria-live="polite">{pages.length ? activeIndex + 1 : 0} / {pages.length}</span>
+          <span className="sr-only" aria-live="polite">{pages.length ? activeIndex + 1 : 0} / {pages.length}</span>
           <Button
             size="xs"
             variant="ghost"

@@ -148,6 +148,12 @@ async function verifyReaderToolbar(page) {
         "Page picker must float at bottom center at " + width);
       assert.ok(picker.x + picker.width < crop.x, "Page picker covers Crop at " + width);
       const start = Number(await select.inputValue());
+      const folio = (start % 2 ? "WK" : "A") + String(start + 1).padStart(2, "0");
+      assert.equal(await select.locator("option:checked").textContent(), folio + " · " + (start + 1) + " / 38");
+      assert.ok(await select.evaluate(control => {
+        const rect = control.getBoundingClientRect();
+        return [.25, .75].every(x => document.elementFromPoint(rect.left + rect.width * x, rect.top + rect.height / 2) === control);
+      }), "Both folio and position must open the same page picker at " + width);
       const bounds = () => page.locator(".newspaper-reader-identity, .paper-line").evaluateAll(nodes =>
         nodes.map(node => node.getBoundingClientRect().toJSON()));
       const original = await bounds();
