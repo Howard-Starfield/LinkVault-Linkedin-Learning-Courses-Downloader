@@ -176,8 +176,8 @@ for (const required of [
   assert.ok(reader.includes(required), `Continuous newspaper reader is missing: ${required}`);
 }
 assert.ok(readerPreferences.includes("DEFAULT_NEWSPAPER_READER_ZOOM = 1"), "Reader default zoom must remain 100 percent.");
-assert.ok(readerPreferences.includes("NEWSPAPER_READER_PREFERENCES_VERSION = 3"), "Reader preferences must include the configurable click zoom.");
-assert.ok(readerPreferences.includes("DEFAULT_NEWSPAPER_CLICK_ZOOM = 1.2"), "Left click must default to 120 percent.");
+assert.ok(readerPreferences.includes("NEWSPAPER_READER_PREFERENCES_VERSION = 4"), "Reader preferences must include the configurable click zoom.");
+assert.ok(readerPreferences.includes("DEFAULT_NEWSPAPER_CLICK_ZOOM = 2"), "Left click must default to 200 percent.");
 assert.ok(readerPreferences.includes('pageTone: "soft"'), "Reader must default to the low-glare soft paper tone.");
 assert.ok(readerPreferences.includes("window.localStorage.setItem"), "Reader preferences must persist across sessions.");
 

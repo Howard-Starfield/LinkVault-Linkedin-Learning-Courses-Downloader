@@ -2,7 +2,7 @@ export const NEWSPAPER_READER_ZOOM_MIN = .5;
 export const NEWSPAPER_READER_ZOOM_MAX = 3;
 export const NEWSPAPER_READER_ZOOM_STEP = .1;
 export const DEFAULT_NEWSPAPER_READER_ZOOM = 1;
-export const DEFAULT_NEWSPAPER_CLICK_ZOOM = 1.2;
+export const DEFAULT_NEWSPAPER_CLICK_ZOOM = 2;
 export const NEWSPAPER_READER_PREFERENCES_EVENT = "linkvault:newspaper-reader-preferences";
 
 export const NEWSPAPER_PAGE_TONES = ["original", "soft", "dim", "inverted"] as const;
@@ -15,7 +15,7 @@ export type NewspaperReaderPreferences = {
 };
 
 const NEWSPAPER_READER_PREFERENCES_KEY = "linkvault.newspaper.reader.preferences";
-const NEWSPAPER_READER_PREFERENCES_VERSION = 3;
+const NEWSPAPER_READER_PREFERENCES_VERSION = 4;
 
 export function clampNewspaperReaderZoom(value: number) {
   if (!Number.isFinite(value)) return DEFAULT_NEWSPAPER_READER_ZOOM;
@@ -44,7 +44,9 @@ export function readNewspaperReaderPreferences(): NewspaperReaderPreferences {
           : fallback.defaultZoom
       ),
       clickZoom: clampNewspaperReaderZoom(
-        typeof stored.clickZoom === "number" ? stored.clickZoom : fallback.clickZoom
+        typeof stored.clickZoom === "number"
+          && !(stored.version !== NEWSPAPER_READER_PREFERENCES_VERSION && Math.round(stored.clickZoom * 100) === 120)
+          ? stored.clickZoom : fallback.clickZoom
       ),
       pageTone: typeof stored.pageTone === "string"
         && NEWSPAPER_PAGE_TONES.includes(stored.pageTone as NewspaperPageTone)

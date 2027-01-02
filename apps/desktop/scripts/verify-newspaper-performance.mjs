@@ -18,9 +18,15 @@ assert.equal(clampNewspaperReaderZoom(.1), .5, "Reader zoom must retain its lowe
 assert.equal(clampNewspaperReaderZoom(4), 3, "Reader zoom must retain its upper bound");
 assert.deepEqual(
   readNewspaperReaderPreferences(),
-  { defaultZoom: 1, clickZoom: 1.2, pageTone: "soft" },
+  { defaultZoom: 1, clickZoom: 2, pageTone: "soft" },
   "Non-browser verification must receive safe reader defaults"
 );
+
+for (const [version, clickZoom, expected] of [[3, 1.2, 2], [3, 1.6, 1.6], [4, 1.2, 1.2]]) {
+  globalThis.window = { localStorage: { getItem: () => JSON.stringify({ version, clickZoom }) } };
+  assert.equal(Math.round(readNewspaperReaderPreferences().clickZoom * 100), expected * 100);
+  delete globalThis.window;
+}
 
 for (const pageCount of [8, 50, 500]) {
   for (let activeIndex = 0; activeIndex < pageCount; activeIndex += 1) {

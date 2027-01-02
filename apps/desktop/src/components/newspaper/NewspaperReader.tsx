@@ -37,7 +37,7 @@ import {
   useRef,
   useState
 } from "react";
-import { createPortal } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { toast } from "sonner";
 import { createSerialRunner } from "../../lib/progress";
@@ -190,6 +190,8 @@ export function NewspaperReader({
   const readerManifestKeyRef = useRef<string | null>(null);
   const onCloseRef = useRef(onClose);
   const zoomingRef = useRef(false);
+  const pagesLayer = useRef<HTMLDivElement>(null);
+  const zoomAnimation = useRef<Animation | null>(null);
   const clickZoomRestoreRef = useRef<number | null>(null);
   const panGestureRef = useRef<PanGesture | null>(null);
   const clippingDrawingRef = useRef<ClippingDrawingGesture | null>(null);
@@ -329,7 +331,8 @@ export function NewspaperReader({
     return pageWidth * (height / Math.max(1, width));
   }, [pageWidth, pages]);
   const rangeExtractor = useCallback((range: Range) => {
-    const visibleIndex = Math.floor((range.startIndex + range.endIndex) / 2);
+    // The old pixel scroll offset can point many pages away after a zoom.
+    const visibleIndex = zoomingRef.current ? activeIndexRef.current : Math.floor((range.startIndex + range.endIndex) / 2);
     return threePageRange(visibleIndex, pages.length);
   }, [pages.length]);
 
@@ -386,6 +389,7 @@ export function NewspaperReader({
 
   const goToPage = useCallback((index: number) => {
     if (index < 0 || index >= pages.length) return;
+    zoomAnimation.current?.cancel();
     // A selection before first paint replaces the pending resume target.
     if (!initialScrollDoneRef.current) {
       activeIndexRef.current = index;
@@ -493,6 +497,7 @@ export function NewspaperReader({
       return;
     }
     clearPanGesture();
+    zoomAnimation.current?.cancel();
     clearSourceHighlight();
     setToolsHidden(false);
     setAnnotation(undefined);
@@ -580,30 +585,42 @@ export function NewspaperReader({
     const bounded = clampNewspaperReaderZoom(nextZoom);
     const element = scrollRef.current;
     const targetIndex = anchor?.pageIndex ?? activeIndexRef.current;
-    const previousScrollBehavior = element?.style.scrollBehavior ?? "";
-    if (element) element.style.scrollBehavior = "auto";
+    if (!element || bounded === zoom) return;
+    zoomAnimation.current?.cancel();
+    const oldWidth = anchor?.image.getBoundingClientRect().width;
     activeIndexRef.current = targetIndex;
-    setActiveIndex(targetIndex);
     zoomingRef.current = true;
-    setZoom(bounded);
-    requestAnimationFrame(() => {
+    // Commit the new page geometry once, before the browser paints. Animate
+    // only the visible scale, never the virtualizer's page widths or offsets.
+    flushSync(() => {
+      setActiveIndex(targetIndex);
+      setZoom(bounded);
       virtualizer.measure();
-      requestAnimationFrame(() => {
-        if (element && anchor?.image.isConnected) {
-          const nextRect = anchor.image.getBoundingClientRect();
-          element.scrollLeft += nextRect.left + nextRect.width * anchor.xRatio - anchor.clientX;
-          element.scrollTop += nextRect.top + nextRect.height * anchor.yRatio - anchor.clientY;
-        } else {
-          if (element) element.scrollLeft = Math.max(0, (element.scrollWidth - element.clientWidth) / 2);
-          virtualizer.scrollToIndex(targetIndex, { align: "center", behavior: "auto" });
-        }
-        // Once the anchor is in place, the next pointer down can start a pan.
-        scrollAnchor.current = element?.scrollTop ?? 0;
-        zoomingRef.current = false;
-        if (element) element.style.scrollBehavior = previousScrollBehavior;
-        virtualizer.measure();
-      });
     });
+    const layer = pagesLayer.current;
+    if (anchor?.image.isConnected && layer && oldWidth) {
+      const rect = anchor.image.getBoundingClientRect();
+      element.scrollLeft += rect.left + rect.width * anchor.xRatio - anchor.clientX;
+      element.scrollTop += rect.top + rect.height * anchor.yRatio - anchor.clientY;
+      if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches && rect.width) {
+        // Account for clamping at the document edges when returning to fit.
+        const final = anchor.image.getBoundingClientRect();
+        const x = final.left + final.width * anchor.xRatio;
+        const y = final.top + final.height * anchor.yRatio;
+        const bounds = layer.getBoundingClientRect();
+        const transformOrigin = `${x - bounds.left}px ${y - bounds.top}px`;
+        const from = `translate(${anchor.clientX - x}px, ${anchor.clientY - y}px) scale(${oldWidth / final.width})`;
+        zoomAnimation.current = layer.animate([
+          { transformOrigin, transform: from },
+          { transformOrigin, transform: "translate(0px, 0px) scale(1)" }
+        ], { duration: 260, easing: "cubic-bezier(.22, .75, .25, 1)" });
+      }
+    } else {
+      element.scrollLeft = Math.max(0, (element.scrollWidth - element.clientWidth) / 2);
+      virtualizer.scrollToIndex(targetIndex, { align: "center", behavior: "auto" });
+    }
+    scrollAnchor.current = element.scrollTop;
+    zoomingRef.current = false;
   };
 
   const changeZoomFromControls = (nextZoom: number) => {
@@ -652,7 +669,8 @@ export function NewspaperReader({
 
   const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     clearSourceHighlight();
-    if (!event.isPrimary || event.button !== 0 || zoomingRef.current) return;
+    if (!event.isPrimary || event.button !== 0) return;
+    zoomAnimation.current?.cancel();
     if (toolsHidden && !clipping && event.clientY <= Math.max(64, headerHeight.current)) {
       setToolsHidden(false);
       return;
@@ -1079,14 +1097,13 @@ export function NewspaperReader({
             value={String(activeIndex)}
             onChange={(event) => goToPage(Number(event.target.value))}
             aria-label="Select newspaper page"
-            title={pages.length ? `Page ${activeIndex + 1} of ${pages.length}` : undefined}
             disabled={clippingLocksGeometry}
           >
             {pages.map((page, index) => (
-              <option key={page.id} value={index}>{page.pageNumber}</option>
+              <option key={page.id} value={index}>{page.pageNumber} · {index + 1} / {pages.length}</option>
             ))}
           </Select>
-          <span className="reader-page-count" aria-live="polite">{pages.length ? activeIndex + 1 : 0} / {pages.length}</span>
+          <span className="sr-only" aria-live="polite">{pages.length ? activeIndex + 1 : 0} / {pages.length}</span>
           <Button
             size="xs"
             variant="ghost"
@@ -1204,7 +1221,7 @@ export function NewspaperReader({
         className="newspaper-reader-canvas"
         data-testid="newspaper-reader-scroll"
         tabIndex={-1}
-        onWheel={clearSourceHighlight}
+        onWheel={() => { zoomAnimation.current?.cancel(); clearSourceHighlight(); }}
         onScroll={event => trackScroll(event.currentTarget)}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
@@ -1214,6 +1231,7 @@ export function NewspaperReader({
       >
         {loading ? <div className="newspaper-reader-loading">Loading newspaper…</div> : null}
         <div
+          ref={pagesLayer}
           className="newspaper-reader-virtual"
           style={{
             height: `${virtualizer.getTotalSize()}px`,

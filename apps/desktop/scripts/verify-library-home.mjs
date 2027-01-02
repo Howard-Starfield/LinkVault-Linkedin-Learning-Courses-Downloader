@@ -529,6 +529,36 @@ async function check(native) {
       assert.match(await page.locator(".newspaper-reader-identity").innerText(), /A02/, "Rotation changed the reading position");
       if (width===390) {
         if (shots) await page.screenshot({path:shots+"/reader-mobile.png"});
+        const image = page.locator('.newspaper-reader-page[data-index="1"] img');
+        const initial = await image.boundingBox();
+        const layer = page.locator(".newspaper-reader-virtual");
+        const x = 291, y = 192;
+        await page.emulateMedia({reducedMotion:"no-preference"});
+        // Start in the pointer event so a delayed test runner cannot miss the transition.
+        const samples = await image.evaluateHandle((img, {initial,x,y}) => {
+          const frames = [];
+          const sample = () => {
+            const box = img.getBoundingClientRect();
+            const scale = box.width / initial.width;
+            frames.push([scale, box.x + (x-initial.x)*scale - x, box.y + (y-initial.y)*scale - y]);
+            if (img.closest(".newspaper-reader-virtual").getAnimations().length && frames.length < 180) {
+              requestAnimationFrame(sample);
+            }
+          };
+          window.addEventListener("pointerup", () => requestAnimationFrame(sample), {once:true});
+          return frames;
+        }, {initial,x,y});
+        await page.touchscreen.tap(x,y);
+        await layer.evaluate(el=>Promise.all(el.getAnimations().map(a=>a.finished)));
+        const frames = await samples.jsonValue();
+        await samples.dispose();
+        assert.ok(frames.some(([scale])=>scale>1 && scale<2),"Tap zoom skipped the transition");
+        assert.ok(frames.every(([,dx,dy])=>Math.hypot(dx,dy)<3),JSON.stringify(frames));
+        assert.ok(Math.abs((await image.boundingBox()).width / initial.width - 2)<.01);
+        await page.emulateMedia({reducedMotion:"reduce"});
+        await page.touchscreen.tap(x,y);
+        assert.equal(await layer.evaluate(el=>el.getAnimations().length),0);
+        assert.ok(Math.abs((await image.boundingBox()).width - initial.width)<1);
         const cdp = await page.context().newCDPSession(page);
         const track = await slider.boundingBox();
         const touch = (type, fraction) => cdp.send("Input.dispatchTouchEvent", {type,
