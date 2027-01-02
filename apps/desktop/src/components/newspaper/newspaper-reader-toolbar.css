@@ -126,9 +126,10 @@
   transition-delay: 0s, 0s, 140ms;
 }
 
-.newspaper-reader-header .newspaper-reader-identity > button[aria-label="Reading places"] {
-  width: auto;
-  padding-inline: 8px;
+@container newspaper-reader (width > 550px) {
+  .newspaper-reader-header .newspaper-reader-identity > button.newspaper-reader-places {
+    padding-inline: 8px;
+  }
 }
 
 .newspaper-reader-pagination {
@@ -330,13 +331,12 @@
   }
   .newspaper-reader-identity { max-width: min(100%, 260px); gap: 0; }
   .newspaper-reader-identity > div { padding-inline: 2px 12px; }
-  .newspaper-reader-header .newspaper-reader-identity > button,
-  .newspaper-reader-header .newspaper-reader-identity > button[aria-label="Reading places"] {
+  .newspaper-reader-header .newspaper-reader-identity > button {
     position: relative;
     width: var(--touch);
     padding: 0;
   }
-  .newspaper-reader-header .newspaper-reader-identity button > svg + svg {
+  .newspaper-reader-header .newspaper-reader-identity .newspaper-reader-places > svg + svg {
     position: absolute;
     bottom: calc(50% - 11px);
     right: calc(50% - 12px);

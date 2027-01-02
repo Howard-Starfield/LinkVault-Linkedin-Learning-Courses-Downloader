@@ -155,10 +155,13 @@ async function check(native) {
           case "get_newspaper_library_item":return {jobId:args.jobId,editionName:"New York",publicationDate:"2026-12-21",lastPageId:"page-2"};
           case "get_newspaper_reader_manifest":return manifest;
           case "newspaper_reading_state": {
-            if (args.change) sessionStorage.setItem("mark",args.change.bookmark);
+            if (args.change?.bookmark === "") sessionStorage.removeItem("mark");
+            else if (args.change?.bookmark) sessionStorage.setItem("mark",args.change.bookmark);
             return {bookmark:sessionStorage.getItem("mark"),offer:null,progress:null};
           }
-          case "save_newspaper_reading_progress":sessionStorage.setItem("saved",args.pageId);return {lastPageId:args.pageId};
+          case "save_newspaper_reading_progress":
+            sessionStorage.setItem("saved",args.pageId);
+            return {lastPageId:args.pageId,furthestPageIndex:manifest.findIndex(p=>p.id===args.pageId)};
           case "get_newspaper_activity_snapshot":return {jobs:[],batches:[],schedules:[],hasLiveActivity:false,revision:1};
           case "open_coursera_download_folder":sessionStorage.setItem("courseFolder",args.jobId);return "";
           case "list_youtube_history":case "linkedin_list_catalog":return [];
@@ -471,22 +474,28 @@ async function check(native) {
   const slider = page.getByRole("slider", {name:"Jump to newspaper page"});
   if (native) {
     const viewport=page.viewportSize();
+    await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+    await page.waitForFunction(() => sessionStorage.getItem("saved") === "page-2");
     await button("Bookmark A02").click();
-    assert.equal(await button("Remove bookmark").getAttribute("aria-pressed"), "true");
+    assert.equal(await button("Remove bookmark").getAttribute("data-marked"), "true");
     assert.equal(await page.locator(".reading-places[open]").count(), 0);
     await button("Remove bookmark").click();
-    assert.equal(await button("Bookmark A02").getAttribute("aria-pressed"), "false");
-    assert.equal(await page.evaluate(()=>sessionStorage.getItem("mark")), "");
+    assert.equal(await button("Bookmark A02").getAttribute("data-marked"), "false");
+    assert.equal(await page.evaluate(()=>sessionStorage.getItem("mark")), null);
     const selectPage = page.getByLabel("Select newspaper page");
     await selectPage.selectOption("0");
     await button("Bookmark A01").click();
     await button("Remove bookmark").waitFor();
     await selectPage.selectOption("1");
+    await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+    await page.waitForFunction(() => sessionStorage.getItem("saved") === "page-2");
     await button("Move bookmark to A02").click();
     await button("Remove bookmark").waitFor();
     await button("Reading places").click();
     assert.deepEqual(await page.locator(".reading-places .edition-name strong").allTextContents(),["紐約","New York"]);
     await button("Go to bookmark · A02").waitFor();
+    // Bookmark responses omit the newer page progress in this fixture.
+    await button("Furthest page · A02").waitFor({timeout:5000});
     for (const width of [320,768,1440]) {
       await page.setViewportSize({width,height:800});
       assert.ok(await page.locator(".reading-places").evaluate(el=>el.scrollWidth<=el.clientWidth+1));

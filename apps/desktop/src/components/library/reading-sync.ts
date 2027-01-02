@@ -47,10 +47,12 @@ export async function readPlaces(job: string, resolve?: Resolve): Promise<Places
 
 // Persist a single pending change per edition before starting a network request.
 // A new stop moves to the end without losing coverage of earlier pages.
-export async function record(job: string, edit: { page: Page } | { bookmark: string }) {
+export async function recordReadingChange(job: string, edit: { page: Page } | { bookmark: Places["bookmark"] }) {
+  // The sync protocol uses an empty string to clear and omission to leave the bookmark alone.
+  const bookmark = "bookmark" in edit ? edit.bookmark ?? "" : undefined;
   const eventId = crypto.randomUUID();
   if (!offline() && "bookmark" in edit) {
-    return request(job, { action: "merge", eventId, base: null, visited: [], bookmark: edit.bookmark });
+    return request(job, { action: "merge", eventId, base: null, visited: [], bookmark });
   }
   await changeLibrary(data => {
     if (!data.grant.progress) throw new Error("Reading sync disabled");
@@ -63,8 +65,8 @@ export async function record(job: string, edit: { page: Page } | { bookmark: str
         furthestPageIndex: Math.max(canonicalIndex, saved.progress?.furthestPageIndex ?? 0),
         updatedAt: Math.floor(Date.now()/1000), readPageCount: saved.progress?.readPageCount ?? 1 };
     } else {
-      pending.bookmark = edit.bookmark;
-      saved.bookmark = edit.bookmark || null;
+      pending.bookmark = bookmark;
+      saved.bookmark = edit.bookmark;
     }
     data.reading.set(job, { ...saved, pending });
   });

@@ -6,7 +6,7 @@ import { PageRail } from "./PageRail";
 import { EditionName } from "./EditionName";
 import { OcrReader, type TextAccess } from "../library/OcrReader";
 import { offline, useOffline, type Places } from "../library/offline";
-import { readPlaces, record } from "../library/reading-sync";
+import { readPlaces, recordReadingChange } from "../library/reading-sync";
 import type { Item } from "../library/home-api";
 import { LibraryImage } from "../library/browser-session";
 import {
@@ -406,7 +406,7 @@ export function NewspaperReader({
     if (page) {
       await readingSaves.run(async () => {
         const save = async () => {
-          if (offline()) return (await record(page.jobId, { page }))?.progress ?? undefined;
+          if (offline()) return (await recordReadingChange(page.jobId, { page }))?.progress ?? undefined;
           const progress = await saveReadingProgress(page.jobId, page.id);
           setPlaces(state => state && { ...state, progress });
           return progress;
@@ -1060,7 +1060,8 @@ export function NewspaperReader({
           </div>
           {activePage && !sourceTarget && <ReadingPlaces item={offlineItem} pages={pages} active={activePage}
             edition={item}
-            places={syncProgress ? current : undefined} saved={setPlaces} jump={goToPage} disabled={clippingLocksGeometry}/>}
+            places={syncProgress ? current : undefined} onBookmarkChange={bookmark => setPlaces(state => state && { ...state, bookmark })}
+            jump={goToPage} disabled={clippingLocksGeometry}/>}
         </div>
         <div className="newspaper-reader-pagination reader-glass" aria-label="Newspaper page navigation">
           <Button

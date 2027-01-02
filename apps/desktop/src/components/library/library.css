@@ -323,11 +323,10 @@
   padding:18px 20px; box-shadow:0 20px 80px #0003; font-size:15px;
 }
 .reading-places::backdrop { background:#0006; }
-.reading-places[open], .reading-copy { display:grid; gap:8px; }
-.reading-copy { margin-top:6px; padding-top:12px; border-top:1px solid var(--border-soft); }
-.reading-offer { grid-column:1/-1; justify-content:center; }
+.reading-places[open], .reading-places-offline { display:grid; gap:8px; }
+.reading-places-offline { margin-top:6px; padding-top:12px; border-top:1px solid var(--border-soft); }
+.reading-offer { justify-content:center; }
 .reading-offer button { white-space:normal; overflow-wrap:anywhere; height:auto; min-height:36px; }
 @media (pointer:coarse) {
-  .offline-copy button, .reading-places button, .offline-settings form button,
-  .newspaper-reader-identity button[aria-label="Reading places"], .reading-offer button { min-height:44px; }
+  .offline-copy button, .reading-places button, .offline-settings form button, .reading-offer button { min-height:44px; }
 }
