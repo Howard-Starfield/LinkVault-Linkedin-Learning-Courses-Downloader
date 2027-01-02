@@ -275,8 +275,13 @@ pub(super) fn delete_with_connection(
              WHERE id = ?1
                AND NOT EXISTS (
                    SELECT 1 FROM newspaper_jobs WHERE batch_id = newspaper_batches.id
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM workflow_runs WHERE workflow_type = 'newspaper_download'
+                     AND id != ?2 AND state IN ('queued','running','retry_wait','paused','cancelling')
+                     AND json_extract(request_json, '$.batchId') = ?1
                )",
-            params![batch_id],
+            params![batch_id, job_id],
         )
         .map_err(|error| error.to_string())?;
     batch_service::finish_if_terminal(&transaction, &batch_id)?;

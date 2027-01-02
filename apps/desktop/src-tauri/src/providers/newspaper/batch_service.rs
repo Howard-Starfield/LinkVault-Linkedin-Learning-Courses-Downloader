@@ -433,11 +433,10 @@ fn create_with_origin(
         ));
     }
     if created.is_empty() {
+        // Existing jobs were reused in their original batches.
         transaction.execute(
-            "UPDATE newspaper_batches
-                 SET status = 'completed', completed_at = ?2, updated_at = ?2
-                 WHERE id = ?1",
-            params![batch_id, now],
+            "DELETE FROM newspaper_batches WHERE id = ?1",
+            params![batch_id],
         )?;
     }
     for (job, workflow_request, ready_at) in pending_submits {
@@ -597,7 +596,7 @@ pub(super) fn finish_if_terminal(connection: &Connection, batch_id: &str) -> Res
             params![batch_id],
             |row| row.get(0),
         )
-        .unwrap_or(0);
+        .map_err(|error| error.to_string())?;
     let remaining = remaining_jobs.saturating_add(remaining_runs);
     if remaining == 0 {
         let warnings: i64 = connection
@@ -663,6 +662,20 @@ mod tests {
             WorkflowRuntime::new(writer),
             db_path,
         )
+    }
+
+    #[test]
+    fn duplicate_requests_leave_no_empty_batches() {
+        let (dir, writer, _, path) = workflow_harness();
+        let submit = || create(&writer, request(dir.path(), "2026-12-31")).unwrap();
+        assert_eq!(submit().jobs.len(), 1);
+        assert_eq!(submit().skipped_count, 1);
+        let db = crate::cache::open_runtime(&path).unwrap();
+        let batches: i64 = db
+            .query_row("SELECT COUNT(*) FROM newspaper_batches", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(batches, 1);
+        writer.shutdown().unwrap();
     }
 
     #[test]
@@ -754,6 +767,39 @@ mod tests {
                 .unwrap(),
             0
         );
+        writer.shutdown().unwrap();
+    }
+
+    #[test]
+    fn removing_the_first_job_keeps_unmaterialized_siblings() {
+        let (dir, writer, _runtime, path) = workflow_harness();
+        let destination = dir.path().join("papers");
+        let mut input = request(&destination, "2026-12-31");
+        input.edition_codes.push("LA".to_owned());
+        let response = create(&writer, input).unwrap();
+        assert_eq!(response.jobs.len(), 2);
+        let job = &response.jobs[0];
+        let mut db = crate::cache::open_runtime(&path).unwrap();
+        db.execute(
+            "INSERT INTO newspaper_jobs
+             (id, batch_id, edition_code, publication_date, status, output_dir, created_at, updated_at)
+             VALUES (?1,?2,?3,?4,'completed',?5,1,2)",
+            params![job.id,job.batch_id,job.edition_code,job.publication_date,job.output_dir],
+        ).unwrap();
+        std::fs::create_dir_all(&job.output_dir).unwrap();
+        super::super::job_service::delete_with_connection(&mut db, &job.id)
+            .unwrap()
+            .unwrap()
+            .finish()
+            .unwrap();
+        let status: String = db
+            .query_row(
+                "SELECT status FROM newspaper_batches WHERE id=?1",
+                [&job.batch_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "queued");
         writer.shutdown().unwrap();
     }
 

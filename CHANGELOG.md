@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.2.34 - Unreleased
+
+### Newspaper downloads
+
+- Removing an edition waiting for publication no longer blocks a new download to the same folder. Retrying a previously removed edition also clears stale success records when the completion marker is missing.
+- Completed editions now close their batches after download and WebP processing finish. The queue reconciles earlier interrupted downloads with verified completed jobs and preserves the original events.
+- Duplicate submissions no longer leave empty batches. Removing a job preserves other pending editions in its batch.
+- WebP conversion retries brief Windows file locks and reports an encoder panic through the existing retry queue.
+
+### Windows setup
+
+- Home setup now reports a failure if PowerShell exits abnormally.
+
+### Release checks
+
+- Updated zbus and zbus_macros to 5.19.3. Windows release verification requires a complete Rust test summary.
+
 ## 0.2.33 - 2026-12-30
 
 ### Newspaper reader

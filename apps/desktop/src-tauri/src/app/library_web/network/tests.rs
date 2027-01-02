@@ -53,7 +53,8 @@ fn windows_setup_checks_the_certificate_before_touching_windows_trust() {
         .replace("Start-Process -FilePath", "Write-Output");
     assert!(!probe.contains("X509Store") && !probe.contains("Start-Process"));
     let dir = tempfile::tempdir().unwrap();
-    let run = |script: &str, success| {
+    let run = |script: &str, expected_error: Option<&str>| {
+        let success = expected_error.is_none();
         std::fs::write(dir.path().join("check.cmd"), script).unwrap();
         let output = std::process::Command::new("cmd.exe")
             .args(["/d", "/c", "check.cmd"])
@@ -61,21 +62,34 @@ fn windows_setup_checks_the_certificate_before_touching_windows_trust() {
             .output()
             .unwrap();
         let log = String::from_utf8_lossy(&output.stdout);
-        assert_eq!(output.status.success(), success, "{log}");
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), success, "{log} {errors}");
+        if let Some(reason) = expected_error {
+            assert!(log.contains(reason), "Expected {reason}. stdout: {log:?}, stderr: {errors:?}");
+        }
         assert_eq!(
             log.contains("https://10.0.0.7:43621/#windows-setup"),
-            success
+            success,
+            "Setup probe exited with {}. stdout: {log:?}, stderr: {errors:?}",
+            output.status
         );
     };
-    run(&probe, true);
+    run(&probe, None);
+    // A crashed child returns a negative Windows status, which ERRORLEVEL 1 misses.
+    let (_, tail) = probe.split_once("if errorlevel 1 goto failed").unwrap();
+    let interrupted = format!("@echo off\r\ncmd.exe /d /c exit /b -1\r\nif errorlevel 1 goto failed{tail}");
+    run(&interrupted, Some("Windows setup did not finish"));
     run(
         &probe.replace(&profile.fingerprint(), &"0".repeat(64)),
-        false,
+        Some("Certificate checksum mismatch."),
     );
-    run(&probe.replace("10.0.0.7", "10.0.0.8"), false);
+    run(
+        &probe.replace("10.0.0.7", "10.0.0.8"),
+        Some("Invalid LinkedVault home certificate."),
+    );
     run(
         &probe.replace("$store.Add($cert);", "throw 'Cancelled';"),
-        false,
+        Some("Setup stopped. Cancelled"),
     );
     let repeated = probe
         .replacen(
@@ -88,7 +102,7 @@ fn windows_setup_checks_the_certificate_before_touching_windows_trust() {
             "      throw 'Already installed';",
         );
     assert!(repeated.contains("throw 'Already installed'"));
-    run(&repeated, true);
+    run(&repeated, None);
 }
 
 #[test]

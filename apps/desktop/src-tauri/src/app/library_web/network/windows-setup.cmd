@@ -26,9 +26,10 @@ cd /d "%SystemRoot%\System32" || exit /b 1
   "  } finally { $store.Close() }" ^
   "  Start-Process -FilePath ($url + '#windows-setup');" ^
   "} catch { Write-Host ('Setup stopped. ' + $_.Exception.Message) -ForegroundColor Red; exit 1 }"
-if errorlevel 1 (
-  echo Use only a fresh setup file copied directly from your LinkedVault PC.
-  pause
-  exit /b 1
-)
+if errorlevel 1 goto failed
+if not errorlevel 0 goto failed
 exit /b 0
+:failed
+echo Windows setup did not finish. Use a fresh setup file copied directly from your LinkedVault PC.
+pause
+exit /b 1

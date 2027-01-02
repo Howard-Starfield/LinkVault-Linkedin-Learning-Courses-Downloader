@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
+import { verifyRustTestResult } from "./rust-test-result.mjs";
 import { verifyUpdaterManifest } from "./verify-updater-manifest.mjs";
 
 test("release tags must match every app version", async () => {
@@ -30,4 +31,13 @@ test("reject stale, incomplete or mismatched Windows updates", () => {
       assert.throws(() => check({ ...manifest, platforms: { ...manifest.platforms, [key]: invalid } }));
     }
   }
+});
+
+test("release requires a complete Rust library run even on exit code zero", () => {
+  const start = "running 3 tests\r\n";
+  const end = "test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s";
+  verifyRustTestResult(start + end);
+  assert.throws(() => verifyRustTestResult(start + "test first ... ok"));
+  assert.throws(() => verifyRustTestResult(start + end.replace("2 passed", "1 passed")));
+  assert.throws(() => verifyRustTestResult(start + end.replace("0 failed", "1 failed")));
 });

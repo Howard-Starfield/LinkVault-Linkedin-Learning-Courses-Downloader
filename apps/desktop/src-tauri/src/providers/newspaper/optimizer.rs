@@ -27,6 +27,8 @@ pub enum OptimizationError {
     UnsupportedQuality(u8),
     #[error("WebP encoder could not accept this image")]
     Encoder,
+    #[error("WebP optimization worker panicked")]
+    WorkerPanic,
 }
 
 fn encoder_config(quality: u8) -> Result<WebPConfig, OptimizationError> {
@@ -40,6 +42,21 @@ fn encoder_config(quality: u8) -> Result<WebPConfig, OptimizationError> {
     config.method = WEBP_ENCODING_METHOD;
     config.thread_level = 1;
     Ok(config)
+}
+
+// MoveFileExW also reports ACCESS_DENIED for a destination opened without
+// delete sharing. Retry briefly on the blocking worker, retaining the old file.
+fn publish_webp(part: &Path, output: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    for delay in [25, 75, 150] {
+        match crate::app::storage::replace_file_atomic(part, output) {
+            Err(error) if matches!(error.raw_os_error(), Some(5 | 32 | 33)) => {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            result => return result,
+        }
+    }
+    crate::app::storage::replace_file_atomic(part, output)
 }
 
 pub fn optimize_page(source: &Path, quality: u8) -> Result<OptimizationOutcome, OptimizationError> {
@@ -84,9 +101,7 @@ pub fn optimize_page(source: &Path, quality: u8) -> Result<OptimizationOutcome, 
     let mut file = std::fs::File::create_new(&part)?;
     let written = file.write_all(encoded_bytes).and_then(|_| file.sync_all());
     drop(file);
-    if let Err(error) =
-        written.and_then(|_| crate::app::storage::replace_file_atomic(&part, &output))
-    {
+    if let Err(error) = written.and_then(|_| publish_webp(&part, &output)) {
         let _ = std::fs::remove_file(&part);
         return Err(error.into());
     }
@@ -109,6 +124,32 @@ mod tests {
     use super::*;
     use image::{ImageBuffer, Rgb};
     use tempfile::tempdir;
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_webp_preserves_previous_output_and_recovers_after_unlock() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let directory = tempdir().unwrap();
+        let output = directory.path().join("page.webp");
+        let part = directory.path().join("page.webp.part");
+        std::fs::write(&output, b"old").unwrap();
+        std::fs::write(&part, b"new").unwrap();
+        let handle = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&output)
+            .unwrap();
+        assert!(publish_webp(&part, &output).is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), b"old");
+        assert_eq!(std::fs::read(&part).unwrap(), b"new");
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            drop(handle);
+        });
+        publish_webp(&part, &output).unwrap();
+        release.join().unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), b"new");
+    }
 
     #[test]
     fn optimization_preserves_dimensions_and_promotes_valid_webp() {

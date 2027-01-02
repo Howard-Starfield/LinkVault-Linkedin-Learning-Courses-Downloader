@@ -291,16 +291,17 @@ fn optimize_job_with_governor(
                 claimed_any = true;
                 let worker_sender = sender.clone();
                 let quality = settings.1;
-                scope.spawn(move || {
-                    let page_started = Instant::now();
-                    let source_path = task.source_path.clone();
-                    let outcome = optimize_page(&source_path, quality);
-                    let _ = worker_sender.send(WorkerResult {
-                        task,
-                        outcome,
-                        elapsed_ms: elapsed_ms(page_started),
-                    });
-                });
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, move || {
+                        let page_started = Instant::now();
+                        let outcome = run_worker(|| optimize_page(&task.source_path, quality));
+                        let _ = worker_sender.send(WorkerResult {
+                            task,
+                            outcome,
+                            elapsed_ms: elapsed_ms(page_started),
+                        });
+                    })
+                    .map_err(|error| format!("Could not start optimization worker: {error}"))?;
                 active_workers += 1;
             }
             reporter(governor.runtime_status(active_workers));
@@ -392,6 +393,14 @@ fn optimize_job_with_governor(
     Ok(claimed_any || unfinished_after < unfinished_before)
 }
 
+// The coordinator holds a sender while admitting work. Losing one result
+// would block recv() and shutdown even after all child threads exited.
+fn run_worker(
+    encode: impl FnOnce() -> Result<OptimizationOutcome, OptimizationError> + std::panic::UnwindSafe,
+) -> Result<OptimizationOutcome, OptimizationError> {
+    std::panic::catch_unwind(encode).unwrap_or(Err(OptimizationError::WorkerPanic))
+}
+
 struct WorkerResult {
     task: optimization_tasks::ClaimedTask,
     outcome: Result<OptimizationOutcome, OptimizationError>,
@@ -405,6 +414,7 @@ fn elapsed_ms(started_at: Instant) -> u64 {
 fn classify_error(error: &OptimizationError) -> (&'static str, bool) {
     match error {
         OptimizationError::Io(_) => ("io", true),
+        OptimizationError::WorkerPanic => ("worker_panic", true),
         OptimizationError::Encoder => ("encoder", true),
         OptimizationError::Image(_) => ("invalid_image", false),
         OptimizationError::DimensionMismatch => ("dimension_mismatch", false),
@@ -421,6 +431,12 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn worker_panic_returns_a_retryable_result_instead_of_losing_the_claim() {
+        let error = run_worker(|| panic!("simulated encoder interruption")).unwrap_err();
+        assert_eq!(classify_error(&error), ("worker_panic", true));
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn optimization_discovery_keeps_async_timers_live_during_sqlite_contention() {
@@ -845,6 +861,10 @@ mod tests {
     #[test]
     fn cancellation_stops_new_claims_and_leaves_unfinished_pages_recoverable() {
         let fixture = swarm_fixture(40);
+        let db = Connection::open(&fixture.db_path).unwrap();
+        db.execute("UPDATE newspaper_batches SET keep_original_jpg = 0", [])
+            .unwrap();
+        drop(db);
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancellation_signal = cancelled.clone();
         optimize_job_with_options(
@@ -879,5 +899,38 @@ mod tests {
         assert!(terminal > 0);
         assert!(pending > 0);
         assert_eq!(terminal + pending, 40);
+
+        drop(connection);
+        let resumed = process_queue_blocking(
+            &fixture.db_path,
+            &fixture.writer,
+            OptimizationRunOptions::default(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0].status, "completed");
+        let output = PathBuf::from(&resumed[0].output_dir);
+        assert!(output.join(".complete").is_file());
+        let db = Connection::open(&fixture.db_path).unwrap();
+        let mut statement = db
+            .prepare("SELECT original_path, optimized_path FROM newspaper_pages")
+            .unwrap();
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap();
+        let mut replaced = 0;
+        for row in rows {
+            let (source, path) = row.unwrap();
+            assert_eq!(image::image_dimensions(&path).unwrap(), (64, 64));
+            if path != source {
+                assert!(!PathBuf::from(source).exists());
+                replaced += 1;
+            }
+        }
+        assert!(replaced > 0);
     }
 }
