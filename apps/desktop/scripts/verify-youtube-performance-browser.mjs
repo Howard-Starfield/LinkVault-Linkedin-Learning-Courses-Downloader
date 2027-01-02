@@ -237,6 +237,9 @@ async function verifyHistory(browser, base, errors) {
   assert.deepEqual(await history.evaluate(() => window.requests), [0, 50, 100, 100, 50, 0].map(i => [51, i]));
   assert.equal(await history.getByRole("button", {name:"Play History 0",exact:true}).count(), 0);
   await history.getByRole("button", {name:"Download again History 0",exact:true}).click();
+  await history.getByText(/If a partial folder remains/).waitFor();
+  assert.equal(await history.evaluate(() => window.retryUrl),undefined);
+  await history.getByRole("button",{name:"Start new download"}).click();
   await history.waitForFunction(() => !!window.retryUrl);
   assert.equal(await history.evaluate(() => window.retryUrl), "https://www.youtube.com/watch?v=abc123ABC12");
 }

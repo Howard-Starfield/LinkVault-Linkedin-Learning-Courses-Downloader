@@ -261,6 +261,9 @@ export default function LibraryHome({ onOpen, onAdd, onClipping }: Props) {
   function startSwipe(event: TouchEvent) {
     swipe.current = null;
     if (!compact || event.touches.length !== 1 || !(event.target instanceof Element)) return;
+    if (!event.currentTarget.contains(event.target)) return;
+    const modal = event.target.closest("dialog, [role=dialog], [role=alertdialog]");
+    if (modal && modal !== drawer.current) return;
     if (event.target.closest(".library-tabs, input, textarea, select, [contenteditable], video")) return;
     const touch = event.touches[0];
     swipe.current = { x: touch.clientX, y: touch.clientY };

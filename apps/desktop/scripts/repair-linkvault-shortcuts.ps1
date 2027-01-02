@@ -9,6 +9,11 @@ if ((Test-Path -LiteralPath $old) -and
     ([version](Get-Item $current).VersionInfo.FileVersion -lt [version](Get-Item $old).VersionInfo.FileVersion)) {
     throw 'Refusing to downgrade shortcuts.'
 }
+$database = 'LinkVaultData\linkvault.sqlite3'
+if ((Test-Path -LiteralPath (Join-Path (Split-Path $old) $database)) -and
+    !(Test-Path -LiteralPath (Join-Path (Split-Path $current) $database))) {
+    throw 'Check the library migration first. Only the older installation has a database.'
+}
 $shell = New-Object -ComObject WScript.Shell
 foreach ($place in 'DesktopDirectory','Programs') {
     $path = Join-Path ([Environment]::GetFolderPath($place)) 'LinkVault.lnk'

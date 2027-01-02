@@ -44,6 +44,7 @@ export default function WebPlayer({ item, sync, canBookmark, back }: { item: Ite
   const autoplayTimer = useRef<number | null>(null);
   const autoplayNext = useRef(false);
   const drafts = useRef(new Map<string, { text: string; at: number; saved: string | null; pending?: Promise<boolean> }>());
+  const savedTimes = useRef(new Map<string, Set<number>>());
   const noteTimer = useRef<number | undefined>(undefined);
   const composing = useRef(false);
   const noteInput = useRef<HTMLTextAreaElement>(null);
@@ -115,7 +116,8 @@ export default function WebPlayer({ item, sync, canBookmark, back }: { item: Ite
   }
 
   function scheduleAutoplay() {
-    if (index >= tracks.length - 1) return;
+    if (index >= tracks.length - 1 || document.activeElement === noteInput.current ||
+        document.querySelector("dialog[open], [role=dialog]")) return;
     cancelAutoplay();
     setAutoplayCountdown(2);
     autoplayTimer.current = window.setTimeout(() => {
@@ -134,26 +136,32 @@ export default function WebPlayer({ item, sync, canBookmark, back }: { item: Ite
     setQuickNote(text);
     setNoteError(false);
     setNoteStatus("");
-    const draft = drafts.current.get(active.id) ?? {
-      at: Math.round(video.current.currentTime * 1000), text: "", saved: null
-    };
+    let draft = drafts.current.get(active.id);
+    if (!draft) {
+      // Notebook keys include the millisecond. Keep distinct notes at a paused frame.
+      let at = Math.round(video.current.currentTime * 1000);
+      const used = savedTimes.current.get(active.id);
+      const step = at >= Math.floor(video.current.duration * 1000) ? -1 : 1;
+      while (used?.has(at)) at += step;
+      draft = {at, text: "", saved: null};
+    }
     draft.text = text;
     if (!text.trim() && !draft.saved && !draft.pending) drafts.current.delete(active.id);
     else drafts.current.set(active.id, draft);
     if (!composing.current) noteTimer.current = window.setTimeout(() => void flushNote(), 650);
   }
 
-  function flushNote(): Promise<boolean> {
+  function flushNote(pageHiding = false): Promise<boolean> {
     window.clearTimeout(noteTimer.current);
     const track = active?.id;
     const draft = track && drafts.current.get(track);
-    if (composing.current) return Promise.resolve(false);
+    if (composing.current && !pageHiding) return Promise.resolve(false);
     if (!track || !draft || !canBookmark) return Promise.resolve(true);
     if (draft.pending) return draft.pending;
     const write = async () => {
       while (draft.text.trim() && draft.text.trim() !== draft.saved) {
         const note = draft.text.trim();
-        if (composing.current) return false;
+        if (composing.current && !pageHiding) return false;
         if (new TextEncoder().encode(note).length > 8192) {
           setNoteError(true);
           setNoteStatus("This note is too long. Shorten it and try again.");
@@ -163,6 +171,9 @@ export default function WebPlayer({ item, sync, canBookmark, back }: { item: Ite
         try {
           await saveMoment({moment:{kind:item.kind, source:item.id, track, at:draft.at}, before:draft.saved, note});
           draft.saved = note;
+          const used = savedTimes.current.get(track) ?? new Set<number>();
+          used.add(draft.at);
+          savedTimes.current.set(track, used);
         } catch {
           setNoteError(true);
           setNoteStatus("Not saved. Check your connection or the existing note at this time.");
@@ -195,7 +206,7 @@ export default function WebPlayer({ item, sync, canBookmark, back }: { item: Ite
   }, []);
 
   useEffect(() => {
-    const persist = () => { save(); if (!composing.current) void flushNote(); };
+    const persist = () => { save(); void flushNote(true); };
     const hidden = () => { if (document.hidden) persist(); };
     document.addEventListener("visibilitychange", hidden);
     window.addEventListener("pagehide", persist);
@@ -223,7 +234,7 @@ export default function WebPlayer({ item, sync, canBookmark, back }: { item: Ite
   }
 
   return <section className="web-player">
-    <header>
+    <header onClickCapture={cancelAutoplay}>
       <Button variant="ghost" disabled={busy} onClick={() => void leave()}><ArrowLeft/>Back to library</Button>
       <span>{sources[item.kind]}</span>
       {active && canBookmark && <MomentButton key={active.id} kind={item.kind} source={item.id} track={active.id} video={video}/>}
@@ -248,7 +259,7 @@ export default function WebPlayer({ item, sync, canBookmark, back }: { item: Ite
             played.current = true;
           }}
           onTimeUpdate={e => { if (!e.currentTarget.paused && Math.abs(e.currentTarget.currentTime - last.current) >= 10) save(); }}
-          onPlay={cancelAutoplay} onPause={save}
+          onSeeking={cancelAutoplay} onPlay={cancelAutoplay} onPause={save}
           onEnded={() => { save(); scheduleAutoplay(); }}
           onError={() => setFailure("Playback unavailable. Check the file, browser format support and device access.")}>
           {active.captions && <track kind="captions" label="Downloaded captions" src={active.captions}/>}
@@ -264,6 +275,7 @@ export default function WebPlayer({ item, sync, canBookmark, back }: { item: Ite
         <PenLine size={16} aria-hidden="true"/>
         <textarea ref={noteInput} aria-label="Quick note" rows={2} maxLength={8192} value={quickNote}
           disabled={busy} placeholder="Add a quick note…"
+          onFocus={cancelAutoplay}
           onCompositionStart={() => { composing.current = true; window.clearTimeout(noteTimer.current); }}
           onCompositionEnd={event => { composing.current = false; editNote(event.currentTarget.value); }}
           onChange={event => editNote(event.target.value)}

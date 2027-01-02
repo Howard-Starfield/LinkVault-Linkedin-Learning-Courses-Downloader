@@ -91,7 +91,12 @@ try {
   await field.fill("Keep this draft too");
   await saved.waitFor();
   await saved.tap();
+  await field.fill("Second thought on the paused frame");
+  await saved.waitFor();
+  assert.equal(notes.at(-1).moment.at,8001);
+  await saved.tap();
   async function finish() {
+    await field.blur();
     await video.evaluate(async el=>{
       el.addEventListener("ended",()=>{window.endedAt=performance.now();},{once:true});
       el.muted=true;el.currentTime=el.duration-.35;await el.play();});
@@ -105,6 +110,13 @@ try {
   await warning.tap();
   await page.waitForTimeout(2200);
   assert.equal(await video.getAttribute("src"),tracks[0].src);
+  await finish();
+  await video.evaluate(el=>{el.currentTime=12;});
+  await warning.waitFor({state:"hidden"});
+  await finish();
+  await page.getByRole("button",{name:"Bookmark this time"}).tap();
+  await warning.waitFor({state:"hidden"});
+  await page.keyboard.press("Escape");
   await field.fill("Draft for the first lesson");
   await finish();
   await page.getByText(/Next video starts in 1 second/).waitFor();

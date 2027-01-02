@@ -1,6 +1,6 @@
 # YouTube history recovery on Windows
 
-For a failed or cancelled single-video run, choose **Download again**. This starts a fresh scan of that video with the current download folder and settings. It leaves previous attempts in history. For a completed run whose files have moved, the same action appears after playback reports the missing file.
+For a failed or cancelled single-video run, choose **Download again**. Check the folder and capture settings, then confirm to start a fresh scan of that video. Move an incomplete output folder aside first to prevent a naming conflict. It leaves previous attempts in history. For a completed run whose files have moved, the same action appears after playback reports the missing file.
 
 ## Shortcuts after an upgrade
 
