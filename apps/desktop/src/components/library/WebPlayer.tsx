@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, Check, Play } from "lucide-react";
+import { ArrowLeft, Check, Play, Plus, PenLine } from "lucide-react";
 import { Button } from "../primitives";
 import { createSerialRunner } from "../../lib/progress";
 import { libraryRequest } from "./browser-session";
 import { MomentButton } from "./MediaBookmark";
 import { saveMoment, timeLabel } from "./notebook-api";
 import { sources, type Item } from "./home-api";
+import { TrackPreview } from "./TrackPreview";
 import "./web-player.css";
 
 type Track = {
@@ -31,7 +32,7 @@ export default function WebPlayer({ item, sync, canBookmark, back }: { item: Ite
   const [unsaved, setUnsaved] = useState(false);
   const [busy, setBusy] = useState(false);
   const [quickNote, setQuickNote] = useState("");
-  const [noteSaving, setNoteSaving] = useState(false);
+  const [noteError, setNoteError] = useState(false);
   const [noteStatus, setNoteStatus] = useState("");
   const [autoplayCountdown, setAutoplayCountdown] = useState<number | null>(null);
   const [saves] = useState(createSerialRunner);
@@ -42,8 +43,10 @@ export default function WebPlayer({ item, sync, canBookmark, back }: { item: Ite
   const last = useRef(-1);
   const autoplayTimer = useRef<number | null>(null);
   const autoplayNext = useRef(false);
-  const quickNoteDrafts = useRef(new Map<string, string>());
-  const noteTrack = useRef<string | null>(null);
+  const drafts = useRef(new Map<string, { text: string; at: number; saved: string | null; pending?: Promise<boolean> }>());
+  const noteTimer = useRef<number | undefined>(undefined);
+  const composing = useRef(false);
+  const noteInput = useRef<HTMLTextAreaElement>(null);
   const currentRow = useRef<HTMLButtonElement>(null);
   const active = tracks[index];
 
@@ -52,9 +55,10 @@ export default function WebPlayer({ item, sync, canBookmark, back }: { item: Ite
     const row = currentRow.current;
     const nav = row?.closest("nav");
     if (row && nav && nav.scrollHeight > nav.clientHeight) row.scrollIntoView({ block: "nearest" });
-    noteTrack.current = next;
-    setQuickNote(next ? quickNoteDrafts.current.get(next) ?? "" : "");
-    setNoteStatus("");
+    const draft = next && drafts.current.get(next);
+    setQuickNote(draft ? draft.text : "");
+    setNoteStatus(draft && draft.saved ? "Saved · " + timeLabel(draft.at) : "");
+    setNoteError(false);
   }, [active?.id]);
 
   useEffect(() => {
@@ -124,47 +128,80 @@ export default function WebPlayer({ item, sync, canBookmark, back }: { item: Ite
     }, 1000);
   }
 
-  async function saveQuickNote() {
-    const note = quickNote.trim();
-    const el = video.current;
-    const trackId = active?.id;
-    if (noteSaving || !canBookmark || !note || !el || !trackId || !Number.isFinite(el.currentTime)) return;
-    if (new TextEncoder().encode(note).length > 8192) {
-      setNoteStatus("This note is too long. Shorten it and try again.");
-      return;
-    }
-    const atMs = Math.max(0, Math.round(el.currentTime * 1000));
-    setNoteSaving(true);
+  function editNote(text: string) {
+    if (!active || !video.current) return;
+    window.clearTimeout(noteTimer.current);
+    setQuickNote(text);
+    setNoteError(false);
     setNoteStatus("");
-    try {
-      await saveMoment({
-        moment: { kind: item.kind, source: item.id, track: trackId, at: atMs },
-        before: null,
-        note,
-      });
-      quickNoteDrafts.current.delete(trackId);
-      if (noteTrack.current === trackId) {
-        setQuickNote("");
-        setNoteStatus(`Saved at ${timeLabel(atMs)}`);
+    const draft = drafts.current.get(active.id) ?? {
+      at: Math.round(video.current.currentTime * 1000), text: "", saved: null
+    };
+    draft.text = text;
+    if (!text.trim() && !draft.saved && !draft.pending) drafts.current.delete(active.id);
+    else drafts.current.set(active.id, draft);
+    if (!composing.current) noteTimer.current = window.setTimeout(() => void flushNote(), 650);
+  }
+
+  function flushNote(): Promise<boolean> {
+    window.clearTimeout(noteTimer.current);
+    const track = active?.id;
+    const draft = track && drafts.current.get(track);
+    if (composing.current) return Promise.resolve(false);
+    if (!track || !draft || !canBookmark) return Promise.resolve(true);
+    if (draft.pending) return draft.pending;
+    const write = async () => {
+      while (draft.text.trim() && draft.text.trim() !== draft.saved) {
+        const note = draft.text.trim();
+        if (composing.current) return false;
+        if (new TextEncoder().encode(note).length > 8192) {
+          setNoteError(true);
+          setNoteStatus("This note is too long. Shorten it and try again.");
+          return false;
+        }
+        setNoteStatus("Saving…");
+        try {
+          await saveMoment({moment:{kind:item.kind, source:item.id, track, at:draft.at}, before:draft.saved, note});
+          draft.saved = note;
+        } catch {
+          setNoteError(true);
+          setNoteStatus("Not saved. Check your connection or the existing note at this time.");
+          return false;
+        }
       }
-    } catch {
-      if (noteTrack.current === trackId) setNoteStatus("Couldn’t save this note. Check your connection or see if this time is already saved in Notebook.");
-    } finally {
-      setNoteSaving(false);
-    }
+      setNoteError(false);
+      // Clearing the composer starts a fresh note. Removal belongs to Notebook.
+      if (!draft.text.trim()) drafts.current.delete(track);
+      setNoteStatus(draft.saved ? "Saved · " + timeLabel(draft.at) : "");
+      return true;
+    };
+    draft.pending = write().finally(() => { draft.pending = undefined; });
+    return draft.pending;
+  }
+
+  function newNote() {
+    if (!active || busy || drafts.current.get(active.id)?.pending) return;
+    window.clearTimeout(noteTimer.current);
+    drafts.current.delete(active.id);
+    setQuickNote("");
+    setNoteStatus("");
+    setNoteError(false);
+    noteInput.current?.focus();
   }
 
   useEffect(() => () => {
+    window.clearTimeout(noteTimer.current);
     if (autoplayTimer.current !== null) window.clearTimeout(autoplayTimer.current);
   }, []);
 
   useEffect(() => {
-    const hidden = () => { if (document.hidden) save(); };
+    const persist = () => { save(); if (!composing.current) void flushNote(); };
+    const hidden = () => { if (document.hidden) persist(); };
     document.addEventListener("visibilitychange", hidden);
-    window.addEventListener("pagehide", save);
+    window.addEventListener("pagehide", persist);
     return () => {
       document.removeEventListener("visibilitychange", hidden);
-      window.removeEventListener("pagehide", save);
+      window.removeEventListener("pagehide", persist);
     };
   });
 
@@ -174,8 +211,8 @@ export default function WebPlayer({ item, sync, canBookmark, back }: { item: Ite
     setBusy(true);
     video.current?.pause();
     save();
-    await saves.drain();
-    if (failed.current) { setBusy(false); return; }
+    const [saved] = await Promise.all([flushNote(), saves.drain()]);
+    if (!saved || failed.current) { setBusy(false); return; }
     played.current = false;
     if (next === undefined) { back(); return; }
     autoplayNext.current = shouldAutoplay;
@@ -223,47 +260,42 @@ export default function WebPlayer({ item, sync, canBookmark, back }: { item: Ite
       </div>
       {failure ? <p role="alert">{failure}</p> : !active && <p role="status">Loading videos…</p>}
       <h1 className="web-stage-title">{active?.title ?? item.title}</h1>
-      {canBookmark && <div className="web-quick-note">
-        <label htmlFor="web-quick-note-input">Quick note</label>
-        <div className="web-quick-note-row">
-          <textarea id="web-quick-note-input" rows={2} maxLength={8192} value={quickNote}
-            disabled={!active || noteSaving}
-            placeholder="Add a note at the current time…"
-            onChange={event => {
-              const value = event.target.value;
-              setNoteStatus("");
-              setQuickNote(value);
-              if (active) quickNoteDrafts.current.set(active.id, value);
-            }}
-            onKeyDown={event => {
-              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-                event.preventDefault();
-                void saveQuickNote();
-              }
-            }}/>
-          <Button type="button" size="sm" disabled={!active || !quickNote.trim() || noteSaving} onClick={() => void saveQuickNote()}>
-            {noteSaving ? "Saving…" : "Save note"}
-          </Button>
-        </div>
-        {noteStatus && <p className="web-quick-note-status" role="status" aria-live="polite">{noteStatus}</p>}
+      {canBookmark && active && <div className="web-quick-note">
+        <PenLine size={16} aria-hidden="true"/>
+        <textarea ref={noteInput} aria-label="Quick note" rows={2} maxLength={8192} value={quickNote}
+          disabled={busy} placeholder="Add a quick note…"
+          onCompositionStart={() => { composing.current = true; window.clearTimeout(noteTimer.current); }}
+          onCompositionEnd={event => { composing.current = false; editNote(event.currentTarget.value); }}
+          onChange={event => editNote(event.target.value)}
+          onBlur={() => { if (!noteError) void flushNote(); }}/>
+        <span role="status" data-error={noteError}>{noteStatus}</span>
+        {noteError ? <button type="button" onClick={newNote}>Discard edits</button>
+          : quickNote.trim() && drafts.current.get(active.id)?.saved === quickNote.trim() &&
+            <button type="button" title="New note" aria-label="New note" onClick={newNote}><Plus size={18}/></button>}
       </div>}
       {unsaved ? <div>
         <p role="alert">Progress couldn’t sync. Check your connection and permissions.</p>
         <Button onClick={save} disabled={busy}>Retry save</Button>
-        <Button variant="ghost" disabled={busy} onClick={() => { played.current = false; video.current?.pause(); back(); }}>Leave without saving</Button>
+        <Button variant="ghost" disabled={busy} onClick={async () => { if (await flushNote()) { played.current = false; video.current?.pause(); back(); } }}>Leave without saving</Button>
       </div>
         : !sync && <p>Progress sync is off for this device.</p>}
     </div>
     {active && <nav aria-label="Playlist">
-      <h2 title={item.title}>{item.title}</h2>
-      <small>{index + 1} of {tracks.length}</small>
-      {tracks.map((t, i) => <div key={t.id}>
-        {t.chapter && tracks[i - 1]?.chapter !== t.chapter && <h3>{t.chapter}</h3>}
-        <button ref={index === i ? currentRow : undefined} disabled={busy} aria-current={index === i || undefined} onClick={() => { if (index !== i) void leave(i); }}>
-          {index === i ? <Play size={16}/> : t.completed ? <Check size={16} aria-label="Completed"/> : <span>{i + 1}</span>}
+      <div className="web-playlist-heading">
+        <h2 title={item.title}>{item.title}</h2>
+        <small>{index + 1} / {tracks.length}</small>
+      </div>
+      {tracks.map((t, i) => <button key={t.id} ref={index === i ? currentRow : undefined}
+        disabled={busy} aria-current={index === i || undefined} onClick={() => { if (index !== i) void leave(i); }}>
+        <span className="web-track-art">
+          <TrackPreview src={t.src} position={t.position} completed={t.completed}/>
+          {index === i ? <Play size={15} fill="currentColor"/> : t.completed && <Check size={15} aria-label="Completed"/>}
+        </span>
+        <span className="web-track-info">
           <span className="web-track-title" title={t.title}>{t.title}</span>
-        </button>
-      </div>)}
+          <small>{index === i ? "Now playing" : t.chapter || sources[item.kind]}</small>
+        </span>
+      </button>)}
     </nav>}
   </section>;
 }

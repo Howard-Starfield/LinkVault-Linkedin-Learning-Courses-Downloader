@@ -441,8 +441,11 @@ missing originals can also disappear from the connected list. Filtering
 does not delete saved annotations or change any source file.
 
 In landscape on a phone, the browser player shows the current title beside
-the video. Use **Save note** below the video to store a timestamped note
-in Notebook when your device has media note access. At the end of a video,
+the video. Playlist previews use frames from visible videos. On devices with
+media note access, typing below the video automatically saves to Notebook
+after a short pause. Edits keep the time of the first keystroke. Select **New
+note** to start another entry. Clearing the field keeps previously saved notes
+in Notebook. At the end of a video,
 a two-second warning appears over the player before the next playlist item
 starts. Choose **Cancel autoplay** to stay on the current item.
 
