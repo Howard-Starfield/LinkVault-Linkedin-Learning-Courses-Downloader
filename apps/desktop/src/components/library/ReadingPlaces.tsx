@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Bookmark, BookmarkCheck, CloudOff, Download, HardDrive, Pin, X } from "lucide-react";
+import { Bookmark, BookmarkCheck, CloudOff, Download, HardDrive, List, Pin, X } from "lucide-react";
 import { toast } from "sonner";
 import { Button, IconButton } from "../primitives";
 import type { NewspaperReaderPage as Page } from "../newspaper/newspaper-api";
@@ -16,6 +16,7 @@ export function ReadingPlaces({ item, edition, pages, active, places, saved, jum
 }) {
   const storage = useOffline();
   const dialog = useRef<HTMLDialogElement>(null);
+  const [saving, setSaving] = useState(false);
   const [retry, setRetry] = useState(0);
   const [message, setMessage] = useState("");
   const [ready, setReady] = useState(false);
@@ -40,13 +41,31 @@ export function ReadingPlaces({ item, edition, pages, active, places, saved, jum
     return () => { stale = true; };
   }, [item, pages, device, retry]);
 
+  async function toggleBookmark() {
+    setSaving(true);
+    try {
+      const next = await record(id, { bookmark: marked ? "" : active.id });
+      if (next) saved(next);
+      else toast.error("Couldn’t save your bookmark.");
+    } catch {
+      toast.error("Couldn’t save your bookmark.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
   function go(page: Page) { dialog.current?.close(); jump(page.canonicalIndex); }
   const status = message ? "Offline copy unavailable" : ready && copy ? "Available offline" : "Saving offline…";
   if (!device && !places) return null;
+  const action = marked ? "Remove bookmark" : bookmark ? "Move bookmark to " + active.pageNumber : "Bookmark " + active.pageNumber;
   return <>
-    <Button variant="ghost" size="xs" disabled={disabled} aria-label="Reading places" title={device ? status : "Reading places"}
-      onClick={() => dialog.current?.showModal()}>
+    {places && <Button variant="ghost" size="xs" disabled={disabled || saving || active.status !== "completed"}
+      aria-label={action} aria-pressed={marked} title={action} onClick={toggleBookmark}>
       {marked ? <BookmarkCheck/> : <Bookmark/>}
+    </Button>}
+    <Button variant="ghost" size="xs" disabled={disabled} aria-label="Reading places" title={device ? "Reading places · " + status : "Reading places"}
+      onClick={() => dialog.current?.showModal()}>
+      <List/>
       {device && (message ? <CloudOff/> : ready ? <HardDrive/> : <Download/>)}
     </Button>
     <dialog ref={dialog} aria-label="Reading places" className="reading-places" onKeyDown={event => event.stopPropagation()}>
@@ -57,10 +76,6 @@ export function ReadingPlaces({ item, edition, pages, active, places, saved, jum
         <p>{edition.publicationDate} · {active.pageNumber}</p>
       </div>
       {places && <>
-        <Button disabled={active.status !== "completed"} onClick={() => {
-          void record(id, { bookmark: marked ? "" : active.id }).then(next => { if (next) saved(next); })
-            .catch(() => toast.error("Couldn’t save your bookmark."));
-        }}><Bookmark/>{marked ? "Remove bookmark" : "Bookmark " + active.pageNumber}</Button>
         {bookmark && <Button variant="ghost" onClick={() => go(bookmark)}>Go to bookmark · {bookmark.pageNumber}</Button>}
         {furthest && <Button variant="ghost" onClick={() => go(furthest)}>Furthest page · {furthest.pageNumber}</Button>}
         {waiting && <p role="status">Saved on this device. Waiting to sync.</p>}

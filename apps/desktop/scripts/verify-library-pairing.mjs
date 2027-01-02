@@ -204,8 +204,8 @@ try {
   await phone.getByLabel("Select newspaper page").selectOption("0");
   await header.getByText(/ · A01/).waitFor();
   await phone.waitForFunction(()=>document.querySelector('[data-testid="newspaper-reader-page-image"]')?.naturalWidth===480);
-  await tap("Reading places");
   await tap("Bookmark A01");
+  await tap("Reading places");
   await phone.getByText(/Go to bookmark/).waitFor();
   await phone.getByText(/Furthest page · A02/).waitFor();
   if (shots) await phone.screenshot({path:shots+"/offline-places.png"});
@@ -258,9 +258,9 @@ try {
   const merged = phone.waitForResponse(r=>r.url()===route+"sync" && r.request().method()==="PUT" && r.ok());
   await phone.context().setOffline(false);
   await merged;
-  await tap("Reading places");
   await tap("Remove bookmark");
   await tap("Bookmark A01");
+  await tap("Reading places");
   await phone.getByText(/Go to bookmark/).waitFor();
   await tap("Close reading places");
   const latest = phone.waitForResponse(r=>r.url()===route+"sync" && r.request().method()==="PUT" && r.ok());

@@ -471,9 +471,21 @@ async function check(native) {
   const slider = page.getByRole("slider", {name:"Jump to newspaper page"});
   if (native) {
     const viewport=page.viewportSize();
+    await button("Bookmark A02").click();
+    assert.equal(await button("Remove bookmark").getAttribute("aria-pressed"), "true");
+    assert.equal(await page.locator(".reading-places[open]").count(), 0);
+    await button("Remove bookmark").click();
+    assert.equal(await button("Bookmark A02").getAttribute("aria-pressed"), "false");
+    assert.equal(await page.evaluate(()=>sessionStorage.getItem("mark")), "");
+    const selectPage = page.getByLabel("Select newspaper page");
+    await selectPage.selectOption("0");
+    await button("Bookmark A01").click();
+    await button("Remove bookmark").waitFor();
+    await selectPage.selectOption("1");
+    await button("Move bookmark to A02").click();
+    await button("Remove bookmark").waitFor();
     await button("Reading places").click();
     assert.deepEqual(await page.locator(".reading-places .edition-name strong").allTextContents(),["紐約","New York"]);
-    await button("Bookmark A02").click();
     await button("Go to bookmark · A02").waitFor();
     for (const width of [320,768,1440]) {
       await page.setViewportSize({width,height:800});
@@ -848,12 +860,17 @@ async function check(native) {
     const swipe = (type, y) => cdp.send("Input.dispatchTouchEvent", {
       type, touchPoints:y ? [{x:190, y, id:1}] : []
     });
+    // Momentum scrolling can tuck the toolbar again after a tap.
+    await page.locator(".newspaper-reader-canvas").evaluate(canvas => {
+      canvas.addEventListener("scrollend", () => { canvas.dataset.swipeEnded = "true"; }, {once:true});
+    });
     await swipe("touchStart", 390);
     await swipe("touchMove", 310);
     const identity = page.locator(".newspaper-reader-identity");
     await identity.waitFor({state:"hidden", timeout:3000});
     await swipe("touchEnd");
-    await page.waitForFunction(() => document.querySelector(".newspaper-reader-canvas").scrollTop > 10);
+    await page.locator('.newspaper-reader-canvas[data-swipe-ended="true"]').waitFor({timeout:5000});
+    assert.ok(await page.locator(".newspaper-reader-canvas").evaluate(canvas => canvas.scrollTop > 10));
     await page.touchscreen.tap(74, 24);
     await identity.waitFor({state:"visible", timeout:3000});
     await page.locator('.newspaper-reader-header[data-tucked="false"]').waitFor({timeout:3000});
