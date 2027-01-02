@@ -22,6 +22,11 @@ const [app, view, startFlow, ipc, types, detect, preferences, styles, packageTex
   read("../../package.json")
 ]);
 
+const historyRow = await read("src/components/youtube/YouTubeHistoryRow.tsx");
+includes(historyRow, 'single && !failed', "Failed single videos must not offer Play");
+includes(historyRow, 'onRetry(entry.sourceUrl)', "Retry must use the individual history URL");
+includes(view, 'deferredLinksRef.current.set(link.canonicalUrl, link)', "Retries must scan fresh links");
+
 const packageJson = JSON.parse(packageText);
 const rootPackageJson = JSON.parse(rootPackageText);
 
@@ -93,7 +98,7 @@ matches(ipc, /invoke<YouTubePlaybackProgress>\("save_youtube_playback_progress"/
 matches(ipc, /return \{ status: "ready", code: null, message: "" \}/, "Browser preview does not remain helper-ready");
 matches(ipc, /listen<YouTubeProgressEvent>\(/, "Run-change listener is not typed");
 matches(view, /subscribeYouTubeRunChanged/, "YouTube view does not subscribe to run events");
-matches(view, /export function YouTubeView\(\{\s*libraryTarget,\s*mode = "downloads",\s*onRetainQueue,\s*onPlayerOpenChange\s*\}/, "YouTubeView does not accept downloads/history mode and the player cinema hook");
+matches(view, /export function YouTubeView\(\{\s*libraryTarget,\s*mode = "downloads",\s*onRetainQueue,\s*onPlayerOpenChange,\s*onShowDownloads\s*\}/, "YouTubeView does not accept downloads/history mode and the player cinema hook");
 matches(view, /mode === "history"/, "YouTube history mode mount is missing");
 matches(view, /listYouTubeHistory/, "YouTube history mode does not load durable history");
 matches(view, /Paste a URL to scan/, "Empty queue copy is missing");

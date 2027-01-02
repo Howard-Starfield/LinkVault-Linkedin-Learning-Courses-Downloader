@@ -176,6 +176,8 @@ async function verifyHistory(browser, base, errors) {
       runId: "run-" + (1000 - i), createdAt: 1234, completedAt: 2345,
       videoCount: 1, title: "History " + i, state: "succeeded", outputDir: "out", sourceUrl: ""
     }));
+    Object.assign(entries[0], {state:"failed", sourceUrl:"https://www.youtube.com/watch?v=abc123ABC12",
+      errorMessage:"INVALID_REQUEST: invalid transcript language"});
     window.requests = [];
     window.__TAURI_INTERNALS__ = {
       metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main", windowLabel: "main" } },
@@ -190,6 +192,12 @@ async function verifyHistory(browser, base, errors) {
           return { jobs: [], batches: [], schedules: [], hasLiveActivity: false, revision: 1 };
         }
         if (command === "plugin:event|listen") return 1;
+        if (command === "get_youtube_helper_status") return {status:"ready",code:null,message:""};
+        if (command === "get_youtube_preferences") return {output_dir:"out"};
+        if (command === "scan_youtube_source") {
+          window.retryUrl = args.request.url;
+          throw new Error("Stop after observing the fresh scan");
+        }
         if (command === "list_youtube_history") {
           const { limit, before } = args.request;
           const start = before ? entries.findIndex(e => e.runId === before.runId && e.createdAt === before.createdAt) + 1 : 0;
@@ -227,4 +235,11 @@ async function verifyHistory(browser, base, errors) {
   await newer.click();
   await checkPage(0, 50);
   assert.deepEqual(await history.evaluate(() => window.requests), [0, 50, 100, 100, 50, 0].map(i => [51, i]));
+  assert.equal(await history.getByRole("button", {name:"Play History 0",exact:true}).count(), 0);
+  await history.getByRole("button", {name:"Download again History 0",exact:true}).click();
+  await history.getByText(/If a partial folder remains/).waitFor();
+  assert.equal(await history.evaluate(() => window.retryUrl),undefined);
+  await history.getByRole("button",{name:"Start new download"}).click();
+  await history.waitForFunction(() => !!window.retryUrl);
+  assert.equal(await history.evaluate(() => window.retryUrl), "https://www.youtube.com/watch?v=abc123ABC12");
 }

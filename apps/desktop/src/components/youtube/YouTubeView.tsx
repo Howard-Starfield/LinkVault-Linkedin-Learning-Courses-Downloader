@@ -348,12 +348,14 @@ export function YouTubeView({
   libraryTarget,
   mode = "downloads",
   onRetainQueue,
-  onPlayerOpenChange
+  onPlayerOpenChange,
+  onShowDownloads
 }: {
   libraryTarget?: LibraryItem;
   mode?: "downloads" | "history" | "background";
   onRetainQueue: (retain: boolean) => void;
   /** Reports whether the in-app player is open so the shell can enter cinema mode. */
+  onShowDownloads?: () => void;
   onPlayerOpenChange?: (open: boolean) => void;
 }) {
   const nativeRuntime = isTauriRuntime();
@@ -456,6 +458,7 @@ export function YouTubeView({
   const [videos, setVideos] = useState<ResultVideo[]>([]);
   const [selectedOccurrenceIds, setSelectedOccurrenceIds] = useState<Set<string>>(() => new Set());
   const [outputDir, setOutputDir] = useState(() => (nativeRuntime ? "" : readPreviewYouTubeOutputDir()));
+  const [retrySource, setRetrySource] = useState<string | null>(null);
   const [folderGateOpen, setFolderGateOpen] = useState(false);
   const [playlistMode, setPlaylistMode] = useState<YouTubePlaylistMode>("video");
   const [downloadMode, setDownloadMode] = useState<YouTubeDownloadMode>("video_and_transcript");
@@ -1583,6 +1586,28 @@ export function YouTubeView({
     return null;
   }
 
+  function retryHistoryVideo() {
+    if (!retrySource) return;
+    const source = retrySource;
+    setRetrySource(null);
+    const links = detectYouTubeLinks(source);
+    const link = links[0];
+    if (links.length !== 1 || !link.complete || link.kind !== "video" || link.playlistId) {
+      toast.error("This history entry has no individual video link.");
+      return;
+    }
+    onShowDownloads?.();
+    if (hasQueue || suspended || isScanning || !helperReady || !hasDestinationFolder) {
+      toast.message("Finish the queue and check the helper and download folder before retrying.");
+      return;
+    }
+    submittedVideos.current.clear();
+    previousSources.current = new Set([link.canonicalUrl]);
+    applySourceText(link.canonicalUrl);
+    deferredLinksRef.current.set(link.canonicalUrl, link);
+    setDeferredLinkCount(deferredLinksRef.current.size);
+  }
+
   if (mode === "background") return null;
   if (mode === "history") {
     return (
@@ -1601,10 +1626,22 @@ export function YouTubeView({
           />
         </div>
       ) : null}
+      <Dialog open={retrySource !== null} onOpenChange={open => { if (!open) setRetrySource(null); }}
+        title="Download again?" description="This starts a new scan using your current settings.">
+        <p>{downloadMode === "video_only" ? "Video only" : downloadMode === "transcript_only" ? "Transcript only" : "Video and transcript"} · {maxHeight ? maxHeight + "p" : "Best quality"}</p>
+        <p>{outputDir || "Choose a destination in Downloads first."}</p>
+        <p>If a partial folder remains, move it aside or choose another destination before retrying.</p>
+        {videos.length > 0 && <p>This will replace your current scan and selection.</p>}
+        <div className="youtube-folder-gate-actions">
+          <Button variant="ghost" onClick={() => setRetrySource(null)}>Cancel</Button>
+          <Button onClick={retryHistoryVideo}>Start new download</Button>
+        </div>
+      </Dialog>
       <YouTubeHistoryPage
         hidden={player !== null}
         playerClosedCount={playerClosedCount}
         onPlay={setPlayer}
+        onRetry={setRetrySource}
         onOpenFolder={async (entry) => {
           try {
             await openYouTubeDownloadFolder({
@@ -2007,11 +2044,13 @@ const HISTORY_PAGE_SIZE = 50;
 function YouTubeHistoryPage({
   hidden,
   playerClosedCount,
+  onRetry,
   onOpenFolder,
   onPlay
 }: {
   hidden: boolean;
   playerClosedCount: number;
+  onRetry: (source: string) => void;
   onOpenFolder: (entry: YouTubeHistoryEntry) => void | Promise<void>;
   onPlay: (session: YouTubePlayerSession) => void;
 }) {
@@ -2086,6 +2125,7 @@ function YouTubeHistoryPage({
                 key={entry.runId}
                 entry={entry}
                 meta={meta}
+                onRetry={onRetry}
                 refreshKey={playerClosedCount}
                 onOpenFolder={onOpenFolder}
                 onPlay={onPlay}

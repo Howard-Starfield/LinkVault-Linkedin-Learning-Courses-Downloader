@@ -580,6 +580,7 @@ fn start_youtube_download_blocking(
             replayed: true,
         });
     }
+    super::executor::validate_options(&request)?;
     live.ensure_submission_capacity(&request.client_submission_id)
         .map_err(YouTubeError::from)?;
     let plan = get_plan(state, live, &request.scan_plan_id)?;

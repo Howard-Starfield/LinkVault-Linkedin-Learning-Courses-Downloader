@@ -117,15 +117,19 @@ Leaving the page, switching tabs, cancelling, completing the scan or reaching
 90 seconds releases the camera. Camera denial leaves manual entry available.
 
 Select a shelf heading to show a grid of its current items. **All shelves**
-returns to Home. On wide browser windows a sidebar lists visible, nonempty
-shelves in the saved order. Home refreshes on focus when the reader and
+returns to Home. Wide browser windows list Continue and Collections above
+Newspapers in the sidebar. On phones the library opens the expanded Newspapers
+grid when available. Swipe along the single row of tabs to find other shelves.
+Swipe right on the grid or tap the menu icon to open the sidebar. Swipe left,
+choose a shelf, or use Close to dismiss it. Both menus respect sharing and
+shelf visibility. Home refreshes on focus when the reader and
 dialogs are closed. The reader saves through the existing progress service.
 The desktop owns server settings and the full clipping library.
 
 Desktop and web share the shelf styles, typography and light and dark
 color tokens. A desktop pointer can tilt the cover to preview the binding.
 Touch users get a persistent preview button. Reduced motion disables the
-tilt. Compact screens keep a swipeable shelf and can expand it into a grid.
+tilt.
 
 ## Discover local files
 
@@ -435,6 +439,15 @@ drafts. **Waiting to sync** and **Review needed** use the reader's existing
 queue. Removing a local copy removes it from offline results. Hidden or
 missing originals can also disappear from the connected list. Filtering
 does not delete saved annotations or change any source file.
+
+In landscape on a phone, the browser player shows the current title beside
+the video. Playlist previews use frames from visible videos. On devices with
+media note access, typing below the video automatically saves to Notebook
+after a short pause. Edits keep the time of the first keystroke. Select **New
+note** to start another entry. Clearing the field keeps previously saved notes
+in Notebook. At the end of a video,
+a two-second warning appears over the player before the next playlist item
+starts. Choose **Cancel autoplay** to stay on the current item.
 
 **Bookmark this time** pauses the current video or lesson. Add optional
 text and choose **Save bookmark**. Open a timestamp from Notebook to
@@ -851,7 +864,10 @@ Set `LIBRARY_QR_CHECK` to a local jsQR browser bundle to also
 decode the generated SVG. Optionally set `LIBRARY_TEST_CLIP` to an absolute
 path to a disposable browser-compatible 45-second MP4 longer than 2 MiB.
 That enables seeking and resume checks with two separately paired browsers,
-save failure recovery and cross-device collection edits. No production listener
+save failure recovery and cross-device collection edits. With the same clip,
+run `node scripts/verify-library-video.mjs` from `apps/desktop` after a build
+to check landscape layout, note capture, and playlist transitions against
+a test playlist. No production listener
 or trust store is changed and the test scheduler has no active supervisor.
 
 The Rust tests for `app::library`, newspaper progress, thumbnails and removal

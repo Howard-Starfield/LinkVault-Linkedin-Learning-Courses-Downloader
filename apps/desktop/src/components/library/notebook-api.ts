@@ -19,7 +19,7 @@ export function timeLabel(ms:number) {
 export async function saveMoment(change:Edit) {
   if (isTauriRuntime()) return invoke<void>("library_notebook",{change});
   const result=await libraryRequest(url,{
-    method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify(change)
+    method:"PUT",keepalive:true,headers:{"Content-Type":"application/json"},body:JSON.stringify(change)
   });
   if (!result.ok) throw new Error("Bookmark unavailable.");
 }

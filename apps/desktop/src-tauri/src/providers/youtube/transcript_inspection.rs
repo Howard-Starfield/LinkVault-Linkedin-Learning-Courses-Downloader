@@ -35,7 +35,7 @@ pub const MAX_INSPECTION_OUTPUT_BYTES: usize = MAX_DISCOVERY_STDOUT_BYTES;
 /// Maximum number of extension names retained for one language/source track.
 pub const MAX_TRANSCRIPT_FORMATS_PER_TRACK: usize = 32;
 /// Maximum bytes accepted for one normalized language tag.
-pub const MAX_TRANSCRIPT_LANGUAGE_BYTES: usize = 128;
+pub const MAX_TRANSCRIPT_LANGUAGE_BYTES: usize = 32;
 /// Maximum bytes retained from a provider display-language label.
 pub const MAX_TRANSCRIPT_DISPLAY_LANGUAGE_BYTES: usize = 256;
 const MAX_FORMAT_BYTES: usize = 32;
@@ -1054,6 +1054,8 @@ mod tests {
     #[test]
     fn the_original_language_marker_keeps_its_literal_lowercase_form() {
         assert_eq!(normalize_language_tag("en-orig").as_deref(), Some("en-orig"));
+        assert!(normalize_language_tag(&"a".repeat(32)).is_some());
+        assert!(normalize_language_tag(&"a".repeat(33)).is_none());
         assert_eq!(normalize_language_tag("pt-BR-orig").as_deref(), Some("pt-BR-orig"));
         assert_eq!(normalize_language_tag("zh-hans").as_deref(), Some("zh-Hans"));
     }
