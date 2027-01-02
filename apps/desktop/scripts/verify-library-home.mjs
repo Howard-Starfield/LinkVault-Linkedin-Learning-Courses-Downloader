@@ -228,6 +228,33 @@ async function check(native) {
       assert.equal(await page.locator('[data-expanded="true"] .library-open').count(),28);
       assert.equal(await page.locator(".library-search-bar button").count(),2);
       assert.equal(await days.count(),0);
+      const tabs = page.locator(".library-tabs > div");
+      assert.ok(await tabs.evaluate(nav=>nav.scrollHeight === nav.clientHeight), "Shelf tabs must stay inline");
+      if (width === 390) {
+        const cdp = await page.context().newCDPSession(page);
+        async function swipe(from,to,y) {
+          for (let i=0;i<=8;i++) await cdp.send("Input.dispatchTouchEvent", {
+            type:i ? "touchMove" : "touchStart",touchPoints:[{x:from+(to-from)*i/8,y,id:1}]
+          });
+          await cdp.send("Input.dispatchTouchEvent",{type:"touchEnd",touchPoints:[]});
+        }
+        const box = await tabs.boundingBox();
+        const drawer = page.getByRole("dialog",{name:"Library menu"});
+        await swipe(330,55,box.y+box.height/2);
+        await page.waitForFunction(()=>document.querySelector(".library-tabs > div").scrollLeft>80,null,{timeout:3000});
+        await swipe(55,330,box.y+box.height/2);
+        assert.ok(!await drawer.isVisible(),"Tab swipes must not open the menu");
+        await swipe(24,245,320);
+        await drawer.waitFor({timeout:3000});
+        if (shots) await page.screenshot({path:shots+"/mobile-drawer.png",animations:"disabled"});
+        await swipe(224,48,420);
+        await drawer.waitFor({state:"hidden",timeout:3000});
+        await button("Open library menu").click();
+        await drawer.getByRole("button",{name:/^Videos/}).click();
+        assert.deepEqual(await order(),["videos"]);
+        await drawer.waitFor({state:"hidden"});
+        await cdp.detach();
+      }
       await button("Courses").click();
       assert.deepEqual(await order(),["courses"]);
       await button("Newspapers").click();
