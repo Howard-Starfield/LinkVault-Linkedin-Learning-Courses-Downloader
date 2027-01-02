@@ -2599,6 +2599,7 @@ export default function App() {
               <YouTubeView
                 mode={activeView === "youtube" ? "downloads" : activeView === "youtube-history" ? "history" : "background"}
                 onRetainQueue={setRetainYouTubeQueue}
+                onShowDownloads={() => void requestNavigation("youtube")}
                 libraryTarget={libraryTarget?.kind === "youtube" ? libraryTarget : undefined}
                 onPlayerOpenChange={setLinkedinCinema}
               />

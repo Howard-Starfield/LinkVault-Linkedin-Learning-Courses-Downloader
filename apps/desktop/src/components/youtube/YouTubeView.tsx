@@ -348,12 +348,14 @@ export function YouTubeView({
   libraryTarget,
   mode = "downloads",
   onRetainQueue,
-  onPlayerOpenChange
+  onPlayerOpenChange,
+  onShowDownloads
 }: {
   libraryTarget?: LibraryItem;
   mode?: "downloads" | "history" | "background";
   onRetainQueue: (retain: boolean) => void;
   /** Reports whether the in-app player is open so the shell can enter cinema mode. */
+  onShowDownloads?: () => void;
   onPlayerOpenChange?: (open: boolean) => void;
 }) {
   const nativeRuntime = isTauriRuntime();
@@ -1605,6 +1607,25 @@ export function YouTubeView({
         hidden={player !== null}
         playerClosedCount={playerClosedCount}
         onPlay={setPlayer}
+        onRetry={source => {
+          const links = detectYouTubeLinks(source);
+          const link = links[0];
+          if (links.length !== 1 || !link.complete || link.kind !== "video" || link.playlistId) {
+            toast.error("This history entry has no individual video link.");
+            return;
+          }
+          onShowDownloads?.();
+          if (hasQueue || suspended || isScanning || !helperReady || !hasDestinationFolder) {
+            toast.message("Finish the queue and check the helper and download folder before retrying.");
+            return;
+          }
+          submittedVideos.current.clear();
+          previousSources.current = new Set([link.canonicalUrl]);
+          setDetectedLinks([link]);
+          setSourceUrl(link.canonicalUrl);
+          deferredLinksRef.current.set(link.canonicalUrl, link);
+          setDeferredLinkCount(deferredLinksRef.current.size);
+        }}
         onOpenFolder={async (entry) => {
           try {
             await openYouTubeDownloadFolder({
@@ -2007,11 +2028,13 @@ const HISTORY_PAGE_SIZE = 50;
 function YouTubeHistoryPage({
   hidden,
   playerClosedCount,
+  onRetry,
   onOpenFolder,
   onPlay
 }: {
   hidden: boolean;
   playerClosedCount: number;
+  onRetry: (source: string) => void;
   onOpenFolder: (entry: YouTubeHistoryEntry) => void | Promise<void>;
   onPlay: (session: YouTubePlayerSession) => void;
 }) {
@@ -2086,6 +2109,7 @@ function YouTubeHistoryPage({
                 key={entry.runId}
                 entry={entry}
                 meta={meta}
+                onRetry={onRetry}
                 refreshKey={playerClosedCount}
                 onOpenFolder={onOpenFolder}
                 onPlay={onPlay}

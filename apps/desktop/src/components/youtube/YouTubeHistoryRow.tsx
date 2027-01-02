@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, FolderOpen, LoaderCircle, Play } from "lucide-react";
+import { ChevronDown, ChevronRight, FolderOpen, RotateCw, LoaderCircle, Play } from "lucide-react";
 import { Button } from "../primitives";
 import { formatYouTubeInvokeError, listYouTubeRunVideos } from "../../lib/youtube/ipc";
 import { describeVideoProgress, playableVideos } from "../../lib/youtube/playback";
@@ -10,6 +10,7 @@ type YouTubeHistoryRowProps = {
   meta: string;
   /** Changes when the player closes so a loaded list picks up new resume positions. */
   refreshKey: number;
+  onRetry: (source: string) => void;
   onOpenFolder: (entry: YouTubeHistoryEntry) => void | Promise<void>;
   onPlay: (session: YouTubePlayerSession) => void;
 };
@@ -19,13 +20,15 @@ type YouTubeHistoryRowProps = {
  * expands into one row per video. The video list (and whether each file is
  * still on disk) is loaded on demand, never for the whole history at once.
  */
-export function YouTubeHistoryRow({ entry, meta, refreshKey, onOpenFolder, onPlay }: YouTubeHistoryRowProps) {
+export function YouTubeHistoryRow({ entry, meta, refreshKey, onRetry, onOpenFolder, onPlay }: YouTubeHistoryRowProps) {
   const [videos, setVideos] = useState<YouTubeRunVideo[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const loadedRef = useRef(false);
   const single = entry.videoCount === 1;
+  const failed = entry.state === "failed" || entry.state === "cancelled";
+  const retry = single && entry.sourceUrl && (failed || (videos && !playableVideos(videos).length));
   const multiple = entry.videoCount > 1;
 
   async function loadVideos(): Promise<YouTubeRunVideo[] | null> {
@@ -80,7 +83,9 @@ export function YouTubeHistoryRow({ entry, meta, refreshKey, onOpenFolder, onPla
       <div className="download-history-copy">
         <strong>{entry.title}</strong>
         <span>{meta}</span>
-        {entry.errorMessage ? <span className="youtube-result-warning">{entry.errorMessage}</span> : null}
+        {entry.errorMessage ? <span className="youtube-result-warning">{entry.errorMessage === "INVALID_REQUEST: invalid transcript language"
+          ? "Download never started. Try again with updated caption settings."
+          : entry.errorMessage}</span> : null}
         {single && error ? (
           <span className="youtube-result-warning" role="status">
             {error}
@@ -88,7 +93,13 @@ export function YouTubeHistoryRow({ entry, meta, refreshKey, onOpenFolder, onPla
         ) : null}
       </div>
       <div className="download-history-overlay">
-        {single ? (
+        {retry ? (
+          <Button type="button" size="xs" variant="ghost" className="youtube-play-action"
+            onClick={() => onRetry(entry.sourceUrl)} aria-label={`Download again ${entry.title}`}>
+            <RotateCw aria-hidden="true" />
+            Download again
+          </Button>
+        ) : single && !failed ? (
           <Button
             type="button"
             size="xs"

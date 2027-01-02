@@ -860,3 +860,22 @@ pub async fn save_youtube_playback_progress(
         .await
         .map_err(|_| playback_error(PlaybackError::Database))?
 }
+
+/// Opt-in support check. Resolve recovered runs with the same filesystem and
+/// manifest checks as the player, without starting the app or updating progress.
+#[cfg(test)]
+#[test]
+#[ignore = "requires a recovery database and explicit YouTube run ids"]
+fn verify_recovered_youtube_runs() {
+    let path = std::env::var_os("LINKVAULT_RECOVERY_DB").expect("set LINKVAULT_RECOVERY_DB");
+    let runs = std::env::var("LINKVAULT_RECOVERY_RUNS").expect("set LINKVAULT_RECOVERY_RUNS");
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("open recovery database read-only");
+    for run in runs.split(',') {
+        let items = list_run_videos(&db, run).expect("load recovered run");
+        assert!(!items.is_empty());
+        for item in items {
+            assert!(item.available, "Unavailable: {:?}", item.unavailable_reason);
+        }
+    }
+}

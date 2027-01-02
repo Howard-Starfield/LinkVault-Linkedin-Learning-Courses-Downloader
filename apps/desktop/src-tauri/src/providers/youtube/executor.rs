@@ -558,7 +558,7 @@ impl YouTubeExecutor {
             return Ok(None);
         };
         if selected.language_tag.is_empty()
-            || selected.language_tag.len() > 32
+            || selected.language_tag.len() > super::transcript_inspection::MAX_TRANSCRIPT_LANGUAGE_BYTES
             || !selected.language_tag.chars().all(|character| {
                 character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
             })
@@ -1667,7 +1667,7 @@ fn verify_existing_media_with_ffprobe(
     Ok(())
 }
 
-fn validate_options(request: &StartYouTubeDownloadRequest) -> Result<(), YouTubeError> {
+pub(super) fn validate_options(request: &StartYouTubeDownloadRequest) -> Result<(), YouTubeError> {
     if let Some(height) = request.max_height {
         if !matches!(height, 480 | 720 | 1080 | 1440 | 2160) {
             return Err(YouTubeError::new(
@@ -1682,7 +1682,7 @@ fn validate_options(request: &StartYouTubeDownloadRequest) -> Result<(), YouTube
         .chain(request.fallback_languages.iter())
     {
         if language.is_empty()
-            || language.len() > 32
+            || language.len() > super::transcript_inspection::MAX_TRANSCRIPT_LANGUAGE_BYTES
             || !language.chars().all(|character| {
                 character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
             })
@@ -3059,6 +3059,20 @@ mod tests {
 
     const VALID_VTT: &str = "WEBVTT\n\n00:00.000 --> 00:01.500\nHello &amp; world\n";
     const MALFORMED_VTT: &str = "NOT WEBVTT\n\n00:00.000 --> 00:01.500\nBroken\n";
+
+    #[test]
+    fn reject_invalid_languages_before_starting() {
+        let mut request = transcript_request();
+        request.preferred_language = None;
+        request.fallback_languages.clear();
+        assert!(validate_options(&request).is_ok());
+        request.fallback_languages.push(String::new());
+        assert!(validate_options(&request).is_err());
+        request.fallback_languages = vec!["a".repeat(32)];
+        assert!(validate_options(&request).is_ok());
+        request.preferred_language = Some("a".repeat(33));
+        assert!(validate_options(&request).is_err());
+    }
 
     fn transcript_request() -> StartYouTubeDownloadRequest {
         StartYouTubeDownloadRequest {
