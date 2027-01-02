@@ -10,12 +10,17 @@ async function request(path: string, options?: RequestInit): Promise<unknown> {
 }
 
 export async function webManifest(jobId: string): Promise<NewspaperReaderPage[]> {
-  const base = editionUrl(jobId);
   const saved = cached(jobId);
-  const data = await request(base + "/pages", saved ? { signal: AbortSignal.timeout(5000) } : {}).catch(error => {
+  return fetchManifest(jobId, saved ? AbortSignal.timeout(5000) : undefined).catch(error => {
     if (saved && (error instanceof TypeError || error?.name === "TimeoutError")) return saved.pages;
     throw error;
   });
+}
+
+// Sync recovery must never use an offline copy to decide which pages still exist.
+export async function fetchManifest(jobId: string, signal?: AbortSignal): Promise<NewspaperReaderPage[]> {
+  const base = editionUrl(jobId);
+  const data = await request(base + "/pages", { signal });
   if (!Array.isArray(data)) throw new Error("Invalid edition");
   return data.map((row: unknown, canonicalIndex) => {
     if (row && typeof row === "object" && "id" in row && typeof row.id === "string"

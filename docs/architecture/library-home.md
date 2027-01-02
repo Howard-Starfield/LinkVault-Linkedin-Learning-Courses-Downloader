@@ -591,6 +591,10 @@ and the temporary PC browser link stay online-only.
   Continue uses your last stop, even when you went back to an earlier page.
   Keep the tab open or reopen the library to sync when the PC is reachable.
   Reopen the edition on another device to pick up your new position.
+  If the PC rejects a queued update, the browser checks the current page list
+  and retries once without unavailable pages. A skipped bookmark leaves the
+  PC bookmark intact. The browser warns when changes were skipped and keeps
+  the original update queued until the PC confirms the retry.
 - When both devices moved, Continue keeps the PC position. Open the edition
   and choose **Resume from [device]** or **Keep PC position**. The choice
   clears the offer on the server. Either way, pages read, furthest progress
