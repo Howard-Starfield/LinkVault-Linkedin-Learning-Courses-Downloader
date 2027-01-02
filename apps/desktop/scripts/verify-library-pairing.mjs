@@ -204,8 +204,8 @@ try {
   await phone.getByLabel("Select newspaper page").selectOption("0");
   await header.getByText(/ · A01/).waitFor();
   await phone.waitForFunction(()=>document.querySelector('[data-testid="newspaper-reader-page-image"]')?.naturalWidth===480);
-  await tap("Reading places");
   await tap("Bookmark A01");
+  await tap("Reading places");
   await phone.getByText(/Go to bookmark/).waitFor();
   await phone.getByText(/Furthest page · A02/).waitFor();
   if (shots) await phone.screenshot({path:shots+"/offline-places.png"});
@@ -258,9 +258,9 @@ try {
   const merged = phone.waitForResponse(r=>r.url()===route+"sync" && r.request().method()==="PUT" && r.ok());
   await phone.context().setOffline(false);
   await merged;
-  await tap("Reading places");
   await tap("Remove bookmark");
   await tap("Bookmark A01");
+  await tap("Reading places");
   await phone.getByText(/Go to bookmark/).waitFor();
   await tap("Close reading places");
   const latest = phone.waitForResponse(r=>r.url()===route+"sync" && r.request().method()==="PUT" && r.ok());
@@ -303,6 +303,47 @@ try {
   await phone.getByText(/Furthest page · A02/).waitFor();
   await tap("Go to bookmark · A01");
   await tap("Back to library");
+  // The phone still has A02, but the PC no longer has a completed copy.
+  // Queue a bookmark and a valid visit together, then reconnect.
+  await first.click();
+  await header.getByText(/ · A01/).waitFor();
+  await phone.context().setOffline(true);
+  await phone.getByLabel("Select newspaper page").selectOption("1");
+  await phone.getByRole("button",{name:"Move bookmark to A02"}).waitFor();
+  await phone.evaluate(() => window.dispatchEvent(new Event("blur")));
+  await tap("Move bookmark to A02");
+  await phone.getByRole("button",{name:"Remove bookmark",exact:true}).waitFor();
+  await phone.getByLabel("Select newspaper page").selectOption("0");
+  await header.getByText(/ · A01/).waitFor();
+  await tap("Back to library");
+  await phone.getByText("Waiting to sync",{exact:true}).waitFor();
+  const attempts = [];
+  await phone.route(route+"sync", async handler => {
+    if (handler.request().method() !== "PUT") return handler.continue();
+    const edit = handler.request().postDataJSON();
+    attempts.push(edit);
+    if (edit.bookmark === "issue-A02" || edit.visited.includes("issue-A02")) {
+      return handler.fulfill({status:400});
+    }
+    return handler.continue();
+  });
+  const serverPages = await pc.evaluate(async base => (await fetch(base+"pages")).json(),route);
+  await phone.route(route+"pages", handler => handler.fulfill({
+    json:serverPages.map(p=>p.id==="issue-A02" ? {...p,status:"failed"} : p)
+  }));
+  await phone.context().setOffline(false);
+  await phone.getByText("Waiting to sync",{exact:true}).waitFor({state:"hidden",timeout:10000});
+  assert.equal(attempts.length,2);
+  assert.equal(attempts[0].bookmark,"issue-A02");
+  assert.deepEqual(attempts[0].visited,["issue-A02","issue-A01"]);
+  assert.equal(attempts[1].eventId,attempts[0].eventId);
+  assert.deepEqual(attempts[1].base,attempts[0].base);
+  assert.deepEqual(attempts[1].visited,["issue-A01"]);
+  assert.ok(!("bookmark" in attempts[1]),"A stale bookmark must not clear the PC bookmark");
+  assert.equal((await getState()).bookmark,"issue-A01");
+  await phone.unroute(route+"sync");
+  await phone.unroute(route+"pages");
+  console.log("Stale offline bookmark did not block valid progress or erase the PC bookmark.");
   const copies = n => phone.getByRole("button",{name:"Offline editions · " + n,exact:true});
   const other = phone.locator('[data-shelf="newspapers"] .library-open').nth(1);
   const broken = "**/editions/other/pages/other-A02*";

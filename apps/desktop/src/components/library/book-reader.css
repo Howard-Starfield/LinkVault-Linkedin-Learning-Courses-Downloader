@@ -8,7 +8,7 @@
 .book-bar { border-bottom:1px solid var(--border-soft); }
 .lv-shell[data-sidebar-state="collapsed"] .book-bar { padding-left:46px; }
 .book-bar button, .book-nav button { min-width:40px; min-height:40px; }
-.book-bar button[aria-pressed=true] { color:var(--accent); }
+.book-bar .reader-bookmark[data-marked=true] { color:var(--accent); }
 .book-name { flex:1; min-width:0; margin-inline:6px 16px; }
 .book-name > * { display:block; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
 .book-name strong { font-size:15px; font-weight:600; }

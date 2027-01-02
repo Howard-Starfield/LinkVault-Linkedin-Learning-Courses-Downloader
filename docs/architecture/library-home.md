@@ -583,11 +583,18 @@ and the temporary PC browser link stay online-only.
   opened copies. Pins protect against both. If pins leave too little space,
   increase the limit or unpin an issue. Removing a copy leaves the PC files
   and pending reading changes alone.
-- **Reading places** can set, replace or clear a manual bookmark per issue.
-  It also jumps to the furthest page. Preview leaves progress unchanged.
+- Click the bookmark icon in the newspaper toolbar to save the current page.
+  Each issue has one bookmark. Click the icon on another page to move it,
+  or click the checked icon to remove it. Use **Reading places** to jump to
+  the bookmark or the furthest page. Use a clipping to keep a selected area
+  and notes. Both appear in **Notebook**. Preview leaves progress unchanged.
   Continue uses your last stop, even when you went back to an earlier page.
   Keep the tab open or reopen the library to sync when the PC is reachable.
   Reopen the edition on another device to pick up your new position.
+  If the PC rejects a queued update, the browser checks the current page list
+  and retries once without unavailable pages. A skipped bookmark leaves the
+  PC bookmark intact. The browser warns when changes were skipped and keeps
+  the original update queued until the PC confirms the retry.
 - When both devices moved, Continue keeps the PC position. Open the edition
   and choose **Resume from [device]** or **Keep PC position**. The choice
   clears the offer on the server. Either way, pages read, furthest progress

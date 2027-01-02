@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ArrowLeft, Bookmark, ChevronLeft, ChevronRight, FolderOpen, List, Minus, Plus, ScanText, Trash2 } from "lucide-react";
+import { ArrowLeft, ChevronLeft, ChevronRight, FolderOpen, List, Minus, Plus, ScanText, Trash2 } from "lucide-react";
 import { Button, Dialog, IconButton } from "../primitives";
 import { isTauriRuntime } from "../newspaper/newspaper-api";
 import { cacheBook, manage, offline, useOffline } from "./offline";
@@ -8,6 +8,7 @@ import type { Book, Place, Places } from "./book-api";
 import { placeLabel } from "./offline-notes";
 import { discover } from "./discovery-api";
 import { openEbook, type Ebook } from "./ebook";
+import { BookmarkButton } from "./BookmarkButton";
 import { useBookPlaces } from "./useBookPlaces";
 import { BookAnnotations, textRanges } from "./BookAnnotations";
 import { OcrReader, type Target } from "./OcrReader";
@@ -213,8 +214,7 @@ function ReadingView({ item, content, places: initial, back, cacheError, annotat
       <IconButton aria-label={pdf ? "Zoom out" : "Decrease text size"} disabled={zoom <= 70} onClick={() => setZoom(zoom-10)}><Minus/></IconButton>
       <button className="book-scale" aria-label="Reset size" onClick={() => setZoom(100)}>{zoom}%</button>
       <IconButton aria-label={pdf ? "Zoom in" : "Increase text size"} disabled={zoom >= (pdf ? 300 : 200)} onClick={() => setZoom(zoom+10)}><Plus/></IconButton>
-      {initial && <IconButton aria-label={marked ? "Remove bookmark" : "Add bookmark"} title={marked ? "Remove bookmark" : "Add bookmark"}
-        aria-pressed={!!marked} onClick={() => mark(place,!marked)}><Bookmark fill={marked ? "currentColor" : "none"}/></IconButton>}
+      {initial && <BookmarkButton marked={!!marked} onClick={() => mark(place, !marked)}/>}
       {(initial || sections || copy) && <IconButton aria-label={initial ? "Bookmarks and contents" : "Contents"} title="Reading places" onClick={() => setList(true)}><List/></IconButton>}
     </div>
     {cacheError && <p role="status" className="book-warning">Offline copy unavailable. Check storage and reopen while connected.</p>}
