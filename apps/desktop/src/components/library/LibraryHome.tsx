@@ -147,7 +147,7 @@ function LayoutDialog({ sections, newspaperDays, close, saved }: {
 
 type ShelfProps = {
   section: Section; items: Item[]; covers: Covers;
-  expanded: boolean; browse: (section: Section | null) => void;
+  expanded: boolean; standalone: boolean; browse: (section: Section | null) => void;
   open: (item: Item, button: HTMLElement) => void; preview: (item: Item, button: HTMLElement) => void;
 };
 
@@ -167,7 +167,7 @@ function Shelf({ newspaperDays, ...props }: ShelfProps & { newspaperDays: number
   </section>;
 }
 
-function ShelfRow({ section, items, covers, open, preview, expanded, browse, heading, day, latest }: ShelfProps & {
+function ShelfRow({ section, items, covers, open, preview, expanded, standalone, browse, heading, day, latest }: ShelfProps & {
   heading?: React.ReactNode; day?: string; latest?: boolean;
 }) {
   const [collapsed, setCollapsed] = useState(false);
@@ -189,7 +189,7 @@ function ShelfRow({ section, items, covers, open, preview, expanded, browse, hea
     if (el) el.scrollBy({ left: by * el.clientWidth * 0.88 });
   }
   return <div className={day ? "library-day" : undefined}>
-    <div className="library-heading">
+    {!standalone && <div className="library-heading">
       {day ? <h3><button aria-expanded={!collapsed} onClick={() => setCollapsed(!collapsed)}>
         {day}{latest && <span className="library-new">NEW</span>}<ChevronRight size={15}/>
       </button></h3> : heading}
@@ -198,11 +198,11 @@ function ShelfRow({ section, items, covers, open, preview, expanded, browse, hea
         <IconButton aria-label={"Previous " + title} disabled={!bounds.left} onClick={() => scroll(-1)}><ChevronLeft/></IconButton>
         <IconButton aria-label={"More " + title} disabled={!bounds.right} onClick={() => scroll(1)}><ChevronRight/></IconButton>
       </div>}
-    </div>
+    </div>}
     {!items.length && section === "collections" && <Button variant="ghost" onClick={() => browse(section)}><FolderOpen/>Browse all items and tags</Button>}
     {!collapsed && <div ref={rail} className="library-rail">
       {items.map(item => <article key={item.kind + item.id} className="library-volume">
-        <button type="button" className="library-open" aria-label={"Open " + label(item)} onClick={event => open(item, event.currentTarget)}>
+        <button type="button" className="library-open" data-volume={JSON.stringify([section, item.kind, item.id])} aria-label={"Open " + label(item)} onClick={event => open(item, event.currentTarget)}>
           <Cover item={item} covers={covers}/>
           <span className="library-caption">
             {item.kind === "newspaper" ? <LibraryTitle item={item}/> : <strong title={item.title}>{item.title}</strong>}
@@ -231,6 +231,15 @@ export default function LibraryHome({ onOpen, onAdd, onClipping }: Props) {
     setSearch(value);
   }
   const [organize, setOrganize] = useState<Item | null>(null);
+  const [compact, setCompact] = useState(() => !onOpen && window.matchMedia("(max-width: 1023px)").matches);
+  useEffect(() => {
+    if (onOpen) return;
+    const screen = window.matchMedia("(max-width: 1023px)");
+    const update = () => setCompact(screen.matches);
+    update();
+    screen.addEventListener("change", update);
+    return () => screen.removeEventListener("change", update);
+  }, [onOpen]);
   const [shelf, setShelf] = useState<Section | null>(null);
   const [notebook, setNotebook] = useState(!!requestedBookmark);
   const initial = useRef(requestedBookmark);
@@ -361,7 +370,13 @@ export default function LibraryHome({ onOpen, onAdd, onClipping }: Props) {
     setRevision(n => n + 1);
     requestAnimationFrame(() => {
       if (content.current) content.current.scrollTop = scrollTop.current;
-      if (document.activeElement===document.body) lastFocus.current?.focus({ preventScroll: true });
+      if (document.activeElement !== document.body) return;
+      // Crossing the phone breakpoint can replace the rail with a grid while reading.
+      const previous = lastFocus.current;
+      const key = previous?.dataset.volume;
+      const target = previous?.isConnected || !key ? previous :
+        content.current?.querySelector<HTMLElement>(`[data-volume="${CSS.escape(key)}"]`);
+      target?.focus({ preventScroll: true });
     });
   }
 
@@ -422,7 +437,9 @@ export default function LibraryHome({ onOpen, onAdd, onClipping }: Props) {
   const canBrowse = !!home && !home.disconnected && (home.permissions?.collections ?? true);
   const canEdit = canBrowse && (home?.permissions?.manageCollections ?? true);
   const shown = sections.filter(key => groups[key].length || (key === "collections" && canBrowse && home?.items.length));
-  const organizing = shelf === "collections" && canBrowse;
+  const landing = compact ? (shown.includes("newspapers") ? "newspapers" : shown[0]) : null;
+  const selected = shelf && (shown.includes(shelf) || (shelf === "collections" && canBrowse)) ? shelf : landing;
+  const organizing = selected === "collections" && canBrowse && !notebook;
   const disconnected=!!home?.disconnected;
   const includeText = home?.permissions?.searchContent ?? true;
   const canSearch = !!home && (!disconnected || includeText && !!local?.grant.searchContent) && !organizing && !notebook && !!query;
@@ -432,7 +449,6 @@ export default function LibraryHome({ onOpen, onAdd, onClipping }: Props) {
     setRevision(n=>n+1);
     if (submitted?.local===disconnected) submit();
   }
-  const selected = organizing ? "collections" : shelf && shown.includes(shelf) ? shelf : null;
   function browse(section: Section | null, notes=false) {
     changeSearch("");
     initial.current=undefined;
@@ -447,36 +463,48 @@ export default function LibraryHome({ onOpen, onAdd, onClipping }: Props) {
     try { localStorage.setItem("library.theme", dark ? "light" : "dark"); } catch { /* Session only. */ }
   }
   const tools = <div className="library-tools">
-    <label><Search size={16}/><input aria-label={notebook ? "Search notebook" : organizing ? "Search collections" : "Search home"} type="search" placeholder={organizing ? "Search items or tags" : "Search"} value={search}
-      enterKeyHint="search" onChange={event => changeSearch(event.target.value)} disabled={!home}
-      onKeyDown={event => {
-        if (event.nativeEvent.isComposing) return;
-        if (event.key === "Enter" && canSearch) submit();
-        if (event.key === "Escape") changeSearch("");
-      }}/></label>
-    <IconButton aria-label="Refresh library" title="Refresh library" onClick={() => { setCovers(new Map()); refresh(); }}><RotateCw/></IconButton>
-    {allowLayout && !notebook && <IconButton aria-label="Customize home" title="Customize home" disabled={!home} onClick={() => setEditing(true)}><SlidersHorizontal/></IconButton>}
+    <div className="library-search-bar">
+      <label><Search size={16}/><input aria-label={notebook ? "Search notebook" : organizing ? "Search collections" : "Search home"} type="search" placeholder={organizing ? "Search items or tags" : notebook ? "Search notebook" : "Search library"} value={search}
+        enterKeyHint="search" onChange={event => changeSearch(event.target.value)} disabled={!home}
+        onKeyDown={event => {
+          if (event.nativeEvent.isComposing) return;
+          if (event.key === "Enter" && canSearch) submit();
+          if (event.key === "Escape") changeSearch("");
+        }}/></label>
+      <IconButton aria-label="Refresh library" title="Refresh library" onClick={() => { setCovers(new Map()); refresh(); }}><RotateCw/></IconButton>
+      {allowLayout && !notebook && <IconButton aria-label="Customize home" title="Customize home" disabled={!home} onClick={() => setEditing(true)}><SlidersHorizontal/></IconButton>}
+    </div>
     {!onOpen && <IconButton aria-label="Switch theme" onClick={switchTheme}>{dark ? <Sun/> : <Moon/>}</IconButton>}
     {canManage && <>
       <IconButton aria-label="Downloads" title="Downloads" onClick={() => setDownloads("list")}><Download/></IconButton>
-      <Button className="library-add" onClick={() => setDownloads("quick")}><Plus/>{pcBrowser ? "Quick Add" : "Send to PC"}</Button>
+      <Button className="library-add" title={pcBrowser ? "Quick Add" : "Send to PC"} onClick={() => setDownloads("quick")}><Plus/><span>{pcBrowser ? "Quick Add" : "Send to PC"}</span></Button>
     </>}
     {native && <IconButton aria-label="Library folders" title="Library folders and Review Inbox" onClick={() => setFolders(true)}><FolderOpen/></IconButton>}
     {native && <BrowserControl/>}
     {onAdd && <Button className="library-add" onClick={() => setAdding(true)}><Plus/>Add</Button>}
   </div>;
 
-  return <>
-    {!onOpen && !reader && !book && !playing && <nav className="library-nav" aria-label="Library shelves">
+  const navigation: Section[] = compact
+    ? ["newspapers", "continue", "collections", "courses", "videos", "recent"]
+    : ["continue", "collections", "newspapers", "courses", "videos", "recent"];
+  const shelvesNav = !onOpen && !reader && !book && !playing && <nav
+    className={compact ? "library-tabs" : "library-nav"} aria-label="Library shelves">
+    {!compact && <>
       <div className="library-brand"><LibraryBrand/></div>
       <button aria-current={!selected && !query && !notebook ? "page" : undefined} onClick={() => browse(null)}><House/>Home</button>
-      {home && !failed && <button aria-current={notebook ? "page" : undefined} onClick={() => browse(null,true)}><NotebookPen/>Notebook</button>}
-      {!failed && shown.map(section => {
-        const Icon = shelfIcons[section];
-        return <button key={section} aria-current={selected === section && (!query || organizing) ? "page" : undefined}
-          onClick={() => browse(section)}><Icon/>{sectionLabels[section]}{(section !== "collections" || !canBrowse) && <span>{groups[section].length}</span>}</button>;
-      })}
-    </nav>}
+    </>}
+    {!failed && navigation.filter(section => shown.includes(section)).map(section => {
+      const Icon = shelfIcons[section];
+      return <button key={section} aria-current={!notebook && selected === section && (!query || organizing) ? "page" : undefined}
+        onClick={() => browse(section)}>{!compact && <Icon/>}{sectionLabels[section]}
+        {!compact && (section !== "collections" || !canBrowse) && <span>{groups[section].length}</span>}</button>;
+    })}
+    {home && !failed && <button aria-current={notebook ? "page" : undefined} onClick={() => browse(null,true)}>
+      <NotebookPen/>{compact ? <span className="sr-only">Notebook</span> : "Notebook"}</button>}
+  </nav>;
+
+  return <>
+    {!compact && shelvesNav}
     <div hidden={!!reader || !!book || !!playing} className="library-home" ref={content} aria-label="Library home">
       <header>
         <h1 tabIndex={-1}>{notebook ? <>
@@ -488,9 +516,10 @@ export default function LibraryHome({ onOpen, onAdd, onClipping }: Props) {
         </>}</h1>
         {tools}
       </header>
+      {compact && shelvesNav}
       {home && !failed && local && <OfflineEditions disconnected={disconnected} open={open} editing={editingDraft} setEditing={setEditingDraft}
         refresh={refresh}/>}
-      {home && !failed && !notebook && <Button variant="ghost" className="notebook-jump" onClick={()=>browse(null,true)}><NotebookPen/>Notebook</Button>}
+      {onOpen && home && !failed && !notebook && <Button variant="ghost" className="notebook-jump" onClick={()=>browse(null,true)}><NotebookPen/>Notebook</Button>}
       {!native && !home?.disconnected && !failed && !organizing && !notebook && !query && home?.items.some(item => item.kind === "file") &&
         <Button variant="ghost" onClick={() => setFolders(true)}><FolderOpen/>Shared files</Button>}
       {canBrowse && !failed && !organizing && !notebook && !shown.includes("collections") &&
@@ -528,7 +557,7 @@ export default function LibraryHome({ onOpen, onAdd, onClipping }: Props) {
         </button>)}
       </section></> : shown.length ? (selected ? [selected] : shown).map(section =>
         <Shelf key={section} section={section} items={groups[section]} covers={covers} open={open} preview={showPreview}
-          newspaperDays={home.newspaperDays ?? 3} expanded={selected === section} browse={browse}/>
+          newspaperDays={home.newspaperDays ?? 3} expanded={selected === section} standalone={compact} browse={browse}/>
       ) : <div className="library-message">
         <div className="library-stack" aria-hidden="true"><i/><i/><i lang="zh-Hant">世界日報</i></div>
         <h2>{home.items.length ? "No items on these shelves" : "Your library starts here"}</h2>

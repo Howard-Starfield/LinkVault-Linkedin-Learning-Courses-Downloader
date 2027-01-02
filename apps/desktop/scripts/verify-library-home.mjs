@@ -223,15 +223,25 @@ async function check(native) {
     if (native && width===390) await page.waitForSelector('.lv-shell[data-sidebar-state="collapsed"]');
     await page.waitForTimeout(450);
     assert.ok(await page.locator(".library-home").evaluate(el=>el.scrollWidth<=el.clientWidth+1), "Overflow at "+width);
-    assert.ok(await days.first().locator(".library-caption strong").evaluateAll(labels =>
-      labels.every(el=>el.scrollWidth<=el.clientWidth+1 && el.scrollHeight<=el.clientHeight+1)), "Clipped edition name at "+width);
-    assert.ok(await days.first().locator(".library-caption .edition-name").evaluateAll(names =>
-      names.length === 7 && names.every(name => {
-        const [zh,en] = name.children;
-        return en.getClientRects()[0].left > zh.getBoundingClientRect().right &&
-          parseFloat(getComputedStyle(en).fontSize) < parseFloat(getComputedStyle(zh).fontSize);
-      })), "Expected smaller English names to the right at "+width);
-    assert.ok(await page.locator(".library-browse").evaluateAll(titles=>titles.every(title=>title.clientHeight<=46)), "Wrapped shelf heading at "+width);
+    if (!native && width < 1024) {
+      assert.deepEqual(await order(),["newspapers"]);
+      assert.equal(await page.locator('[data-expanded="true"] .library-open').count(),28);
+      assert.equal(await page.locator(".library-search-bar button").count(),2);
+      assert.equal(await days.count(),0);
+      await button("Courses").click();
+      assert.deepEqual(await order(),["courses"]);
+      await button("Newspapers").click();
+    } else {
+      assert.ok(await days.first().locator(".library-caption strong").evaluateAll(labels =>
+        labels.every(el=>el.scrollWidth<=el.clientWidth+1 && el.scrollHeight<=el.clientHeight+1)), "Clipped edition name at "+width);
+      assert.ok(await days.first().locator(".library-caption .edition-name").evaluateAll(names =>
+        names.length === 7 && names.every(name => {
+          const [zh,en] = name.children;
+          return en.getClientRects()[0].left > zh.getBoundingClientRect().right &&
+            parseFloat(getComputedStyle(en).fontSize) < parseFloat(getComputedStyle(zh).fontSize);
+        })), "Expected smaller English names to the right at "+width);
+      assert.ok(await page.locator(".library-browse").evaluateAll(titles=>titles.every(title=>title.clientHeight<=46)), "Wrapped shelf heading at "+width);
+    }
     if(shots) await page.screenshot({path:shots+"/"+(native ? "desktop":"web")+"-"+width+".png",timeout:120000});
     if (!native && (width===1440 || width===390)) {
       for (const theme of ["light","dark"]) {
@@ -252,10 +262,15 @@ async function check(native) {
     }
     if (!native && width >= 1024) {
       const nav = page.getByRole("navigation", {name:"Library shelves"});
+      assert.deepEqual(await nav.locator("button").evaluateAll(nodes=>nodes.slice(1,4).map(b=>b.textContent.replace(/\d+$/, ""))),["Continue","Collections","Newspapers"]);
       await nav.getByRole("button", {name:/^Courses/}).click();
       assert.deepEqual(await order(), ["courses"]);
       await nav.getByRole("button", {name:"Home"}).click();
     }
+  }
+  if (!native) {
+    await page.setViewportSize({width:1024,height:900});
+    await button("Home").click();
   }
   const more = days.first().getByRole("button",{name:/^More /});
   await more.click();
@@ -268,7 +283,8 @@ async function check(native) {
   assert.ok(await grid.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
   if (shots && !native) await page.screenshot({path:shots+"/web-shelf.png"});
   await button("All shelves").click();
-  await button("View Collections shelf").click();
+  if (!native) await page.setViewportSize({width:390,height:900});
+  await button(native ? "View Collections shelf" : "Collections").click();
   const rows=page.locator(".collection-content article");
   await rows.first().waitFor();
   assert.equal(await rows.count(),items.length);
@@ -718,6 +734,12 @@ async function check(native) {
   await page.getByRole("dialog").waitFor({state:"hidden"});
   await page.reload();
   await first.waitFor();
+  if (!native) {
+    assert.deepEqual(await order(),["newspapers"]);
+    assert.equal(await button("Videos").count(),0);
+    await page.setViewportSize({width:1440,height:900});
+    await days.first().waitFor();
+  }
   assert.deepEqual(await order(),["continue","newspapers","recent","courses","collections"]);
   assert.equal(await days.count(),2);
   await button("Customize home").click();
