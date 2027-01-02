@@ -394,7 +394,7 @@ try {
     const clickZoomControl = page.getByLabel("Newspaper left-click zoom");
     const defaultToneControl = page.getByLabel("Default newspaper page tone");
     assert.equal(await defaultZoomControl.inputValue(), "100");
-    assert.equal(await clickZoomControl.inputValue(), "120");
+    assert.equal(await clickZoomControl.inputValue(), "200");
     assert.equal(await defaultToneControl.inputValue(), "soft");
     await page.getByRole("button", { name: "Close", exact: true }).click();
     assert.equal(
@@ -452,7 +452,7 @@ try {
     );
     await page.evaluate(() => {
       window.dispatchEvent(new CustomEvent("linkvault:newspaper-reader-preferences", {
-        detail: { defaultZoom: 1, clickZoom: 1.2, pageTone: "soft" }
+        detail: { defaultZoom: 1, clickZoom: 2, pageTone: "soft" }
       }));
     });
     await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
@@ -583,10 +583,11 @@ try {
     };
     await page.mouse.click(clickClient.x, clickClient.y);
     await page.locator('[data-testid="newspaper-reader-page-image"][data-click-zoomed="true"]').first().waitFor();
-    assert.equal(await page.locator(".newspaper-reader-zoom output").textContent(), "120%");
+    assert.equal(await page.locator(".newspaper-reader-zoom output").textContent(), "200%");
     await page.evaluate(() => new Promise((resolve) =>
       requestAnimationFrame(() => requestAnimationFrame(resolve))
     ));
+    await page.locator(".newspaper-reader-virtual").evaluate(el => Promise.all(el.getAnimations().map(a => a.finished)));
     const zoomedImageBox = await readerImage.boundingBox();
     assert.ok(zoomedImageBox, "Zoomed reader image has no rendered bounds");
     assert.ok(
@@ -632,7 +633,7 @@ try {
     assert.ok(afterPan.top >= beforePan.top + 48, "Reader drag did not pan vertically");
     assert.equal(
       await page.locator(".newspaper-reader-zoom output").textContent(),
-      "120%",
+      "200%",
       "Reader drag incorrectly triggered the click zoom toggle"
     );
     const afterPanImageBox = await readerImage.boundingBox();
@@ -665,6 +666,19 @@ try {
       return select?.value === "17" && selectedImage;
     });
     await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    // At this depth the pre-zoom scroll offset points outside the three mounted pages.
+    const deepImage = page.locator('.newspaper-reader-page[data-index="17"] img');
+    const deepBox = await deepImage.boundingBox();
+    const point = { x: Math.round(deepBox.x + deepBox.width * .23), y: Math.round(canvasBox.y + canvasBox.height * .65) };
+    for (const scale of [2, 1]) {
+      await page.mouse.click(point.x, point.y);
+      await page.locator(".newspaper-reader-virtual").evaluate(el => Promise.all(el.getAnimations().map(a => a.finished)));
+      const box = await deepImage.boundingBox();
+      assert.ok(Math.abs(box.width - deepBox.width * scale) < 2, JSON.stringify({box, deepBox, point, scale}));
+      assert.ok(Math.abs(box.x + (point.x-deepBox.x)*scale - point.x) < 3);
+      assert.ok(Math.abs(box.y + (point.y-deepBox.y)*scale - point.y) < 3);
+      assert.equal(await page.getByLabel("Select newspaper page").inputValue(), "17");
+    }
     const beforeToneChange = await page.evaluate(() => {
       const canvas = document.querySelector('[data-testid="newspaper-reader-scroll"]');
       const select = document.querySelector('[aria-label="Select newspaper page"]');
