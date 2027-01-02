@@ -534,17 +534,24 @@ async function check(native) {
         const layer = page.locator(".newspaper-reader-virtual");
         const x = 291, y = 192;
         await page.emulateMedia({reducedMotion:"no-preference"});
-        await page.touchscreen.tap(x,y);
-        const frames = await image.evaluate(async (img, {initial,x,y}) => {
+        // Start in the pointer event so a delayed test runner cannot miss the transition.
+        const samples = await image.evaluateHandle((img, {initial,x,y}) => {
           const frames = [];
-          do {
+          const sample = () => {
             const box = img.getBoundingClientRect();
             const scale = box.width / initial.width;
             frames.push([scale, box.x + (x-initial.x)*scale - x, box.y + (y-initial.y)*scale - y]);
-            await new Promise(resolve=>requestAnimationFrame(resolve));
-          } while (img.closest(".newspaper-reader-virtual").getAnimations().length && frames.length < 180);
+            if (img.closest(".newspaper-reader-virtual").getAnimations().length && frames.length < 180) {
+              requestAnimationFrame(sample);
+            }
+          };
+          window.addEventListener("pointerup", () => requestAnimationFrame(sample), {once:true});
           return frames;
         }, {initial,x,y});
+        await page.touchscreen.tap(x,y);
+        await layer.evaluate(el=>Promise.all(el.getAnimations().map(a=>a.finished)));
+        const frames = await samples.jsonValue();
+        await samples.dispose();
         assert.ok(frames.some(([scale])=>scale>1 && scale<2),"Tap zoom skipped the transition");
         assert.ok(frames.every(([,dx,dy])=>Math.hypot(dx,dy)<3),JSON.stringify(frames));
         assert.ok(Math.abs((await image.boundingBox()).width / initial.width - 2)<.01);

@@ -637,7 +637,7 @@ export function NewspaperReader({
       changeZoom(restoreZoom, anchor);
       return;
     }
-    const nextZoom = clampNewspaperReaderZoom(clickZoom > zoom ? clickZoom : zoom * 1.5);
+    const nextZoom = clampNewspaperReaderZoom(clickZoom);
     if (nextZoom <= zoom) return;
     clickZoomRestoreRef.current = zoom;
     setIsClickZoomed(true);
@@ -669,7 +669,7 @@ export function NewspaperReader({
 
   const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     clearSourceHighlight();
-    if (!event.isPrimary || event.button !== 0 || zoomingRef.current) return;
+    if (!event.isPrimary || event.button !== 0) return;
     zoomAnimation.current?.cancel();
     if (toolsHidden && !clipping && event.clientY <= Math.max(64, headerHeight.current)) {
       setToolsHidden(false);
@@ -1097,7 +1097,6 @@ export function NewspaperReader({
             value={String(activeIndex)}
             onChange={(event) => goToPage(Number(event.target.value))}
             aria-label="Select newspaper page"
-            title={pages.length ? `Page ${activeIndex + 1} of ${pages.length}` : undefined}
             disabled={clippingLocksGeometry}
           >
             {pages.map((page, index) => (

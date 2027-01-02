@@ -152,6 +152,11 @@ async function verifyReaderToolbar(page) {
       assert.equal(await select.locator("option:checked").textContent(), folio + " · " + (start + 1) + " / 38");
       assert.ok(await select.evaluate(control => {
         const rect = control.getBoundingClientRect();
+        const style = getComputedStyle(control);
+        const text = document.createElement("canvas").getContext("2d");
+        text.font = [style.fontWeight,style.fontSize,style.fontFamily].join(" ");
+        const available = control.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+        if (text.measureText("A100 · 100 / 120").width > available) return false;
         return [.25, .75].every(x => document.elementFromPoint(rect.left + rect.width * x, rect.top + rect.height / 2) === control);
       }), "Both folio and position must open the same page picker at " + width);
       const bounds = () => page.locator(".newspaper-reader-identity, .paper-line").evaluateAll(nodes =>
@@ -827,6 +832,7 @@ try {
     if (editionCount === 8) {
       await page.getByRole("button", { name: "Open settings" }).click();
       await defaultZoomControl.selectOption("140");
+      await clickZoomControl.selectOption("160");
       await defaultToneControl.selectOption("dim");
       await page.getByRole("button", { name: "Save settings" }).click();
       await page.getByRole("button", { name: "Close", exact: true }).click();
@@ -841,6 +847,13 @@ try {
       await page.locator('[data-testid="newspaper-reader-page-image"]').first().waitFor();
       assert.equal(await page.locator(".newspaper-reader-zoom output").textContent(), "140%");
       assert.equal(await page.getByLabel("Newspaper page tone").inputValue(), "dim");
+      await page.getByRole("button", { name: "Zoom in 20 percent", exact: true }).click();
+      const canvas = await readerCanvas.boundingBox();
+      const center = { x: canvas.x + canvas.width / 2, y: canvas.y + canvas.height / 2 };
+      await page.waitForFunction(({x,y}) => document.elementFromPoint(x,y)?.tagName === "IMG", center);
+      await page.mouse.click(center.x,center.y);
+      assert.equal(await page.locator(".newspaper-reader-zoom output").textContent(), "160%",
+        "Click zoom must respect the configured level when already at that scale");
     }
 
     profiles.push({

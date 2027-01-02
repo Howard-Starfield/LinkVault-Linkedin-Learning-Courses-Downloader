@@ -142,7 +142,7 @@
 }
 .newspaper-reader:not([data-clipping-mode="browse"]) .newspaper-reader-pagination { display: none; }
 .newspaper-reader .newspaper-reader-canvas { padding-bottom: calc(78px + env(safe-area-inset-bottom)); }
-.newspaper-reader-pagination .lv-select-shell { width: 132px; }
+.newspaper-reader-pagination .lv-select-shell { width: 144px; }
 .newspaper-reader-header .newspaper-reader-pagination .newspaper-reader-page-select {
   padding-inline: 10px 24px;
   font-variant-numeric: tabular-nums;
@@ -347,7 +347,7 @@
   }
   .newspaper-reader-back::before { display: none; }
   .newspaper-reader-pagination { gap: 0; }
-  .newspaper-reader-pagination .lv-select-shell { width: clamp(104px, 32cqw, 132px); }
+  .newspaper-reader-pagination .lv-select-shell { width: clamp(112px, 35cqw, 144px); }
   .newspaper-reader-header .newspaper-reader-pagination .newspaper-reader-page-select {
     padding-inline: 4px 20px;
   }
@@ -367,6 +367,7 @@
   touch-action: manipulation;
 }
 @container newspaper-reader (max-width: 350px) {
+  .newspaper-reader-header .newspaper-reader-pagination .newspaper-reader-page-select { font-size: 11px; }
   .newspaper-reader .newspaper-reader-clip { right: calc(8px + env(safe-area-inset-right)); }
 }
 .newspaper-reader-clip svg { width: 22px; height: 22px; }
